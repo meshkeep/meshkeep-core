@@ -16,8 +16,8 @@ use crate::types::{Path, Prefix};
 const FIXED: usize = 12;
 /// The via `path_len` byte and the prefix count are one byte each.
 const ONE: usize = 1;
-/// Longest path in bytes: 63 hops of a hash size that fits `path_len` is
-/// more than the shared `Path` buffer, which is 64 bytes.
+/// The shared `Path` buffer holds at most 64 bytes, so no via path is
+/// longer in a body.
 const MAX_PATH_BYTES: usize = 64;
 /// Version 1 caps prefixes at 16.
 pub const MAX_PREFIXES: usize = 16;
@@ -180,7 +180,7 @@ mod tests {
             let path: heapless::Vec<u8, 64> = (0..path_bytes).map(|i| i as u8).collect();
             for n in [0, 1, MAX_PREFIXES] {
                 let body = announce(path_len, &path, n).encode_body();
-                let sealed = super::super::seal(&keys, &hdr, 0, &body, true).unwrap();
+                let sealed = super::super::seal(&keys, &hdr, 0, &body, true, path_bytes).unwrap();
                 assert_eq!(sealed.len(), 34 + path_bytes + 4 * n);
             }
         }

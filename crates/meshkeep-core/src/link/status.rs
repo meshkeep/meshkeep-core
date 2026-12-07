@@ -131,6 +131,7 @@ mod tests {
             0,
             &status(StatusCode::Done, 8, 0xff).encode_body(),
             true,
+            0,
         )
         .unwrap();
         assert_eq!(sealed.len(), 28);

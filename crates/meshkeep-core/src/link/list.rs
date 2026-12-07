@@ -48,8 +48,8 @@ impl List {
     }
 
     /// Reads a list body. Any count over 32 and any length that does not
-    /// match the count are errors. Flags other than bit 0 are ignored, as a
-    /// receiver ignores what it does not know.
+    /// match the count are errors. Flags other than bit 0 are not defined in
+    /// version 1 and are ignored.
     pub fn decode_body(body: &[u8]) -> Result<Self, Error> {
         if body.len() < FIXED {
             return Err(Error::Truncated);
@@ -136,7 +136,7 @@ mod tests {
         };
         for n in [0, 1, MAX_PREFIXES] {
             let sealed =
-                super::super::seal(&keys, &hdr, 0, &list(false, n).encode_body(), true).unwrap();
+                super::super::seal(&keys, &hdr, 0, &list(false, n).encode_body(), true, 0).unwrap();
             assert_eq!(sealed.len(), 26 + 4 * n);
         }
         assert_eq!(26 + 4 * MAX_PREFIXES, 154);

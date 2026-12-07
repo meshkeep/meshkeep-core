@@ -48,9 +48,16 @@ const HEADER_LEN: usize = 12;
 /// MAC bytes at the end of a MACed packet.
 const MAC_LEN: usize = 8;
 
-/// Longest link packet: one `RAW_CUSTOM` payload, MeshCore's 184-byte
-/// `MAX_PACKET_PAYLOAD`.
+/// Buffer bound for one link packet: one `RAW_CUSTOM` payload, MeshCore's
+/// 184-byte `MAX_PACKET_PAYLOAD`. A companion sends far less along a path;
+/// [`seal`] enforces [`MAX_SEND_PAYLOAD`]. [`open`] takes the full buffer so
+/// it can inspect anything a peer hands it.
 const MAX_PACKET: usize = 184;
+
+/// Longest payload a stock companion can send as `RAW_CUSTOM` along a path
+/// of P bytes: `MAX_APP_TX` (174) minus one packet header byte and one
+/// `path_len` byte gives 172 - P. [`seal`] takes P as `path_bytes`.
+pub const MAX_SEND_PAYLOAD: usize = 172;
 
 /// Longest body [`open`] returns: everything a packet can carry when it has
 /// no MAC.
@@ -110,25 +117,41 @@ pub fn peek(bytes: &[u8]) -> Result<LinkHeader, Error> {
     parse_header(bytes)
 }
 
-/// Seals one link packet: clear header, encrypted body and, when
-/// `with_mac`, the MAC.
+/// Seals one link packet: clear header, encrypted body and, when `with_mac`,
+/// the MAC.
 ///
 /// `index` is the reply number for replays and 0 for every other kind. It
 /// enters the counter block only, so it is not on air.
+///
+/// `with_mac` must equal `hdr.kind.has_mac()`; anything else is
+/// [`Error::Invalid`], so a MAC-bearing kind is never sealed without its MAC.
+///
+/// `path_bytes` is the length in bytes of the path the packet will travel, 0
+/// for zero-hop. A companion sends at most 174 bytes of raw packet, two of
+/// which go before the path and payload, so a payload along P path bytes is
+/// at most 172 - P. Anything larger is [`Error::TooLong`], even though the
+/// returned buffer could hold 184 bytes.
 pub fn seal(
     keys: &LinkKeys,
     hdr: &LinkHeader,
     index: u8,
     body: &[u8],
     with_mac: bool,
+    path_bytes: usize,
 ) -> Result<heapless::Vec<u8, MAX_PACKET>, Error> {
+    if with_mac != hdr.kind.has_mac() {
+        return Err(Error::Invalid("kind and with_mac disagree"));
+    }
+    let budget = MAX_SEND_PAYLOAD
+        .checked_sub(path_bytes)
+        .ok_or(Error::TooLong)?;
     let total = HEADER_LEN + body.len() + if with_mac { MAC_LEN } else { 0 };
-    if total > MAX_PACKET {
+    if total > budget {
         return Err(Error::TooLong);
     }
 
     let mut out = heapless::Vec::<u8, MAX_PACKET>::new();
-    // The capacity is 184 and `total` was checked above.
+    // The capacity is 184 and `total` is at most 172 here.
     out.push(MAGIC).unwrap();
     out.push(version_and_kind(hdr.kind)).unwrap();
     out.extend_from_slice(&hdr.depot.0).unwrap();
@@ -146,13 +169,19 @@ pub fn seal(
     Ok(out)
 }
 
-/// Opens one link packet: checks the MAC in constant time when the kind has
-/// one, then the magic and version, then decrypts the body.
+/// Opens one link packet: checks the MAC in constant time when `with_mac`,
+/// then the magic and version, then decrypts the body.
 ///
-/// The header comes back with the body so the caller can dispatch on the
-/// kind. Whether a kind carries a MAC is the caller's to know, which is why
-/// `with_mac` is passed rather than read from the header: a flip of the kind
-/// byte must fail the MAC, not change how the packet is parsed.
+/// `with_mac` says what the caller expects of the kind, not what the packet
+/// claims: it is taken as an argument so a flip of the kind byte cannot
+/// change whether the MAC is checked. When set, the check runs before the
+/// header is parsed. After parsing, the flag must agree with the kind; a
+/// caller that passes `false` for a MAC-bearing kind gets [`Error::Invalid`],
+/// never an unauthenticated packet.
+///
+/// Passing `true` for a packet whose kind carries no MAC makes the last 8
+/// payload bytes be read as a MAC, so the mismatch check is reached only if
+/// those bytes verify. Either way the packet is refused.
 pub fn open(
     keys: &LinkKeys,
     bytes: &[u8],
@@ -180,6 +209,9 @@ pub fn open(
     };
 
     let hdr = parse_header(&bytes[..HEADER_LEN])?;
+    if with_mac != hdr.kind.has_mac() {
+        return Err(Error::Invalid("kind and with_mac disagree"));
+    }
 
     let mut body = heapless::Vec::<u8, MAX_BODY>::new();
     body.extend_from_slice(&bytes[HEADER_LEN..body_end])
@@ -376,7 +408,7 @@ mod tests {
             hex::<26>("0300020004030201efbeadde42a1a2b1b2020102030405060708")
         );
 
-        let sealed = seal(&keys, &hdr, 0, &body, true).unwrap();
+        let sealed = seal(&keys, &hdr, 0, &body, true, 4).unwrap();
         assert_eq!(
             sealed.as_slice(),
             hex::<46>(
@@ -400,7 +432,7 @@ mod tests {
 
         let status = sample_status();
         let status_body = status.encode_body();
-        let sealed = seal(&keys, &header(LinkKind::Status), 0, &status_body, true).unwrap();
+        let sealed = seal(&keys, &header(LinkKind::Status), 0, &status_body, true, 0).unwrap();
         assert_eq!(
             sealed.as_slice(),
             hex::<28>("6b130102030434120700000063571ff84dfd9098f01b342189a0a255")
@@ -411,7 +443,7 @@ mod tests {
 
         let list = sample_list();
         let list_body = list.encode_body();
-        let sealed = seal(&keys, &header(LinkKind::List), 0, &list_body, true).unwrap();
+        let sealed = seal(&keys, &header(LinkKind::List), 0, &list_body, true, 0).unwrap();
         assert_eq!(
             sealed.as_slice(),
             hex::<38>(
@@ -427,7 +459,7 @@ mod tests {
     fn sealed_replay_matches_python_crosscheck_and_has_no_mac() {
         let keys = link_keys();
         let payload: heapless::Vec<u8, 147> = (0..147u16).map(|i| i as u8).collect();
-        let sealed = seal(&keys, &header(LinkKind::Replay), 5, &payload, false).unwrap();
+        let sealed = seal(&keys, &header(LinkKind::Replay), 5, &payload, false, 0).unwrap();
         // Body is the stored payload, exactly as heard.
         assert_eq!(sealed.len(), HEADER_LEN + 147);
         assert_eq!(&sealed[..12], &hex::<12>("6b1501020304341207000000"));
@@ -462,7 +494,7 @@ mod tests {
             ),
         ];
         for (kind, body, with_mac, index) in cases {
-            let sealed = seal(&keys, &header(kind), index, &body, with_mac).unwrap();
+            let sealed = seal(&keys, &header(kind), index, &body, with_mac, 0).unwrap();
             let (hdr, opened) = open(&keys, &sealed, index, with_mac).unwrap();
             assert_eq!(hdr, header(kind));
             assert_eq!(opened.as_slice(), body.as_slice(), "{kind:?}");
@@ -477,7 +509,7 @@ mod tests {
             (LinkKind::Status, sample_status().encode_body()),
             (LinkKind::List, sample_list().encode_body()),
         ] {
-            let sealed = seal(&keys, &header(kind), 0, &body, true).unwrap();
+            let sealed = seal(&keys, &header(kind), 0, &body, true, 0).unwrap();
             for pos in 0..sealed.len() {
                 let mut damaged = sealed.clone();
                 damaged[pos] ^= 0x01;
@@ -498,7 +530,7 @@ mod tests {
             (LinkKind::Status, sample_status().encode_body()),
             (LinkKind::List, sample_list().encode_body()),
         ] {
-            let sealed = seal(&keys, &header(kind), 0, &body, true).unwrap();
+            let sealed = seal(&keys, &header(kind), 0, &body, true, 0).unwrap();
             for len in 0..sealed.len() {
                 assert!(
                     open(&keys, &sealed[..len], 0, true).is_err(),
@@ -517,6 +549,7 @@ mod tests {
             0,
             &sample_status().encode_body(),
             true,
+            0,
         )
         .unwrap();
 
@@ -568,28 +601,129 @@ mod tests {
             0,
             &sample_status().encode_body(),
             true,
+            0,
         )
         .unwrap();
         assert_eq!(open(&other, &sealed, 0, true), Err(Error::BadMac));
     }
 
     #[test]
-    fn seal_refuses_bodies_over_the_packet_limit() {
+    fn seal_respects_the_send_budget_of_172_minus_the_path() {
         let keys = link_keys();
-        let hdr = header(LinkKind::Replay);
+        let hdr = header(LinkKind::Status);
 
-        // 184 - 12 = 172 without a MAC, 164 with one.
-        assert!(seal(&keys, &hdr, 0, &[0u8; 172], false).is_ok());
+        // Zero-hop: 12 header and 8 MAC bytes leave 152 body bytes in a
+        // 172-byte payload.
+        let mut body = heapless::Vec::<u8, 172>::new();
+        body.resize(152, 0).unwrap();
+        assert_eq!(seal(&keys, &hdr, 0, &body, true, 0).unwrap().len(), 172);
+        body.push(0).unwrap();
+        assert_eq!(seal(&keys, &hdr, 0, &body, true, 0), Err(Error::TooLong));
+
+        // Along 144 path bytes a 28-byte status fits exactly at 172 - 144,
+        // and one more path byte leaves no room for it.
+        let status = sample_status().encode_body();
+        assert_eq!(status.len(), 8);
+        let sealed = seal(&keys, &hdr, 0, &status, true, 144).unwrap();
+        assert_eq!(sealed.len(), 28);
         assert_eq!(
-            seal(&keys, &hdr, 0, &[0u8; 173], false),
+            seal(&keys, &hdr, 0, &status, true, 145),
             Err(Error::TooLong)
         );
-        assert!(seal(&keys, &hdr, 0, &[0u8; 164], true).is_ok());
-        assert_eq!(seal(&keys, &hdr, 0, &[0u8; 165], true), Err(Error::TooLong));
 
-        // open refuses a packet longer than a RAW_CUSTOM payload.
+        // A path longer than the budget leaves no room at all.
+        let empty = seal(&keys, &hdr, 0, &[], true, 152).unwrap();
+        assert_eq!(empty.len(), 20);
+        assert_eq!(seal(&keys, &hdr, 0, &[], true, 153), Err(Error::TooLong));
+        assert_eq!(seal(&keys, &hdr, 0, &[], true, 172), Err(Error::TooLong));
+    }
+
+    #[test]
+    fn open_refuses_packets_over_184_bytes() {
+        let keys = link_keys();
         let mut over = heapless::Vec::<u8, 208>::new();
         over.extend_from_slice(&[0x6b; 185]).unwrap();
         assert_eq!(open(&keys, &over, 0, false), Err(Error::TooLong));
+    }
+
+    #[test]
+    fn a_mac_flag_that_disagrees_with_the_kind_is_refused() {
+        let keys = link_keys();
+        let announce_body = sample_announce().encode_body();
+
+        // Sealing a MAC-bearing kind without its MAC is refused.
+        assert_eq!(
+            seal(
+                &keys,
+                &header(LinkKind::Announce),
+                0,
+                &announce_body,
+                false,
+                0
+            ),
+            Err(Error::Invalid("kind and with_mac disagree"))
+        );
+        // So is sealing a no-MAC kind with one.
+        assert_eq!(
+            seal(&keys, &header(LinkKind::Replay), 0, &[0u8; 147], true, 0),
+            Err(Error::Invalid("kind and with_mac disagree"))
+        );
+
+        // Opening a MAC-bearing kind with `false` is refused, not accepted
+        // without a check.
+        let sealed = seal(
+            &keys,
+            &header(LinkKind::Announce),
+            0,
+            &announce_body,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            open(&keys, &sealed, 0, false),
+            Err(Error::Invalid("kind and with_mac disagree"))
+        );
+
+        // Opening a no-MAC kind with `true` is refused too, by the MAC check
+        // or by the flag check, never accepted.
+        let replay = seal(&keys, &header(LinkKind::Replay), 0, &[0u8; 147], false, 0).unwrap();
+        assert!(open(&keys, &replay, 0, true).is_err());
+    }
+
+    #[test]
+    fn a_forged_announce_is_refused_whatever_the_caller_passes() {
+        let keys = link_keys();
+        let genuine = seal(
+            &keys,
+            &header(LinkKind::Announce),
+            0,
+            &sample_announce().encode_body(),
+            true,
+            0,
+        )
+        .unwrap();
+
+        // A body byte flipped after sealing breaks the MAC, and the header
+        // still says announce, so the flag check refuses it as well.
+        let mut forged = genuine.clone();
+        forged[20] ^= 0x01;
+        assert_eq!(open(&keys, &forged, 0, true), Err(Error::BadMac));
+        assert_eq!(
+            open(&keys, &forged, 0, false),
+            Err(Error::Invalid("kind and with_mac disagree"))
+        );
+
+        // A packet with an announce header and a zero body is refused either
+        // way.
+        let mut zero = heapless::Vec::<u8, 184>::new();
+        zero.extend_from_slice(&hex::<12>("6b1101020304341207000000"))
+            .unwrap();
+        zero.extend_from_slice(&[0u8; 34]).unwrap();
+        assert_eq!(open(&keys, &zero, 0, true), Err(Error::BadMac));
+        assert_eq!(
+            open(&keys, &zero, 0, false),
+            Err(Error::Invalid("kind and with_mac disagree"))
+        );
     }
 }
