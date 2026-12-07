@@ -27,6 +27,9 @@ jobs:
       - name: Peak heap, 32-bit host (matches the 32-bit targets)
         run: cargo run --release --features host --bin host --target i686-unknown-linux-gnu
 
+      - name: RFC 6330 parameter coverage, including K' = 56403
+        run: cargo run --release --features host --bin rfc6330 -- --max
+
   nrf52:
     runs-on: ubuntu-latest
     defaults:

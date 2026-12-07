@@ -44,3 +44,7 @@ panic = "abort"
 [profile.dev]
 opt-level = "s"
 panic = "abort"
+
+[[bin]]
+name = "rfc6330"
+required-features = ["host"]
