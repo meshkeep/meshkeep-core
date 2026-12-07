@@ -1,0 +1,50 @@
+[package]
+name = "raptorq-embedded-spike"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Own workspace: this spike is not a member of the meshkeep-core workspace.
+[workspace]
+
+[features]
+default = []
+host = []
+nrf52 = ["dep:cortex-m", "dep:cortex-m-rt", "dep:panic-halt", "dep:embedded-alloc"]
+esp32s3 = ["dep:esp-hal", "dep:embedded-alloc"]
+
+[dependencies]
+raptorq = { version = "=2.0.2", default-features = false }
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"], optional = true }
+cortex-m-rt = { version = "0.7.5", optional = true }
+panic-halt = { version = "1.0.0", optional = true }
+embedded-alloc = { version = "0.7.0", optional = true }
+esp-hal = { version = "1.2.3", features = ["esp32s3"], optional = true }
+
+[[bin]]
+name = "host"
+required-features = ["host"]
+
+[[bin]]
+name = "nrf52"
+required-features = ["nrf52"]
+
+[[bin]]
+name = "esp32s3"
+required-features = ["esp32s3"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+panic = "abort"
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+
+[[bin]]
+name = "rfc6330"
+required-features = ["host"]
