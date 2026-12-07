@@ -3,7 +3,7 @@ fn main() {
     println!("cargo:rerun-if-changed=memory.x");
     if std::env::var("CARGO_FEATURE_NRF52").is_ok() {
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        std::fs::copy("memory.x", out.join("memory.x")).unwrap();
+        std::fs::copy("nrf52-memory.x", out.join("memory.x")).unwrap();
         println!("cargo:rustc-link-search={}", out.display());
         println!("cargo:rustc-link-arg-bins=-Tlink.x");
     }
