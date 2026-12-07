@@ -14,8 +14,11 @@ use meshkeep_core::fec::{Decoder, Encoder, Oti};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// Groups whose vectors are committed. `large` is generated in CI only.
-pub const COMMITTED_GROUPS: &[&str] = &["long-messages", "area-pushes", "rfc-coverage"];
+/// Groups whose vectors are committed and checked on every push to `main`.
+pub const COMMITTED_GROUPS: &[&str] = &["long-messages", "area-pushes", "rfc-coverage", "spread"];
+
+/// Group generated and checked in CI on `v*` tags only (OpenRQ takes minutes).
+pub const RELEASE_GROUP: &str = "release";
 
 /// One test case: object parameters, which symbols to compare and which
 /// symbol sets to decode.
@@ -145,8 +148,75 @@ impl Case {
                 mixed.extend(keep.into_iter().chain(repair).map(|e| (b, e)));
             }
             self.decode.push(("mixed".into(), mixed));
+            self.add_k_sets(&blocks);
         }
         self
+    }
+
+    /// Decode sets at exactly K and K+1 received symbols per block, with
+    /// several loss patterns. Sets below K+2 fail now and then; OpenRQ records
+    /// whether each decodes and Meshkeep must agree.
+    fn add_k_sets(&mut self, blocks: &[(u8, u32)]) {
+        // Repair symbols only, the first K and K+1 of them.
+        for (tag, extra) in [("k", 0), ("k1", 1)] {
+            let set = blocks
+                .iter()
+                .flat_map(|&(b, k)| (k..2 * k + extra).map(move |e| (b, e)))
+                .collect();
+            self.decode.push((format!("repair-only-{tag}"), set));
+        }
+        // Random source loss, padded with random repair symbols, at K and K+1.
+        let patterns = [("mixed-k", 0, 0x5eed_0002), ("mixed-k1", 1, 0x5eed_0003)];
+        for (name, extra, salt) in patterns {
+            let mut rng = Rng::new(self.seed ^ salt);
+            let mut set = Vec::new();
+            for &(b, k) in blocks {
+                let mut keep: Vec<u32> = (0..k).filter(|_| rng.below(2) == 0).collect();
+                if keep.len() as u32 == k {
+                    keep.remove(rng.below(k) as usize);
+                }
+                let mut repair: Vec<u32> = Vec::new();
+                while ((keep.len() + repair.len()) as u32) < k + extra {
+                    let e = k + rng.below(4 * k + 16);
+                    if !repair.contains(&e) {
+                        repair.push(e);
+                    }
+                }
+                set.extend(keep.into_iter().chain(repair).map(|e| (b, e)));
+            }
+            self.decode.push((name.into(), set));
+        }
+        // Two more random patterns at exactly K: K distinct ESIs from 0 to 2K+1.
+        for (name, salt) in [("random-k-a", 0x5eed_0004), ("random-k-b", 0x5eed_0005)] {
+            let mut rng = Rng::new(self.seed ^ salt);
+            let mut set = Vec::new();
+            for &(b, k) in blocks {
+                let mut chosen: Vec<u32> = Vec::new();
+                while (chosen.len() as u32) < k {
+                    let e = rng.below(2 * k + 2);
+                    if !chosen.contains(&e) {
+                        chosen.push(e);
+                    }
+                }
+                set.extend(chosen.into_iter().map(|e| (b, e)));
+            }
+            self.decode.push((name.into(), set));
+        }
+        // A burst of lost source symbols (a quarter of K, at least one),
+        // replaced by the first repair symbols: exactly K received.
+        let mut rng = Rng::new(self.seed ^ 0x5eed_0006);
+        let mut set = Vec::new();
+        for &(b, k) in blocks {
+            let len = (k / 4).max(1);
+            let start = rng.below(k - len + 1);
+            set.extend(
+                (0..k)
+                    .filter(|e| *e < start || *e >= start + len)
+                    .map(|e| (b, e)),
+            );
+            set.extend((k..k + len).map(|e| (b, e)));
+        }
+        self.decode.push(("burst-k".into(), set));
     }
 }
 
@@ -166,16 +236,22 @@ fn case(group: &'static str, name: String, f: u64, t: u16, z: u8, n: u16, al: u8
     }
 }
 
-/// All cases except `large`.
+/// Every committed case.
 pub fn cases() -> Vec<Case> {
     let mut v = Vec::new();
 
     // Long messages (wire format): T 90, Z 1, N 1, Al 1, K 1 to 4.
     for k in 1..=4u64 {
         for (tag, f) in [("full", 90 * k), ("short", 90 * k - 89)] {
-            v.push(
-                case("long-messages", format!("long-k{k}-{tag}"), f, 90, 1, 1, 1).with_sets(true),
-            );
+            let mut c =
+                case("long-messages", format!("long-k{k}-{tag}"), f, 90, 1, 1, 1).with_sets(true);
+            // K+1 pieces are sent (ESI 0 to K); any one lost leaves exactly K.
+            let k = k as u32;
+            for lost in 0..=k {
+                let set = (0..=k).filter(|e| *e != lost).map(|e| (0, e)).collect();
+                c.decode.push((format!("lose-{lost}-of-k1"), set));
+            }
+            v.push(c);
         }
     }
 
@@ -185,6 +261,13 @@ pub fn cases() -> Vec<Case> {
         let f = k * u64::from(t) - u64::from(t / 3);
         let small = (t - 2) % 8 == 0;
         v.push(case("area-pushes", format!("area-t{t}-k{k}"), f, t, 1, 1, 1).with_sets(small));
+    }
+    // F = K*T, as area pushes are sent on the wire.
+    for t in 2..=148u16 {
+        let k = u64::from((t + 13) % 32 + 1);
+        let small = (t - 2) % 8 == 4;
+        let f = k * u64::from(t);
+        v.push(case("area-pushes", format!("area-t{t}-k{k}-full"), f, t, 1, 1, 1).with_sets(small));
     }
     for t in [2u16, 148] {
         for k in 1..=32u64 {
@@ -256,28 +339,36 @@ pub fn cases() -> Vec<Case> {
     for k in [1u64, 2, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 26, 27] {
         v.push(rfc(&format!("kprime-k{k}"), k, 16, 1, 1, 1, 5));
     }
+
+    // A spread of larger K, up to about K' = 1000.
+    for k in [33u64, 64, 101, 160, 256, 400, 640, 1000] {
+        v.push(case("spread", format!("spread-k{k}"), k * 4 - 1, 4, 1, 1, 1).with_sets(true));
+    }
     v
 }
 
-/// The single largest case: K' = 56403. Generated and checked in CI only.
-pub fn large_cases() -> Vec<Case> {
-    let k: u32 = 56_403;
-    let mut c = case(
-        "large",
-        "kprime-max".into(),
-        u64::from(k) * 4 - 3,
-        4,
-        1,
-        1,
-        1,
-    );
-    c.encode = vec![(0, 0, 8), (0, k - 8, k + 8), (0, 65528, 65536)];
-    // Drop the first quarter of the source symbols, replace them with
-    // repair symbols, plus two more.
-    let drop = k / 4;
-    let set: Vec<(u8, u32)> = (drop..k).chain(k..k + drop + 2).map(|e| (0, e)).collect();
-    c.decode = vec![("mixed".into(), set)];
-    vec![c]
+/// Larger K up to about K' = 16000, for `v*` tags only. One encode and one
+/// K+2 mixed decode each: OpenRQ's cost grows roughly as K cubed.
+pub fn release_cases() -> Vec<Case> {
+    [2000u32, 4000, 8000, 16000]
+        .into_iter()
+        .map(|k| {
+            let mut c = case(
+                RELEASE_GROUP,
+                format!("release-k{k}"),
+                u64::from(k) * 4 - 3,
+                4,
+                1,
+                1,
+                1,
+            );
+            c.encode = vec![(0, 0, 8), (0, k - 8, k + 8)];
+            let drop = k / 4;
+            let set = (drop..k).chain(k..k + drop + 2).map(|e| (0, e)).collect();
+            c.decode = vec![("mixed".into(), set)];
+            c
+        })
+        .collect()
 }
 
 /// Cases in the harness's line format.

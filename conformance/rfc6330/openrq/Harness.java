@@ -426,6 +426,9 @@ public final class Harness {
                     System.out.println("FAIL " + c.name + "/" + c.decodeNames.get(i) + ": OpenRQ decoded wrong data from Meshkeep symbols");
                     caseOk = false;
                 } else if (got == null) {
+                    // Not a failure here: below K+2 symbols a set may not
+                    // decode. Agreement with Meshkeep on whether each set
+                    // decodes is enforced by the golden test, not by this.
                     System.out.println("note " + c.name + "/" + c.decodeNames.get(i) + ": set does not decode in OpenRQ");
                 }
             }

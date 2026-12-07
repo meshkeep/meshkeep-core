@@ -15,12 +15,22 @@
         [0, 2, "2d2a52f4124ffd120518e5aa1d2b7dbd5b20a1f0d10c0f42cf2a2e01ed94e90ca4b8e62f293f084669363667f2274efffc3304588cc5b0b96225f9083c5c3f2c0d6e3ffeef754362a9b8ae7aeeb495764f4a4802ad7d9df524e6"],
         [0, 3, "d5069d3ed0b456d0577e289c2944cc1bf5a8702bc13ff9c92e06134202db173f274cee51c0052adc8d6d6d36af7bf6d2143a1533a580660e61ff432ac32605977d5e059086e68b615a4c891fc4739920b4e367844fccb37cbdee"],
         [0, 11, "39c930ce1a98c31a6ec6059da88697e93d150eefb563b2b4ccc9e84f47f166636087d4a718234295322e2ecf71e5d75d8c4021ec3710c5c8a17be242f2cd23762cc22312d9d5fba14c87bc6796e4be0498f6689e6d97fc8134d4"],
+        [0, 14, "16d03ec8ae449fae4c36a9ed7a95a20f694830c1cc1bd41a79d0d945bb10b21b7c43669c1fb812138fefef1e4b8e0115daa309a626e151065204961277afb8535e49b85031b05f522243e4647458557f4408828a2ba2478d4166"],
         [0, 16, "555a03682287792262e69f1884e23b58129e64b29473a64cc55a80b836d7ec73063a4a388f77a996ae6666b0df913f14c104dac731019382d2fca3a9a21d77edcba177ac5b92f4d2cd3ac234e3496f4787e5886d173bc6d0444a"],
         [0, 18, "0caad516f34de1f3d24aabe69890adc7221365fed7256b5201aa423a66238e25b715e578e4ffcdbac20808938ab57795dbdae86c69b8d82f41c109cdb184ff361f64ffaf12606841a8150e0b2830192e4d9feb7440add42cfbe5"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 16], [0, 11], [0, 18]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 16], [0, 11], [0, 18]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 1]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 1], [0, 2]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 14]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 14], [0, 18]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 2]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 2]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 1]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0]]}
       ]
     },
     {
@@ -34,12 +44,23 @@
         [0, 1, "a60000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"],
         [0, 2, "560000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"],
         [0, 3, "880000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"],
+        [0, 7, "1a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"],
         [0, 8, "2e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"],
+        [0, 11, "110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"],
         [0, 17, "1b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 1], [0, 17], [0, 8]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 1], [0, 17], [0, 8]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 1]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 1], [0, 2]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 7]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 7], [0, 11]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 0]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 0]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 1]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0]]}
       ]
     },
     {
@@ -56,12 +77,24 @@
         [0, 4, "d2855ba9c45d16bfaac61042421ba951fab159ee249eed4a146c9d27dbedeca246610bcc393e3734f5f02318bb86b303947585c2ab85996d6cb187b5026179512d111fc1775223d7275f5696fc61a5677e3b70894d258014f2f7"],
         [0, 5, "9662a360a28b78f858b14c0e5ee7b36429660a2ccb954d3c9dd6e8cb7d935a9096aeb951800348fbe7e9ed2f837beaf5bd970547e685143d0933e9bb4b16446b9ec556eac29d088f8f66e46833fae00e935ddefb56d881762cab"],
         [0, 6, "3b2480cf60b3c65f5aff3686d8d18c7e000ad5290541f4040ec75f0bc98c48f8427fcb8d03f3bd6ffa0728a619884b8d4ae0424b4c8b29eef3359c459b2d9bdd101876c220841f8bcc215a436a0c3edf18500e77b494b4d6ba98"],
+        [0, 12, "a6b089a77993076406af8bfab40b798d8d131563b8ad6cac433334289ed9a1428a505d2c924febd1c4229978f0d6c322cd046fe0b7dfbbac6d3dcb5b93d1a02d41abb787ca2f3dfdfbdc70b366956df1b8e7118c55fef9ac4afc"],
         [0, 14, "6a15683c9aea688925f2d267c7d58790b85f696483e0cf26f1a973eaa36ec68dd6c72344c12fbba9e94e3a31e34e149edb63db9f63c60a450af55064d8aa618e2bfa36b18716ede3626378225e6f984827284a830782753a973f"],
+        [0, 16, "2e62da1d051dee53ab6c3dd203bf4a9dacf475bf2d13d73184ea6fb3ac329d917b1e9cafd6f0cd9a5bee6167e23d0f259698f95151c7e51467f09c97df088dffd48d98c283621450111003b3f4726180c79437dfb8dac5fb0581"],
         [0, 21, "d7d458fb658dd6e1d962943ccfb9bb8be3d4945527a9ad837e64c636d3f58a9ac82b7fc8148a75862adc38930428f763389f9af12cf4a118775d1b6d96769b05d9dcf10308bb8e093047c8c1f1e9d1f2c78fb213f831f60de150"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 2], [0, 3], [0, 4], [0, 5]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 1], [0, 6], [0, 14], [0, 21]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 1], [0, 6], [0, 14], [0, 21]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 2], [0, 3]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 2], [0, 3], [0, 4]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 1], [0, 16]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 1], [0, 16], [0, 12]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 3], [0, 0]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 3], [0, 0]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 0], [0, 2]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1], [0, 2]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0], [0, 2]]},
+        {"name": "lose-2-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1]]}
       ]
     },
     {
@@ -77,14 +110,26 @@
         [0, 3, "ba0349b6b046e24dd740183cff9b0acb54a6610bbb1a94d344b85dfa8a14020f6996bd6cf826ffddbd46d23ec53bdd55ecbeb053dc7d05a5a6a5eb9a1c163d1fa4673e462c02191ca0e6dc9e8e340a325f042238182f3086e7ca"],
         [0, 4, "b8c625f766dcfb30504d7ec3d222ae3b0ca3a7ec8afadb45584c6485344184f98d5f1bda0139d2fe1bdc07478010fe4e40dd66dfbccc5765a36593606bc581ad273647dc97843c6b32eebc7521e9ae78e0152cd67e51fc0bac79"],
         [0, 5, "5e6d2038e2e4e047c93e4f37185e73e1d8b9f1a341f29aae592cc6af0fe6bdc43f279b8812c518ba9be47e8af53dba08f4f6e2d26ad9b7d4b9d4fe8e285be745042b8ae4b6bd9f2863876ae968f973237b67a2504fdb9ea65731"],
+        [0, 8, "013f94fb8557cbc05d29e52b6f8882ec30b6a69712cf4b097d2d8d2ed0192ac30e616c4f04e46fdf6c571c013a40df251d53855bca174189b689769db1333e8e9cd80157662af0b1c89fcac9848382fda754b07fe559d72c8af9"],
         [0, 13, "8daede0849f220a0fdb319b0d6ccc39a28edf5521b26e083cdb54539b89b3f2c09df5ae60696d63e5af2128f27603eb99df449f8af92ef43ed434d5d67a421c9d2b48ff2553f8867ac5eaf23c64cc30d7a7ee8ce19fb323acf0b"],
         [0, 14, "2d576f04aa791050f0d782586b66ef4d14f8f429831370cfe8d4ac925cc391168ae12d73034b6b1f2d7909c99d301fd2c07aaa7cd949f9aff8afa8a0bd529eea695ac979a49144bd562fd99f6326ef883d3f746782f3191de98b"],
         [0, 16, "2159d3c97bf3030f1141f2801a29cb3fca9ed8fc879c09cd9dde58f1498b6e207d6735969f1c1ada35f3faee2805dafd146c7b4fedf6ebc79ec7911e2ee5b777f06aeef3d76ec52e2cdfedc29525cb9736dcc05cf28ef930e808"],
-        [0, 17, "0bd53024939690ea2321e6a21471c41fb46b077cef8bd7f9fb3aa57686956da6aeba58cc1b2914e7589641cf01ade70c8e8d93bb5f3b62be6bbe81c93cf81ae906b0cf96ed6d5e3cdc4a5f135c0bc4bcc8daf378e638d1f5f2a7"]
+        [0, 17, "0bd53024939690ea2321e6a21471c41fb46b077cef8bd7f9fb3aa57686956da6aeba58cc1b2914e7589641cf01ade70c8e8d93bb5f3b62be6bbe81c93cf81ae906b0cf96ed6d5e3cdc4a5f135c0bc4bcc8daf378e638d1f5f2a7"],
+        [0, 23, "5b0b670a1c4028888556589c6dff3a3222918fc8d4a1d86ab9df13709674f9274c21c251893d6dbfc2409865e778bfd0fdc91cc64d381d9a919a190db78d6ebc6899654007f9aab787c74de2795f3a49eaefd273580cb0ba35c0"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 2], [0, 3], [0, 4], [0, 5]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 14], [0, 13], [0, 17], [0, 16]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 14], [0, 13], [0, 17], [0, 16]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 2], [0, 3]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 2], [0, 3], [0, 4]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 8], [0, 23]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 8], [0, 23], [0, 3]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 3], [0, 5]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 3], [0, 5]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 0], [0, 2]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1], [0, 2]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0], [0, 2]]},
+        {"name": "lose-2-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1]]}
       ]
     },
     {
@@ -103,11 +148,24 @@
         [0, 6, "eedf8417da95d582e40671cc1584563aba1faa55fd90696a1ac912d163e5cfc4dc5732c59065ed36226c11a489b8ff76449001960d5ff6a9b150599764bc6d8a8171fb0d4f42c62854788a8eb2c70f008f56399f9eaf158a4a23"],
         [0, 7, "964ea459a296553eb588120bb5e4d5aa6f59a6d1a6206cd49e8d35c7b3a1fef19c3ac33ba8a1f9abecd065cdc9471abd4add39a1058118ecfec44a830e6ec1ebd307a4485d5616c2b22e7d02282940085cb207a5d3e3d7dabcc5"],
         [0, 13, "86ffc41dd6392f41e80e68d2818556a8775ecfc55ea31bd07ed326e54d48f598f0e5244bf46645283ef4fabf1eaf3f46ca78f55b9e51fbda03b220f82ed9c2d22121a2c1ce9361a0c573c50dab6b3da28c2e531de0d684055a92"],
-        [0, 21, "477fa60ffd36a7311990959f9deb09e2048506f47e4e5502490e79dd4385519fdcaa32af2f430965ae0cf7c74c5ec7f5ca454b8f927b12cff08d4f49e15eb73283386f2599b1ed02c583bc6b1a3ae6ff8afbabb6d12c7ac5e406"]
+        [0, 21, "477fa60ffd36a7311990959f9deb09e2048506f47e4e5502490e79dd4385519fdcaa32af2f430965ae0cf7c74c5ec7f5ca454b8f927b12cff08d4f49e15eb73283386f2599b1ed02c583bc6b1a3ae6ff8afbabb6d12c7ac5e406"],
+        [0, 27, "3a86c57d0c6f08fd5058c43d2ca95c84ea72319a517d98241095cabb194d9ca847ce3aca8e365cb67260ea66e18eaccf55678bc2e80cb93b2b8c3f2846867f5dd21cb8ea8acc1d2e609c106a1bcf7e074ae5d9b900e44c2349f7"],
+        [0, 28, "4f49f659a9f72425a15c448fc9f1e39fc163a5861a641306a28d06052785d570753897c3613b266918b62e0f66393471cc4e998e17d9f802c8510b12545766dc37e3b838dbf17d69d3e85e8206dfaade967b913d153fd40fb420"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 3], [0, 4], [0, 5], [0, 6], [0, 7]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 21], [0, 6], [0, 13]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 21], [0, 6], [0, 13]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 3], [0, 4], [0, 5]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 3], [0, 4], [0, 5], [0, 6]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 27]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 27], [0, 28]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 2], [0, 3], [0, 6]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 2], [0, 3], [0, 6]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 3]]},
+        {"name": "lose-2-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3]]},
+        {"name": "lose-3-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 2]]}
       ]
     },
     {
@@ -126,11 +184,24 @@
         [0, 6, "d279c9e4ddfa051edd4df6c6ad11d511137fd291d97a6f4bc84e6efd496af6238b1ca8e6a16d4455ad4bf93dbeb19e4779344b520938be1fb3680e5d6d941e914118b74fb2e11bfe645f2251dc0c41559345052a547aa7a4ac36"],
         [0, 7, "dae2d2c9bdd6935fc9b97c71716e4781ada1fb5d011d28f03120250341741157387fffaedd50b8dfc400ed9fc4a7c203407fca92f232da2629404aaec50d1433a64c35ca68b21498e9fe1751187cf87c94b73bd163a63f6221ed"],
         [0, 12, "8289213395b3ab6563c8035b4d706bb503f8d3e8bba4004038abbf4e9292d7df237d55faaabc6e42eaf03d270f47be37642c3b29b366192c1c659af1e7d41a99df8f19eee869bdeb708e48283eab2ccc6217bf9acb6b9353a4a7"],
-        [0, 18, "0ff9548ba6dca38057b9dc85688f1118f2ab0fabd1fbea04a5274a48263b69be412bb09fc6147d4a3b79851918ad22973e9af2efee7334d18053cf67a23b7e49eaf9a16eb6d7c54704024eb52e36114b394c8ba1867804c1640a"]
+        [0, 15, "0c2feb8b5e746fc4c9dfcdf5da17ab9e40be5882d915e1df5bc9e6fc9b944edb330f59c1e73bb0743ec6fb14b0e3dd49b69b1aa034461e54a4603f584ce2504382a9c6aa8dd7cc969bfcccdb51b717d344cb67786f98ad0e0a0e"],
+        [0, 18, "0ff9548ba6dca38057b9dc85688f1118f2ab0fabd1fbea04a5274a48263b69be412bb09fc6147d4a3b79851918ad22973e9af2efee7334d18053cf67a23b7e49eaf9a16eb6d7c54704024eb52e36114b394c8ba1867804c1640a"],
+        [0, 20, "18590257a6758badbeb357807f9c576f3c4cf88bf1b8f58993fabac4df44fd879c3ff289b3774c88c626ac00dcd2eb96c99785a52733adfa11883c7807fb205628dd8c3310ec35d7dd46aba656aad635045934b8ca9a4130b97f"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 3], [0, 4], [0, 5], [0, 6], [0, 7]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 0], [0, 6], [0, 3], [0, 18], [0, 12]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 0], [0, 6], [0, 3], [0, 18], [0, 12]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 3], [0, 4], [0, 5]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 3], [0, 4], [0, 5], [0, 6]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 0], [0, 20], [0, 5]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 0], [0, 20], [0, 5], [0, 15]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 6], [0, 5], [0, 7]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 6], [0, 5], [0, 7]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 3]]},
+        {"name": "lose-2-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3]]},
+        {"name": "lose-3-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 2]]}
       ]
     },
     {
@@ -150,14 +221,29 @@
         [0, 7, "eae1553ce6cafda9a8a790d7e92bd3ad6e5161ffa54b99efe41f9ffe957d08d8eff2723e05862231cae13c741299f82305fbc8afb58205a82f75418195ea0dd95c8c074bb2a61625ae3fe6f97624df4775d9da4d56b3f656efb2"],
         [0, 8, "85721a2d9a5869888942030bd7f0799677361f05c4378d23288f54acc55eb9369e7c81e44db6a72f841a6ea834fdb4a418d0ee450bf3f29e7028c12811b7d525b020b410b211e06beb24157c17a796c315fd1e2b8cfda8d9f376"],
         [0, 9, "4e0191fbc59fd4185f3b6e2d4b04cfc7fd328b8fe940584f880bad9c1d682d4b36b81d047f220c56fad9107531a7c0a234e512c16ee343486dc23d52538532983a7504f05ca19af6afc76447cfc5137c63a1031f874fc848a83d"],
+        [0, 11, "331116168206e83490682dfa93239f9b912efb956f3d4fd6174c800b5949ef7da5719de41ddbb47d6fbdfb50d170e6a7ceabd80c1fc0a9fdf752a30fe06438f14d3c4087732ce9430cd8de15b9c2c7095838233b4da3bbb731db"],
+        [0, 19, "f724ac7ccfdb93ad15bcc6235ac3974c7e2db8eebf590dc45670c10881684a499ec008762a10482a36b0927447fc6c6b84f396b99c31b54d531c67f8f383c23b10a0d1e2edfd54f5a27e91f9b56375265785de34cbe82c76506a"],
         [0, 21, "9a4299d57b93b6ef5c6315849b9dac50f405232efcfe7410a82d67dd2e28880fb967f8c5e1ef501d009c160f8d95aaa47ea70ef1b048c336976c9eb962e6ee49db72d2e7db9b6bc337daf81204a07d3471838680239e6cf83730"],
         [0, 22, "95ce358623997bfea54603e0f1f85d584c1aa5a4ee26663a0b6eb1c51e13d8c67e881611c6e63105a92b58a6fd1fb389f53f98f71b02e70158bd22d5ff00d59b1738dbc7ef3e4fe776bedbbbf19ffeda141284597b911d3ead9c"],
         [0, 29, "1c46f12a8983cbefbb58ff882af604192b8dd45da51ee0f08379df861ea2524f2db69229fdc21071be51548a9dc782a99d543dfe2fc4ce01d36dcf24b55327533b41b57b18a59bc1c73d3ffad2ddad66781a2cf2783b6bba18ea"],
+        [0, 30, "0fc01beb2698df2e2f625358b84f0f9f6a923c359f78f240f0f5f5e2e91e597d5e54f43afc274d7a15c838d8db599e68085cf27077d7fa8c60efe0c6213ae32953aecb31317f7b8e7360d87ed5c85030cd852313cecc8781031b"],
         [0, 33, "1dc5f94029116e04bd1b56f4b3e844e1107cd9111a12942bb26f5ef61415429171327a482f966a1bfc51ae005565944881085e1629b3b0e57c6926796669cfe24c2cd6a95f5b42d00c417700c347aa61225c04799d5bda20bfd8"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 4], [0, 5], [0, 6], [0, 7], [0, 8], [0, 9]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 2], [0, 33], [0, 29], [0, 21], [0, 9], [0, 22]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 2], [0, 33], [0, 29], [0, 21], [0, 9], [0, 22]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 4], [0, 5], [0, 6], [0, 7]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 4], [0, 5], [0, 6], [0, 7], [0, 8]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 2], [0, 11], [0, 30], [0, 8]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 2], [0, 11], [0, 30], [0, 8], [0, 19]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 1], [0, 7], [0, 8], [0, 9]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 1], [0, 7], [0, 8], [0, 9]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 2], [0, 4]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3], [0, 4]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 3], [0, 4]]},
+        {"name": "lose-2-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3], [0, 4]]},
+        {"name": "lose-3-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 2], [0, 4]]},
+        {"name": "lose-4-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 2], [0, 3]]}
       ]
     },
     {
@@ -177,13 +263,27 @@
         [0, 7, "ab0a24580b4618cc50a51e4559475f78481fc3aeb2a2adc7cc63ea01019ef92aeb38b2ce586faa896d981ac64df630862612073f03001113d148f1c874f419e1462113de17cfd19cbc7b2a5018e8eb07b39332188eb87d1a55fb"],
         [0, 8, "de23bdd0d90e4bdd4d28a1dd578896579261779ebaf30270917a53f5e52f02019c387b1373ab3f9ede877a7afdd85ba76150dde5fde6f9f3a83e26fb20946403abc01a5d9328c65388ab40b78309cea6fd1796879641e6754f4f"],
         [0, 9, "000f7e06bd5489d5d60ac91d6e904ac7da42c36ed4eadef2de30a28d6ca5aba1fe43512f61d92d06246fdd247a27c75fbba69197143f1f95d681d963bfedd5b3af4e7a7a7fbd5be8a6dff155048e4610cf6fce4a57b7e4e80f6e"],
+        [0, 12, "8823541e0db82c0231bbb6f62c0775b95d3be9023f6183d73d8f2dea2b93a6c5e745fd6cd0cd45e4dbd86a6c317bd333fb2a4c797f59911feb17639c579a0fe0a3814aa0df657df8896eaacc8cdf5603433886446b7de533bbaf"],
         [0, 14, "0b7101b04ef74c89f27c998c64387bf5d2d4457d657d0d6de36ff250ffc5578d9e6b7ca2460686c2ca8d0ade14b4ef949f40a53489976e31620d8cbe412aa9dd2149c2fdce36740c6e1f6fa822cfb67b06b26c1d2fd5b0eccfec"],
         [0, 15, "3cd743ea63228a65baf67c2c8eb3310cf10b3879f8ddc318b411a8737af76b7a9d94a8eb4e684b3d1c53be675fb06cfdc3724d62b5e74e9858b888f9f30294f91b1a8404be0ab285ec379a17ea7ec8eb76066ad859462385cf7d"],
-        [0, 16, "403076acd4a4b40c910770790802b47a8816a49c1b377270a0971dded665a2c3f0d8b29f9cc66ee1d6db5fdc741faab3a351b8b40a9552b76693d1cfd56ff9929eb784c555cf6aa4ff5ca38a6a2557eb658aa96a57fda103dcef"]
+        [0, 16, "403076acd4a4b40c910770790802b47a8816a49c1b377270a0971dded665a2c3f0d8b29f9cc66ee1d6db5fdc741faab3a351b8b40a9552b76693d1cfd56ff9929eb784c555cf6aa4ff5ca38a6a2557eb658aa96a57fda103dcef"],
+        [0, 23, "a8788913501236e9e2c5291009a94a5427ba33522f284b2675962337785505095be6de491798bd8bd0cda94ae2904d6408483ced7dc6c011fcc63df1245c1e7020028384d2d967c776d291b2c4a70ceb6e5f3c53c6eadf90d2c8"]
       ],
       "decode": [
         {"name": "repair-only", "decodable": true, "symbols": [[0, 4], [0, 5], [0, 6], [0, 7], [0, 8], [0, 9]]},
-        {"name": "mixed", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3], [0, 15], [0, 14], [0, 16]]}
+        {"name": "mixed", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3], [0, 15], [0, 14], [0, 16]]},
+        {"name": "repair-only-k", "decodable": true, "symbols": [[0, 4], [0, 5], [0, 6], [0, 7]]},
+        {"name": "repair-only-k1", "decodable": true, "symbols": [[0, 4], [0, 5], [0, 6], [0, 7], [0, 8]]},
+        {"name": "mixed-k", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3], [0, 12]]},
+        {"name": "mixed-k1", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3], [0, 12], [0, 23]]},
+        {"name": "random-k-a", "decodable": true, "symbols": [[0, 2], [0, 6], [0, 0], [0, 3]]},
+        {"name": "random-k-b", "decodable": true, "symbols": [[0, 2], [0, 6], [0, 0], [0, 3]]},
+        {"name": "burst-k", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3], [0, 4]]},
+        {"name": "lose-0-of-k1", "decodable": true, "symbols": [[0, 1], [0, 2], [0, 3], [0, 4]]},
+        {"name": "lose-1-of-k1", "decodable": true, "symbols": [[0, 0], [0, 2], [0, 3], [0, 4]]},
+        {"name": "lose-2-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 3], [0, 4]]},
+        {"name": "lose-3-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 2], [0, 4]]},
+        {"name": "lose-4-of-k1", "decodable": true, "symbols": [[0, 0], [0, 1], [0, 2], [0, 3]]}
       ]
     }
   ]
