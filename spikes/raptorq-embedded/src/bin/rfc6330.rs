@@ -2,7 +2,7 @@
 //! Round trip with the first K/4 source packets dropped.
 use raptorq::{Decoder, Encoder, ObjectTransmissionInformation};
 
-fn round_trip(label: &str, f: u64, t: u16, z: u8, n: u16, al: u8) {
+fn round_trip(label: &str, f: u64, t: u16, z: u8, n: u16, al: u8) -> bool {
     let mut s: u32 = 0x6330_0001;
     let data: Vec<u8> = (0..f)
         .map(|_| {
@@ -34,17 +34,23 @@ fn round_trip(label: &str, f: u64, t: u16, z: u8, n: u16, al: u8) {
             break;
         }
     }
-    println!("{label}: F={f} T={t} Z={z} N={n} Al={al} ok={}", out.as_deref() == Some(&data[..]));
+    let ok = out.as_deref() == Some(&data[..]);
+    println!("{label}: F={f} T={t} Z={z} N={n} Al={al} ok={ok}");
+    ok
 }
 
 fn main() {
-    round_trip("small", 4 * 90, 90, 1, 1, 1);
-    round_trip("multi-block", 600 * 40, 40, 3, 1, 1);
-    round_trip("sub-blocks", 200 * 64, 64, 1, 4, 8);
-    round_trip("align4", 100 * 20, 20, 1, 1, 4);
-    round_trip("multi-block+sub-blocks", 900 * 32, 32, 2, 2, 4);
+    let mut ok = true;
+    ok &= round_trip("small", 4 * 90, 90, 1, 1, 1);
+    ok &= round_trip("multi-block", 600 * 40, 40, 3, 1, 1);
+    ok &= round_trip("sub-blocks", 200 * 64, 64, 1, 4, 8);
+    ok &= round_trip("align4", 100 * 20, 20, 1, 1, 4);
+    ok &= round_trip("multi-block+sub-blocks", 900 * 32, 32, 2, 2, 4);
     if std::env::args().any(|a| a == "--max") {
         // K' = 56403, the RFC maximum, one source block.
-        round_trip("k-prime-max", 56403 * 4, 4, 1, 1, 1);
+        ok &= round_trip("k-prime-max", 56403 * 4, 4, 1, 1, 1);
+    }
+    if !ok {
+        std::process::exit(1);
     }
 }

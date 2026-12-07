@@ -36,6 +36,7 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 
 fn main() {
+    let mut failed = false;
     println!("pointer_width_bits={}", usize::BITS);
     for case in CASES {
         // Loss patterns: none dropped, and first K/2 source packets dropped
@@ -44,11 +45,15 @@ fn main() {
             let base = CUR.load(Relaxed);
             PEAK.store(base, Relaxed);
             let ok = run_case(case, drop, repair);
+            failed |= !ok;
             let peak = PEAK.load(Relaxed) - base;
             println!(
                 "K={} T={} drop={} repair={} ok={} peak_heap_bytes={}",
                 case.k, case.t, drop, repair, ok, peak
             );
         }
+    }
+    if failed {
+        std::process::exit(1);
     }
 }

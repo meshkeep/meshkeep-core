@@ -1,14 +1,9 @@
 name: raptorq-spike
 
-# Spike workflow. Push only, never pull_request. The spike branch is listed so
-# the cross builds can run before merge; drop it once the PR is merged.
 on:
   push:
-    branches: [main, raptorq-spike]
-    paths:
-      - "spikes/raptorq-embedded/**"
-      - ".github/workflows/raptorq-spike.yml"
-  workflow_dispatch:
+    branches: [main]
+    tags: ["v*"]
 
 jobs:
   host:
