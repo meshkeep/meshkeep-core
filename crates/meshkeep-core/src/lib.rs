@@ -13,6 +13,8 @@ pub mod identity;
 #[cfg(feature = "alloc")]
 pub mod invite;
 pub mod keys;
+#[cfg(feature = "alloc")]
+pub mod message;
 pub mod raw;
 pub mod record;
 pub mod time;
@@ -23,6 +25,10 @@ pub use identity::{packet_hash, region_key, transport_code};
 #[cfg(feature = "alloc")]
 pub use invite::{Invite, InviteUpdate, generate_region, validate_region};
 pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};
+#[cfg(feature = "alloc")]
+pub use message::{
+    GapChange, MessageId, MessageIndex, Seen, SenderStream, StreamGaps, attempt, attempt_prefixes,
+};
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 pub use record::{Content, Opened, RecordHeader};
 pub use time::{FakeWallClock, Millis, WallClock};
