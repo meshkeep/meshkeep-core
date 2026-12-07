@@ -18,11 +18,12 @@ use crate::types::PacketHash;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// A region name is stored in 31 bytes including the terminator
-/// (`src/helpers/RegionMap.h` L18), so at most 30 characters fit, the leading
-/// `#` included. A longer name is cut short silently by the firmware, which
-/// changes its key.
-const MAX_REGION_NAME: usize = 30;
+/// A repeater stores a region name in 31 bytes including the terminator
+/// (`src/helpers/RegionMap.h` L18), so a stored name is at most 30 characters.
+/// A stored name without a leading `#` gets one added before the key is
+/// computed (`src/helpers/RegionMap.cpp` L177-185), so a hashtag key can hash
+/// `#` plus 30 characters: 31 bytes in all.
+const MAX_REGION_NAME: usize = 31;
 
 /// `SHA-256(payload type || payload)[0..8]`.
 ///
@@ -159,11 +160,16 @@ mod tests {
     }
 
     #[test]
-    fn region_key_refuses_names_over_30_characters() {
-        // 30 bytes including the '#' is the longest a repeater stores.
+    fn region_key_accepts_full_length_names() {
+        // 30 characters including the '#'.
         assert!(region_key("#01234567890123456789012345678").is_ok());
+        // '#' plus the 30 characters a repeater can store without a '#',
+        // which is what firmware hashes for such a name (RegionMap.cpp
+        // L181-184).
+        assert!(region_key("#012345678901234567890123456789").is_ok());
+        // One byte more than a region can hold in any form.
         assert_eq!(
-            region_key("#012345678901234567890123456789"),
+            region_key("#0123456789012345678901234567890"),
             Err(Error::TooLong)
         );
     }

@@ -62,6 +62,10 @@ pub struct RawPacket {
 impl RawPacket {
     /// The bytes MeshCore puts on air.
     ///
+    /// A direct packet with no hops is zero-hop and writes `path_len` 0x00,
+    /// whatever hash size its `Path` carries: stock firmware writes 0 there
+    /// (`src/Mesh.cpp` L717-726) and hash size means nothing with no hashes.
+    ///
     /// This does not apply the companion protocol limits ([`MAX_APP_TX`] and
     /// [`MAX_APP_RX_LOG`]); those belong to whoever passes the packet to or
     /// from a companion.
@@ -76,6 +80,12 @@ impl RawPacket {
             Route::Direct => ROUTE_DIRECT,
         };
         let header = route_type | (self.payload_type << 2) | (VERSION << 6);
+        let zero_hop = self.route == Route::Direct && self.path.hops() == 0;
+        let path_len = if zero_hop {
+            0x00
+        } else {
+            self.path.path_len_byte()
+        };
 
         let mut out = Vec::new();
         out.push(header).map_err(|_| Error::TooLong)?;
@@ -85,8 +95,7 @@ impl RawPacket {
             out.extend_from_slice(&codes[1].to_le_bytes())
                 .map_err(|_| Error::TooLong)?;
         }
-        out.push(self.path.path_len_byte())
-            .map_err(|_| Error::TooLong)?;
+        out.push(path_len).map_err(|_| Error::TooLong)?;
         out.extend_from_slice(self.path.bytes())
             .map_err(|_| Error::TooLong)?;
         out.extend_from_slice(&self.payload)
@@ -97,8 +106,11 @@ impl RawPacket {
     /// Decodes one whole raw packet.
     ///
     /// Transport-direct packets (route type 3) are refused: Meshkeep has no
-    /// route for them. A transport-flood or direct packet keeps every path
-    /// byte as it arrives, including an empty path written as 0x00 or 0x40.
+    /// route for them. A scoped or direct packet keeps every path byte as it
+    /// arrives, including an empty path written as 0x00 or 0x40.
+    ///
+    /// A packet must carry at least one payload byte, as MeshCore's parser
+    /// requires (`src/Packet.cpp` L80); an empty payload is [`Error::Truncated`].
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let (header, rest) = bytes.split_first().ok_or(Error::Truncated)?;
         if header >> 6 != VERSION {
@@ -131,6 +143,9 @@ impl RawPacket {
         }
         let path = Path::from_wire(*path_len, &rest[..path_bytes])?;
         let payload = &rest[path_bytes..];
+        if payload.is_empty() {
+            return Err(Error::Truncated);
+        }
         if payload.len() > 184 {
             return Err(Error::TooLong);
         }
@@ -265,6 +280,27 @@ mod tests {
     }
 
     #[test]
+    fn zero_hop_writes_path_len_0x00_for_any_hash_size() {
+        for payload_type in [PT_GRP_DATA, PT_RAW_CUSTOM] {
+            let header = if payload_type == PT_GRP_DATA {
+                0x1a
+            } else {
+                0x3e
+            };
+            for hash_size in 1..=3 {
+                let p = packet(Route::Direct, payload_type, Path::empty(hash_size));
+                let bytes = p.encode().unwrap();
+                assert_eq!(
+                    &bytes[..2],
+                    &[header, 0x00],
+                    "payload type {payload_type:#04x}, hash size {hash_size}"
+                );
+                assert_eq!(RawPacket::decode(&bytes).unwrap().path.hops(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn zero_hop_link_packet_header_0x3e() {
         let p = packet(Route::Direct, PT_RAW_CUSTOM, Path::empty(1));
         let bytes = p.encode().unwrap();
@@ -346,6 +382,18 @@ mod tests {
         bytes.extend_from_slice(&[0x19, 0x40]).unwrap();
         bytes.extend_from_slice(&[0u8; 185]).unwrap();
         assert_eq!(RawPacket::decode(&bytes), Err(Error::TooLong));
+    }
+
+    #[test]
+    fn decode_rejects_empty_payload() {
+        // Stock firmware's readFrom refuses a packet with no payload byte
+        // (Packet.cpp L80).
+        assert_eq!(RawPacket::decode(&[0x19, 0x40]), Err(Error::Truncated));
+        assert_eq!(RawPacket::decode(&[0x1a, 0x00]), Err(Error::Truncated));
+        assert_eq!(
+            RawPacket::decode(&[0x18, 0x01, 0x02, 0x03, 0x04, 0x40]),
+            Err(Error::Truncated)
+        );
     }
 
     #[test]
