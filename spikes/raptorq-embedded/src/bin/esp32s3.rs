@@ -11,7 +11,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 use raptorq_embedded_spike::{CASES, run_case};
 
-esp_bootloader_esp_idf::esp_app_desc!();
 
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
