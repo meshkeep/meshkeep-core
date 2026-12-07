@@ -10,7 +10,7 @@ description = "Meshkeep core: guaranteed delivery for MeshCore private channels"
 default = []
 alloc = []
 std = ["alloc"]
-raptorq = ["alloc"]
+raptorq = ["alloc", "dep:raptorq"]
 serde = ["dep:serde"]
 
 [dependencies]
@@ -22,4 +22,6 @@ hkdf = { version = "0.12", default-features = false }
 subtle = { version = "2", default-features = false }
 heapless = { version = "0.8", default-features = false }
 rand_core = { version = "0.6", default-features = false }
+# Published crate only: no [patch], fork or git source (ADR 0028; checked by CI).
+raptorq = { version = "=2.0.2", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["derive"], optional = true }

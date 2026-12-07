@@ -9,6 +9,7 @@ extern crate std;
 
 pub mod channel;
 pub mod error;
+pub mod fec;
 pub mod identity;
 #[cfg(feature = "alloc")]
 pub mod invite;
