@@ -189,6 +189,10 @@ pub fn open(keys: &MemberKeys, record: &[u8]) -> Result<Opened, Error> {
     }
 
     if hdr.kind != KIND_TEXT && hdr.kind != KIND_INVITE_UPDATE {
+        // Wire format section 3, Kinds, says an unknown kind cannot have its
+        // tag verified. Within version 1 the tag key is the same for every
+        // kind, so checking it is possible and rejects corrupted kind bits;
+        // an authentic unknown kind is still reported as unreadable.
         return Ok(Opened::Unreadable { hdr });
     }
 
@@ -212,7 +216,11 @@ pub fn open(keys: &MemberKeys, record: &[u8]) -> Result<Opened, Error> {
 }
 
 /// Sets byte 1. The attempt is not covered by the tag or the counter block.
+///
+/// The spec allows 0 to 15. Debug builds reject anything else; release builds
+/// write the byte, since this function has no error channel.
 pub fn set_attempt(record: &mut [u8], attempt: u8) {
+    debug_assert!(attempt <= 15, "attempt is 0 to 15");
     if let Some(byte) = record.get_mut(1) {
         *byte = attempt;
     }
@@ -555,14 +563,24 @@ mod tests {
     #[test]
     fn attempts_share_tag_and_body_ciphertext() {
         let keys = keys();
-        let attempt_0 = built(&keys, &text_header(), &text("Hello"));
-        let mut attempt_7 = attempt_0.clone();
-        set_attempt(&mut attempt_7, 7);
+        let hdr = text_header();
+        let attempt_0 = built(&keys, &hdr, &text("Hello"));
 
+        let mut hdr_7 = hdr;
+        hdr_7.attempt = 7;
+        let attempt_7 = built(&keys, &hdr_7, &text("Hello"));
+
+        // Build writes the attempt but excludes it from the tag and the
+        // counter block, so every byte from offset 2 is identical.
+        assert_eq!(attempt_0.len(), attempt_7.len());
         assert_eq!(attempt_0[0], attempt_7[0]);
         assert_eq!(attempt_0[1], 0);
         assert_eq!(attempt_7[1], 7);
-        assert_eq!(&attempt_0[HEADER_LEN..], &attempt_7[HEADER_LEN..]);
+        assert_eq!(&attempt_0[2..], &attempt_7[2..]);
+
+        let mut patched = attempt_0.clone();
+        set_attempt(&mut patched, 7);
+        assert_eq!(patched, attempt_7);
 
         let opened_0 = open(&keys, &attempt_0).unwrap();
         let opened_7 = open(&keys, &attempt_7).unwrap();

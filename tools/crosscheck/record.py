@@ -9,6 +9,7 @@ side fails.
 
 import hashlib
 import hmac
+import sys
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -119,6 +120,13 @@ def invite_body(version: int, valid_until: int, depots: list) -> bytes:
     )
 
 
+def check(name: str, got: str, expected: str) -> None:
+    """Exits non-zero on a mismatch, whatever Python's assert mode is."""
+    if got != expected:
+        print(f"{name}: got {got}, expected {expected}", file=sys.stderr)
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
     secret = bytes(range(16))
 
@@ -144,10 +152,10 @@ if __name__ == "__main__":
     )
 
     # Pin the values the Rust tests assert.
-    assert text_block.hex() == EXPECTED_TEXT_COUNTER_BLOCK
-    assert text_record.hex() == EXPECTED_TEXT_RECORD
-    assert invite_block.hex() == EXPECTED_INVITE_COUNTER_BLOCK
-    assert invite_record.hex() == EXPECTED_INVITE_RECORD
+    check("text_counter_block", text_block.hex(), EXPECTED_TEXT_COUNTER_BLOCK)
+    check("text_record", text_record.hex(), EXPECTED_TEXT_RECORD)
+    check("invite_counter_block", invite_block.hex(), EXPECTED_INVITE_COUNTER_BLOCK)
+    check("invite_record", invite_record.hex(), EXPECTED_INVITE_RECORD)
 
     print(f"text_counter_block = {text_block.hex()}")
     print(f"text_record = {text_record.hex()}")
