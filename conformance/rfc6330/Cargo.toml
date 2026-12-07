@@ -1,0 +1,20 @@
+[package]
+name = "meshkeep-rfc6330-conformance"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "RFC 6330 conformance suite for meshkeep-core's FEC wrapper (ADR 0028)"
+
+# Own workspace: the suite is not a member of the meshkeep-core workspace.
+[workspace]
+
+[dependencies]
+meshkeep-core = { path = "../../crates/meshkeep-core", features = ["raptorq", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[[bin]]
+name = "rfc6330"
+path = "src/main.rs"

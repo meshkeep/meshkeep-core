@@ -1,0 +1,22 @@
+# ADR 0028 (meshkeep-spec): RaptorQ is used only through its full RFC 6330
+# object-level interface (ObjectTransmissionInformation, Encoder, Decoder),
+# and only in crates/meshkeep-core/src/fec. Items below the object level are
+# forbidden everywhere. Removing an entry needs a new ADR.
+disallowed-types = [
+    { path = "raptorq::SourceBlockEncoder", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockDecoder", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockEncodingPlan", reason = "below the RFC 6330 object level (ADR 0028)" },
+]
+disallowed-methods = [
+    { path = "raptorq::Encoder::get_block_encoders", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockEncoder::new", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockEncoder::with_encoding_plan", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockEncoder::source_packets", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockEncoder::repair_packets", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockDecoder::new", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockDecoder::decode", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::SourceBlockEncodingPlan::generate", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::calculate_block_offsets", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::partition", reason = "below the RFC 6330 object level (ADR 0028)" },
+    { path = "raptorq::extended_source_block_symbols", reason = "below the RFC 6330 object level (ADR 0028)" },
+]
