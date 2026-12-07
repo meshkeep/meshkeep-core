@@ -13,6 +13,7 @@ pub mod identity;
 #[cfg(feature = "alloc")]
 pub mod invite;
 pub mod keys;
+pub mod link;
 #[cfg(feature = "alloc")]
 pub mod message;
 pub mod raw;
