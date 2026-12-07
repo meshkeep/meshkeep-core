@@ -13,7 +13,7 @@ jobs:
         working-directory: spikes/raptorq-embedded
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.93.1
         with:
           targets: i686-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
@@ -32,7 +32,7 @@ jobs:
         working-directory: spikes/raptorq-embedded
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.93.1
         with:
           targets: thumbv7em-none-eabihf
           components: llvm-tools
@@ -55,7 +55,7 @@ jobs:
           default: false
           buildtargets: esp32s3
           ldproxy: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.93.1
         with:
           components: llvm-tools
       - run: cargo +esp --version && rustc +esp --version

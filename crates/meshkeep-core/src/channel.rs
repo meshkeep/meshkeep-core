@@ -179,13 +179,15 @@ fn outer_mac(secret: &[u8; 16], c: &[u8], t: &[u8]) -> [u8; MAC_LEN] {
 }
 
 fn encrypt(cipher: &Aes128, bytes: &mut [u8]) {
-    for block in bytes.chunks_exact_mut(BLOCK) {
+    let (blocks, _) = bytes.as_chunks_mut::<BLOCK>();
+    for block in blocks {
         cipher.encrypt_block(block.into());
     }
 }
 
 fn decrypt(cipher: &Aes128, bytes: &mut [u8]) {
-    for block in bytes.chunks_exact_mut(BLOCK) {
+    let (blocks, _) = bytes.as_chunks_mut::<BLOCK>();
+    for block in blocks {
         cipher.decrypt_block(block.into());
     }
 }
