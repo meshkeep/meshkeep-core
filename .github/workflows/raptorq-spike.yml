@@ -1,0 +1,69 @@
+name: raptorq-spike
+
+# Spike workflow. Push only, never pull_request. The spike branch is listed so
+# the cross builds can run before merge; drop it once the PR is merged.
+on:
+  push:
+    branches: [main, raptorq-spike]
+    paths:
+      - "spikes/raptorq-embedded/**"
+      - ".github/workflows/raptorq-spike.yml"
+  workflow_dispatch:
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: spikes/raptorq-embedded
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - name: Peak heap, 64-bit host
+        run: cargo run --release --features host --bin host
+      - name: Peak heap, 32-bit host (matches the 32-bit targets)
+        run: cargo run --release --features host --bin host --target i686-unknown-linux-gnu
+
+  nrf52:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: spikes/raptorq-embedded
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: llvm-tools
+      - run: cargo build --release --features nrf52 --bin nrf52 --target thumbv7em-none-eabihf
+      - name: Sizes
+        run: |
+          LLVM_SIZE=$(find "$(rustc --print sysroot)" -name llvm-size | head -1)
+          "$LLVM_SIZE" -A target/thumbv7em-none-eabihf/release/nrf52
+          "$LLVM_SIZE" -B target/thumbv7em-none-eabihf/release/nrf52
+
+  esp32s3:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: spikes/raptorq-embedded
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.6
+        with:
+          default: false
+          buildtargets: esp32s3
+          ldproxy: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+      - run: cargo +esp --version && rustc +esp --version
+      - run: cargo +esp build --release --features esp32s3 --bin esp32s3 --target xtensa-esp32s3-none-elf -Zbuild-std=core,alloc
+      - name: Sizes
+        run: |
+          LLVM_SIZE=$(find "$(rustc +stable --print sysroot)" -name llvm-size | head -1)
+          "$LLVM_SIZE" -A target/xtensa-esp32s3-none-elf/release/esp32s3
+          "$LLVM_SIZE" -B target/xtensa-esp32s3-none-elf/release/esp32s3
