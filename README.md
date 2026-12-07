@@ -13,6 +13,7 @@ This repo holds the `no_std` core: shared types, key derivation, and whole raw p
     python3 tools/crosscheck/path_reverse.py
     python3 tools/crosscheck/keys.py
     python3 tools/crosscheck/region.py
+    python3 tools/crosscheck/envelope.py
 
 ## Licence
 
