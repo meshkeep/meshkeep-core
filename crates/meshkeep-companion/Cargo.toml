@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Client for the MeshCore companion radio protocol (USB serial and TCP)"
 
 [dependencies]
-tokio = { version = "1", features = ["io-util", "net"] }
+tokio = { version = "1", features = ["io-util", "net", "macros"] }
 tokio-serial = "5.4"
 
 [dev-dependencies]

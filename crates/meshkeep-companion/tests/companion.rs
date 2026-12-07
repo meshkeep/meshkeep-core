@@ -389,45 +389,110 @@ fn implausible_length_resyncs() {
     });
 }
 
+fn stalled(send: SendStall, recv_stall: bool) -> Companion<FakeRadio> {
+    let mut radio = FakeRadio::new();
+    radio.stall_when_empty(recv_stall);
+    radio.stall_send(send);
+    Companion::new(radio)
+}
+
+/// After a poisoning, every call errors, and a fresh connection works.
+async fn assert_poisoned_then_fresh_works(mut c: Companion<FakeRadio>) {
+    assert!(c.is_poisoned());
+    assert!(matches!(c.get_time().await, Err(Error::Poisoned)));
+    assert!(matches!(c.set_time(1).await, Err(Error::Poisoned)));
+    assert!(matches!(c.sync_next_message().await, Err(Error::Poisoned)));
+    assert!(matches!(c.next_event().await, Err(Error::Poisoned)));
+    // Nothing further was written on the poisoned connection.
+    let mut fresh = Companion::new(FakeRadio::with_frames(&[&[9, 5, 0, 0, 0]]));
+    assert_eq!(fresh.get_time().await.unwrap(), 5);
+}
+
 #[test]
-fn command_cancelled_mid_flight_does_not_mismatch_later_answers() {
+fn cancel_during_send_poisons() {
     run(async {
-        let mut radio = FakeRadio::new();
-        radio.stall_when_empty(true);
-        let mut c = Companion::new(radio);
-        // set_time is sent, its OK never arrives before the "deadline".
+        let mut c = stalled(SendStall::BeforeWrite, false);
         assert!(cancel_after_first_wait!(c.set_time(1)).is_none());
-        // Late OK for set_time, then the answers to get_time.
-        c.transport_mut().push_frame(&[0]);
-        c.transport_mut().push_frame(&[0x83]);
-        c.transport_mut().push_frame(&[9, 5, 0, 0, 0]);
-        assert_eq!(c.get_time().await.unwrap(), 5);
-        assert_eq!(c.next_event().await.unwrap(), Event::MessagesWaiting);
-        let sent = c.into_transport().sent;
-        assert_eq!(sent, vec![vec![6, 1, 0, 0, 0], vec![5]]);
+        assert!(c.transport_mut().sent.is_empty());
+        assert_poisoned_then_fresh_works(c).await;
     });
 }
 
 #[test]
-fn cancelled_sync_keeps_the_message() {
+fn cancel_during_flush_poisons() {
     run(async {
+        let mut c = stalled(SendStall::AtFlush, false);
+        assert!(cancel_after_first_wait!(c.set_time(1)).is_none());
+        assert_eq!(c.transport_mut().sent.len(), 1);
+        assert_poisoned_then_fresh_works(c).await;
+        // a late answer on the old connection can no longer be taken for another command's
+    });
+}
+
+#[test]
+fn cancel_while_awaiting_answer_poisons() {
+    run(async {
+        let mut c = stalled(SendStall::None, true);
+        assert!(cancel_after_first_wait!(c.set_time(1)).is_none());
+        c.transport_mut().push_frame(&[0]); // the late answer
+        assert_poisoned_then_fresh_works(c).await;
+    });
+}
+
+#[test]
+fn deadline_expiry_poisons_on_fake_clock() {
+    run(async {
+        let clock = FakeClock::new();
         let mut radio = FakeRadio::new();
         radio.stall_when_empty(true);
-        let mut c = Companion::new(radio);
-        assert!(cancel_after_first_wait!(c.sync_next_message()).is_none());
-        c.transport_mut()
-            .push_frame(&[27, 4, 0, 0, 1, 0xFF, 1, 0, 1, 9]);
-        // next_event sees the stale answer and keeps it as a message.
-        assert_eq!(
-            c.next_event().await.unwrap(),
-            Event::ChannelData {
-                snr: 4,
-                channel_idx: 1,
-                path_len: None,
-                data_type: 1,
-                data: vec![9]
-            }
-        );
+        let mut c = Companion::with_clock(radio, clock.clone(), Some(100));
+        // The command runs first, then the driver moves the clock past the deadline.
+        let (r, _) = tokio::join!(c.set_time(1), async { clock.advance(100) });
+        assert!(matches!(r, Err(Error::TimedOut)));
+        assert_eq!(clock.now_ms(), 100);
+        assert!(c.is_poisoned());
+        assert!(matches!(c.get_time().await, Err(Error::Poisoned)));
+        assert_eq!(c.transport_mut().sent.len(), 1);
+    });
+}
+
+#[test]
+fn answer_before_deadline_does_not_poison() {
+    run(async {
+        let clock = FakeClock::new();
+        let mut c =
+            Companion::with_clock(FakeRadio::with_frames(&[&[0], &[1, 6]]), clock, Some(100));
+        c.set_time(1).await.unwrap();
+        // A radio error reply is a complete exchange.
+        assert!(matches!(c.set_time(1).await, Err(Error::Radio(6))));
+        assert!(!c.is_poisoned());
+    });
+}
+
+#[test]
+fn receive_cancel_does_not_poison() {
+    run(async {
+        let mut c = stalled(SendStall::None, true);
+        assert!(cancel_after_first_wait!(c.next_event()).is_none());
+        assert!(!c.is_poisoned());
+        c.transport_mut().push_frame(&[0x83]);
+        assert_eq!(c.next_event().await.unwrap(), Event::MessagesWaiting);
+    });
+}
+
+#[test]
+fn resync_discards_stale_frames_until_quiet() {
+    run(async {
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::with_frames(&[&[0], &[0x83]]); // stale answer and push
+        radio.stall_when_empty(true);
+        let mut c = Companion::with_clock(radio, clock.clone(), Some(100));
+        let (r, _) = tokio::join!(c.resync(50), async { clock.advance(50) });
+        r.unwrap();
+        assert_eq!(c.transport_mut().resyncs, 1);
+        assert!(!c.is_poisoned());
+        c.transport_mut().push_frame(&[9, 7, 0, 0, 0]);
+        assert_eq!(c.get_time().await.unwrap(), 7);
     });
 }
 

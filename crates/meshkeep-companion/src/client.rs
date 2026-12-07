@@ -86,23 +86,41 @@ pub struct ChannelInfo {
     pub secret: [u8; 16],
 }
 
-/// Cancel safety: `recv` on the transport is cancel-safe and every `Companion` method is
-/// too, with one rule. A command whose future is dropped after the frame was sent still
-/// gets an answer from the radio; `pending` counts such answers, and the next call (or
-/// `next_event`) reads and discards them first. A discarded answer that carries a queued
-/// message (the reply to `sync_next_message`) is kept as an event instead, so it is not lost.
-pub struct Companion<T: Transport> {
-    t: T,
-    events: VecDeque<Event>,
-    /// Commands sent whose answer has not been read yet.
-    pending: usize,
-    /// Client-repeat flag from the last `device_query`.
-    repeat: Option<bool>,
+/// Time source for command deadlines. Injected, so tests run on a fake clock.
+pub trait Clock: Clone + Send {
+    /// Completes `ms` milliseconds after the call.
+    fn sleep_ms(&self, ms: u64) -> impl Future<Output = ()> + Send;
 }
 
-/// Answers that carry a queued message: contact and channel text (v1, v3) and channel data.
-fn is_queued_message(code: u8) -> bool {
-    matches!(code, 7 | 8 | 16 | 17 | resp::CHANNEL_DATA_RECV)
+/// No deadlines: `sleep_ms` never completes. The default clock.
+#[derive(Clone, Copy, Default)]
+pub struct NoClock;
+
+impl Clock for NoClock {
+    async fn sleep_ms(&self, _ms: u64) {
+        std::future::pending().await
+    }
+}
+
+/// A command is a request and one answer on a stream with no command ids, so a command
+/// that is cancelled (dropped during send, flush or while awaiting its answer) or that
+/// misses its deadline leaves the connection in an unknown state: its answer may arrive
+/// later and be taken for another command's, and a half-written frame may make the
+/// firmware run a hybrid command. Such a connection is poisoned: every later call
+/// returns `Error::Poisoned` and the caller reconnects (on serial, call `resync` on the
+/// fresh connection before the first command). Receiving (`next_event`) is cancel-safe
+/// and does not poison.
+pub struct Companion<T: Transport, C: Clock = NoClock> {
+    t: T,
+    clock: C,
+    /// Deadline for one command, in milliseconds on `clock`.
+    timeout_ms: Option<u64>,
+    events: VecDeque<Event>,
+    /// A command is between send and answer. Still set when a command future is dropped.
+    in_flight: bool,
+    poisoned: bool,
+    /// Client-repeat flag from the last `device_query`.
+    repeat: Option<bool>,
 }
 
 fn u32le(b: &[u8]) -> u32 {
@@ -161,14 +179,64 @@ fn decode_event(frame: &[u8]) -> Result<Event> {
     }
 }
 
-impl<T: Transport> Companion<T> {
+impl<T: Transport> Companion<T, NoClock> {
+    /// A client with no command deadline: a silent radio waits forever unless the caller cancels,
+    /// which poisons the connection.
     pub fn new(t: T) -> Self {
+        Companion::with_clock(t, NoClock, None)
+    }
+}
+
+impl<T: Transport, C: Clock> Companion<T, C> {
+    /// A client whose commands fail with `Error::TimedOut` (and poison the connection)
+    /// after `timeout_ms` on `clock`.
+    pub fn with_clock(t: T, clock: C, timeout_ms: Option<u64>) -> Self {
         Companion {
             t,
+            clock,
+            timeout_ms,
             events: VecDeque::new(),
-            pending: 0,
+            in_flight: false,
+            poisoned: false,
             repeat: None,
         }
+    }
+
+    /// Whether a cancelled or timed-out command has poisoned this connection.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned || self.in_flight
+    }
+
+    fn check(&mut self) -> Result<()> {
+        if self.in_flight {
+            self.poisoned = true;
+            self.in_flight = false;
+        }
+        if self.poisoned {
+            Err(Error::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Re-establish framing on a fresh serial connection: pad out any partial frame the
+    /// firmware may be holding, then discard everything received until the line has been
+    /// quiet for `quiet_ms` on the clock (stale answers and pushes are dropped). Clears
+    /// the poisoned state. Not needed on TCP.
+    pub async fn resync(&mut self, quiet_ms: u64) -> Result<()> {
+        self.t.resync().await?;
+        self.events.clear();
+        self.in_flight = false;
+        loop {
+            let clock = self.clock.clone();
+            tokio::select! {
+                biased;
+                r = self.t.recv() => { r?; }
+                _ = clock.sleep_ms(quiet_ms) => break,
+            }
+        }
+        self.poisoned = false;
+        Ok(())
     }
 
     /// Mutable access to the transport (tests queue frames on a `FakeRadio`).
@@ -210,31 +278,8 @@ impl<T: Transport> Companion<T> {
         self.events.push_back(ev);
     }
 
-    /// Read until no answer to an earlier, cancelled command is outstanding.
-    async fn drain_pending(&mut self) -> Result<()> {
-        while self.pending > 0 {
-            let f = match self.read_frame().await {
-                Err(Error::FrameTooLong(_)) => continue,
-                r => r?,
-            };
-            if is_push(f[0]) {
-                self.queue_push(&f);
-            } else {
-                self.pending -= 1;
-                if is_queued_message(f[0]) {
-                    self.queue_push(&f);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Send a command and return the first non-push frame. Pushes that arrive
-    /// meanwhile are queued for `next_event`.
-    async fn request(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
-        self.drain_pending().await?;
+    async fn exchange(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
         self.send_frame(frame).await?;
-        self.pending += 1;
         loop {
             let f = match self.read_frame().await {
                 // A bad frame is not the answer; the answer is still coming.
@@ -245,7 +290,6 @@ impl<T: Transport> Companion<T> {
                 self.queue_push(&f);
                 continue;
             }
-            self.pending -= 1;
             if f[0] == resp::ERR {
                 // writeErrFrame, MyMesh.cpp:158-162: [1, code]
                 return Err(Error::Radio(f.get(1).copied().unwrap_or(0)));
@@ -254,11 +298,36 @@ impl<T: Transport> Companion<T> {
         }
     }
 
+    /// Send a command and return the first non-push frame. Pushes that arrive
+    /// meanwhile are queued for `next_event`. Any failure but a radio error reply
+    /// poisons the connection.
+    async fn request(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
+        self.check()?;
+        self.in_flight = true;
+        let r = match self.timeout_ms {
+            None => self.exchange(frame).await,
+            Some(ms) => {
+                let clock = self.clock.clone();
+                tokio::select! {
+                    biased;
+                    r = self.exchange(frame) => r,
+                    _ = clock.sleep_ms(ms) => Err(Error::TimedOut),
+                }
+            }
+        };
+        self.in_flight = false;
+        if !matches!(r, Ok(_) | Err(Error::Radio(_))) {
+            self.poisoned = true;
+        }
+        r
+    }
+
     async fn request_ok(&mut self, frame: &[u8]) -> Result<()> {
         let f = self.request(frame).await?;
         if f[0] == resp::OK {
             Ok(())
         } else {
+            self.poisoned = true;
             Err(Error::Unexpected(f[0]))
         }
     }
@@ -459,22 +528,14 @@ impl<T: Transport> Companion<T> {
         })
     }
 
-    /// Next push or unsolicited frame, from the queue first, then the wire.
+    /// Next push or unsolicited frame, from the queue first, then the wire. Cancel-safe.
     pub async fn next_event(&mut self) -> Result<Event> {
+        self.check()?;
         if let Some(e) = self.events.pop_front() {
             return Ok(e);
         }
-        loop {
-            let f = self.read_frame().await?;
-            if !is_push(f[0]) && self.pending > 0 {
-                // Answer to a cancelled command.
-                self.pending -= 1;
-                if !is_queued_message(f[0]) {
-                    continue;
-                }
-            }
-            return decode_event(&f);
-        }
+        let f = self.read_frame().await?;
+        decode_event(&f)
     }
 }
 

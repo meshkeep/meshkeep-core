@@ -8,10 +8,14 @@ use crate::frame::{FRAME_FROM_RADIO, FRAME_TO_RADIO, encode_frame};
 ///
 /// `recv` must be cancel-safe: dropping the future (a timeout, a `select!`) must not lose
 /// bytes of a partly received frame. `send` is not: cancelling it mid-write can leave a
-/// partial frame on the wire, so reconnect after cancelling a send.
+/// partial frame on the wire; `Companion` poisons the connection when that happens.
 pub trait Transport: Send {
     fn send(&mut self, frame: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
     fn recv(&mut self) -> impl Future<Output = io::Result<Vec<u8>>> + Send;
+    /// Bring a fresh connection to a known framing state. The default does nothing.
+    fn resync(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// Longest header-declared length treated as a real frame. Frames above 176 bytes are
@@ -25,6 +29,8 @@ const SERIAL_BAUD: u32 = 115_200;
 pub struct StreamTransport<S> {
     io: S,
     buf: Vec<u8>,
+    /// Serial only: `resync` writes zero padding to finish a frame the firmware may be holding.
+    pad_on_resync: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
@@ -32,6 +38,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
         StreamTransport {
             io,
             buf: Vec::new(),
+            pad_on_resync: false,
         }
     }
 
@@ -79,6 +86,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> 
         self.io.flush().await
     }
 
+    async fn resync(&mut self) -> io::Result<()> {
+        self.buf.clear();
+        if self.pad_on_resync {
+            // The firmware waits for the rest of a frame of up to 176 bytes (state machine,
+            // ArduinoSerialInterface.cpp:44-70); zeros complete it and are ignored when idle.
+            self.io.write_all(&[0u8; 3 + 176]).await?;
+            self.io.flush().await?;
+        }
+        Ok(())
+    }
+
     async fn recv(&mut self) -> io::Result<Vec<u8>> {
         loop {
             if let Some(f) = self.next_buffered() {
@@ -98,7 +116,9 @@ pub fn serial(path: &str) -> io::Result<StreamTransport<tokio_serial::SerialStre
     let port = tokio_serial::new(path, SERIAL_BAUD)
         .open_native_async()
         .map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(StreamTransport::new(port))
+    let mut t = StreamTransport::new(port);
+    t.pad_on_resync = true;
+    Ok(t)
 }
 
 /// Connect to a WiFi companion (`host:port`).

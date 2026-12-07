@@ -19,6 +19,10 @@ pub enum Error {
     BadArg(&'static str),
     /// The transport reached end of stream.
     Closed,
+    /// A command was cancelled or failed mid-exchange; reconnect.
+    Poisoned,
+    /// A command missed its deadline; the connection is now poisoned.
+    TimedOut,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -34,6 +38,8 @@ impl fmt::Display for Error {
             Error::Radio(c) => write!(f, "radio error code {c}"),
             Error::BadArg(w) => write!(f, "bad argument: {w}"),
             Error::Closed => write!(f, "transport closed"),
+            Error::Poisoned => write!(f, "connection poisoned by a cancelled command; reconnect"),
+            Error::TimedOut => write!(f, "command timed out"),
         }
     }
 }
