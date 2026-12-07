@@ -133,13 +133,17 @@ pub fn open(keys: &MemberKeys, payload: &[u8]) -> Result<Vec<u8, 141>, Error> {
     Ok(record)
 }
 
-/// Depot side: true if the trailer verifies under `k_depot` and
-/// `channel_hash`. Constant-time, and no decryption: a depot cannot read the
-/// record, only tell that a member produced it.
+/// Depot side: true if the payload names this channel and its trailer
+/// verifies under `k_depot`. Constant-time comparison, and no decryption: a
+/// depot cannot read the record, only tell that a member produced it.
 ///
-/// The expected channel hash goes into the HMAC, so a payload carrying a
-/// different one fails as well.
+/// The payload's channel-hash byte must equal `channel_hash`, and that value
+/// also goes into the HMAC, so a packet carrying another channel's hash fails
+/// both checks.
 pub fn admit(channel_hash: u8, k_depot: &[u8; 32], payload: &[u8]) -> bool {
+    if payload.first() != Some(&channel_hash) {
+        return false;
+    }
     let Some(ct) = payload.get(3..) else {
         return false;
     };
@@ -279,6 +283,21 @@ mod tests {
         other_depot[0] ^= 0x01;
         assert!(!admit(keys.channel_hash, &other_depot, &payload));
         assert!(!admit(keys.channel_hash ^ 0x01, &keys.depot, &payload));
+    }
+
+    #[test]
+    fn admit_refuses_a_flipped_channel_hash_byte() {
+        let keys = test_keys();
+        let payload = seal(&keys, &record(24)).unwrap();
+        assert!(admit(keys.channel_hash, &keys.depot, &payload));
+
+        // The channel hash is public, so anyone can change it. The depot must
+        // still refuse the packet, as members do.
+        let mut damaged = payload.clone();
+        damaged[0] ^= 0x01;
+        assert_ne!(damaged[0], keys.channel_hash);
+        assert!(!admit(keys.channel_hash, &keys.depot, &damaged));
+        assert_eq!(open(&keys, &damaged), Err(Error::WrongChannel));
     }
 
     #[test]

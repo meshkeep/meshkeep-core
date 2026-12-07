@@ -17,8 +17,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
-      - run: python3 tools/crosscheck/path_reverse.py
-      - run: python3 tools/crosscheck/region.py
-      - run: python3 tools/crosscheck/envelope.py
+      - name: Cross-check scripts
+        run: |
+          pip install cryptography
+          for f in tools/crosscheck/*.py; do python3 "$f"; done
       - run: cargo build -p meshkeep-core --no-default-features --target thumbv7em-none-eabihf
       - run: cargo build -p meshkeep-core --no-default-features --features alloc --target thumbv7em-none-eabihf

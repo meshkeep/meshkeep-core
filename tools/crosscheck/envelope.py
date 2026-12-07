@@ -2,8 +2,10 @@
 """Independent expected values for the GRP_DATA envelope (wire format section 2).
 
 AES-128-ECB comes from the cryptography package. HKDF, HMAC and SHA-256 come
-from hmac and hashlib. Nothing here is taken from the Rust code. Run it to
-print the packet the Rust test in src/channel.rs compares against.
+from hmac and hashlib. Nothing here is taken from the Rust code. The expected
+packets are pinned below and asserted here, so a drift on either side fails
+CI. Run it to print the values the Rust tests in src/channel.rs compare
+against.
 """
 
 import hashlib
@@ -14,7 +16,28 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 SALT = b"meshkeep"
 DATA_TYPE = 0xFF6B
 SECRET = bytes(range(16))
-DEPOT_ID = bytes([0x01, 0x02, 0x03, 0x04])
+
+# The records the Rust test seals. bytes(range(n)) keeps them easy to rebuild.
+CASES = {
+    "record_24": bytes(range(24)),
+    "record_125": bytes(range(125)),
+}
+
+# The packets the Rust tests assert, and their lengths: 3 + 16m + 16.
+EXPECTED = {
+    "record_24": (
+        "bee2ffe2aa626be9591301221207bdf4aa513c90944f225ae5a0844ddea2bc07"
+        "6f475e1f10b4eefd44b87e832bffb2183d1840"
+    ),
+    "record_125": (
+        "be9487961c9240454516271ca7c917e16b175838886a286181604cb310d0"
+        "325cf2260856fb3b42f34c4c0c3625099cbe14d2204a104881aea27f2523"
+        "284d9e041b8e3e059506d5ec1a8daef904430deddeb009217a437a4e0f7d"
+        "c2de7e995e3366cac62406fcddf9bec0b5e6f09465b7364265942ecd5aa2"
+        "1b45da5070f088d810d92c2d854fb8874692e0ea9c63cbd0cf234e"
+    ),
+}
+EXPECTED_LENGTH = {"record_24": 51, "record_125": 147}
 
 
 def hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
@@ -59,13 +82,6 @@ def seal(secret: bytes, record: bytes) -> bytes:
     return bytes([keys["channel_hash"]]) + mac + c + trailer
 
 
-# The records the Rust test seals. bytes(range(n)) keeps them easy to rebuild.
-CASES = {
-    "record_24": bytes(range(24)),
-    "record_125": bytes(range(125)),
-}
-
-
 if __name__ == "__main__":
     # The key derivation is the same as tools/crosscheck/keys.py.
     keys = derive(SECRET)
@@ -76,5 +92,7 @@ if __name__ == "__main__":
 
     for name, record in CASES.items():
         payload = seal(SECRET, record)
+        assert payload.hex() == EXPECTED[name], name
+        assert len(payload) == EXPECTED_LENGTH[name], name
         print(f"{name} = {payload.hex()}")
     print("ok")
