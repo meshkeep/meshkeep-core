@@ -1,0 +1,528 @@
+//! Byte strings below are written by hand from MyMesh.cpp at a2921870, not produced by the code under test.
+
+use meshkeep_companion::*;
+
+fn run<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+fn self_info_frame() -> Vec<u8> {
+    let mut f = vec![5, 1, 20, 22]; // code, adv type chat, tx 20 dBm, max 22
+    f.extend((0..32).map(|i| 0xA0 + i as u8)); // public key
+    f.extend(51_500_000i32.to_le_bytes()); // lat
+    f.extend((-100_000i32).to_le_bytes()); // lon
+    f.extend([2, 0, 0, 0]); // multi_acks, loc policy, telemetry, manual add
+    f.extend(869_618u32.to_le_bytes()); // 869.618 MHz in kHz
+    f.extend(62_500u32.to_le_bytes()); // 62.5 kHz in Hz
+    f.extend([8, 5]); // sf, cr
+    f.extend(b"depot");
+    f
+}
+
+#[test]
+fn encode_frame_header() {
+    assert_eq!(encode_frame(b'<', &[1, 2, 3]), vec![b'<', 3, 0, 1, 2, 3]);
+    let big = vec![0u8; 300];
+    assert_eq!(&encode_frame(b'>', &big)[..3], &[b'>', 0x2c, 0x01]);
+}
+
+#[test]
+fn commands_encode_as_upstream() {
+    run(async {
+        let ok = [0u8];
+        let mut radio = FakeRadio::new();
+        for _ in 0..8 {
+            radio.push_frame(&ok);
+        }
+        let mut c = Companion::new(radio);
+        let mut secret = [0u8; 16];
+        secret[0] = 0xAB;
+        secret[15] = 0xCD;
+        c.set_channel(1, "ops", secret).await.unwrap();
+        c.set_time(0x01020304).await.unwrap();
+        c.set_radio_params(869_618, 62_500, 8, 5, Some(true))
+            .await
+            .unwrap();
+        c.set_tx_power(-3).await.unwrap();
+        c.set_tuning(Tuning {
+            rx_delay_base_milli: 1500,
+            airtime_factor_milli: 2000,
+        })
+        .await
+        .unwrap();
+        c.send_raw(&[0x11, 0x22, 0x33]).await.unwrap();
+        c.send_raw_priority(5, &[0x44, 0x55]).await.unwrap();
+        let sent = c.into_transport().sent;
+
+        // CMD_SET_CHANNEL: [32, slot, name[32], secret[16]] (MyMesh.cpp:1758)
+        let mut want = vec![32, 1];
+        want.extend(b"ops");
+        want.extend([0u8; 29]);
+        want.extend(secret);
+        assert_eq!(sent[0], want);
+        // CMD_SET_DEVICE_TIME (MyMesh.cpp:1278)
+        assert_eq!(sent[1], vec![6, 4, 3, 2, 1]);
+        // CMD_SET_RADIO_PARAMS: 869618 = 0x000D44F2, 62500 = 0x0000F424 (MyMesh.cpp:1415)
+        assert_eq!(
+            sent[2],
+            vec![11, 0xF2, 0x44, 0x0D, 0, 0x24, 0xF4, 0, 0, 8, 5, 1]
+        );
+        // CMD_SET_RADIO_TX_POWER (MyMesh.cpp:1451)
+        assert_eq!(sent[3], vec![12, 0xFD]);
+        // CMD_SET_TUNING_PARAMS: 1500, 2000 (MyMesh.cpp:1461)
+        assert_eq!(sent[4], vec![21, 0xDC, 5, 0, 0, 0xD0, 7, 0, 0]);
+        // CMD_SEND_RAW_PACKET: [65, priority, raw...] (MyMesh.cpp:2036)
+        assert_eq!(sent[5], vec![65, 0, 0x11, 0x22, 0x33]);
+        assert_eq!(sent[6], vec![65, 5, 0x44, 0x55]);
+    });
+}
+
+#[test]
+fn query_commands_encode_and_decode() {
+    run(async {
+        let mut dev = vec![13, 11, 50, 8, 0, 0, 0, 0];
+        let mut date = b"1 Dec 2026".to_vec();
+        date.resize(12, 0);
+        dev.extend(date);
+        let mut maker = b"Heltec".to_vec();
+        maker.resize(40, 0);
+        dev.extend(maker);
+        let mut ver = b"v1.14.1".to_vec();
+        ver.resize(20, 0);
+        dev.extend(ver);
+        dev.extend([1, 2]);
+
+        let mut chan = vec![18, 3];
+        let mut name = b"event".to_vec();
+        name.resize(32, 0);
+        chan.extend(name);
+        chan.extend([7u8; 16]);
+
+        let radio = FakeRadio::with_frames(&[
+            &dev,
+            &self_info_frame(),
+            &[9, 0x78, 0x56, 0x34, 0x12],
+            &chan,
+            &[23, 0xDC, 5, 0, 0, 0xD0, 7, 0, 0],
+        ]);
+        let mut c = Companion::new(radio);
+        let d = c.device_query(3).await.unwrap();
+        assert_eq!(d.firmware_ver, 11);
+        assert_eq!(d.max_channels, 8);
+        assert_eq!(d.build_date, "1 Dec 2026");
+        assert_eq!(d.manufacturer, "Heltec");
+        assert_eq!(d.version, "v1.14.1");
+        assert_eq!(d.repeat_enabled, Some(true));
+        assert_eq!(d.path_hash_mode, Some(2));
+
+        let s = c.app_start("t").await.unwrap();
+        assert_eq!(s.tx_power_dbm, 20);
+        assert_eq!(s.public_key[0], 0xA0);
+        assert_eq!(s.lat_micro, 51_500_000);
+        assert_eq!(s.lon_micro, -100_000);
+        assert_eq!((s.freq_khz, s.bw_hz, s.sf, s.cr), (869_618, 62_500, 8, 5));
+        assert_eq!(s.name, "depot");
+
+        assert_eq!(c.get_time().await.unwrap(), 0x12345678);
+        let ch = c.get_channel(3).await.unwrap();
+        assert_eq!(
+            (ch.slot, ch.name.as_str(), ch.secret),
+            (3, "event", [7u8; 16])
+        );
+        let t = c.get_tuning().await.unwrap();
+        assert_eq!(
+            (t.rx_delay_base_milli, t.airtime_factor_milli),
+            (1500, 2000)
+        );
+
+        let sent = c.into_transport().sent;
+        assert_eq!(sent[0], vec![22, 3]);
+        assert_eq!(sent[1], vec![1, 1, 0, 0, 0, 0, 0, 0, b't']);
+        assert_eq!(sent[2], vec![5]);
+        assert_eq!(sent[3], vec![31, 3]);
+        assert_eq!(sent[4], vec![43]);
+    });
+}
+
+#[test]
+fn pushes_decode() {
+    run(async {
+        let radio = FakeRadio::with_frames(&[
+            &[0x88, 22, 0xB0, 1, 2, 3], // snr 22/4 dB, rssi -80
+            &[0x84, 8, 0xC0, 0xFF, 9, 8],
+            &[0x83],
+            &[0x8E, 5, 6], // not one we model
+        ]);
+        let mut c = Companion::new(radio);
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Event::RxLog {
+                snr: 22,
+                rssi: -80,
+                raw: vec![1, 2, 3]
+            }
+        );
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Event::RawData {
+                snr: 8,
+                rssi: -64,
+                payload: vec![9, 8]
+            }
+        );
+        assert_eq!(c.next_event().await.unwrap(), Event::MessagesWaiting);
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Event::Other(0x8E, vec![5, 6])
+        );
+        assert!(matches!(c.next_event().await, Err(Error::Closed)));
+    });
+}
+
+#[test]
+fn sync_returns_channel_data_then_none() {
+    run(async {
+        // [27, snr, 0, 0, idx, path_len, type lo, type hi, len, data...] (MyMesh.cpp:597-611)
+        let radio = FakeRadio::with_frames(&[
+            &[27, 0xF8, 0, 0, 2, 0xFF, 0x34, 0x12, 3, 7, 8, 9],
+            &[27, 4, 0, 0, 1, 3, 1, 0, 0],
+            &[8, 0, 1, 0, 0, 0, 0, 0, b'h', b'i'], // text message: left to the caller
+            &[10],
+        ]);
+        let mut c = Companion::new(radio);
+        assert_eq!(
+            c.sync_next_message().await.unwrap(),
+            Some(Event::ChannelData {
+                snr: -8,
+                channel_idx: 2,
+                path_len: None,
+                data_type: 0x1234,
+                data: vec![7, 8, 9]
+            })
+        );
+        assert_eq!(
+            c.sync_next_message().await.unwrap(),
+            Some(Event::ChannelData {
+                snr: 4,
+                channel_idx: 1,
+                path_len: Some(3),
+                data_type: 1,
+                data: vec![]
+            })
+        );
+        assert!(matches!(
+            c.sync_next_message().await.unwrap(),
+            Some(Event::Other(8, _))
+        ));
+        assert_eq!(c.sync_next_message().await.unwrap(), None);
+    });
+}
+
+#[test]
+fn send_raw_length_limits() {
+    run(async {
+        let mut c = Companion::new(FakeRadio::with_frames(&[&[0]]));
+        assert!(matches!(c.send_raw(&[0u8; 175]).await, Err(Error::TooLong)));
+        assert!(matches!(c.send_raw(&[0u8; 1]).await, Err(Error::BadArg(_))));
+        c.send_raw(&[0u8; 174]).await.unwrap();
+        let sent = c.into_transport().sent;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].len(), 176);
+    });
+}
+
+#[test]
+fn oversize_received_frame_is_rejected() {
+    run(async {
+        let ok = vec![0x88; 176];
+        let big = vec![0x88; 177];
+        let mut c = Companion::new(FakeRadio::with_frames(&[&ok, &big]));
+        assert!(c.next_event().await.is_ok());
+        assert!(matches!(
+            c.next_event().await,
+            Err(Error::FrameTooLong(177))
+        ));
+    });
+}
+
+#[test]
+fn radio_error_and_unexpected_codes() {
+    run(async {
+        let mut c = Companion::new(FakeRadio::with_frames(&[&[1, 6], &[9, 0, 0, 0, 0]]));
+        // ERR_CODE_ILLEGAL_ARG = 6 (MyMesh.cpp:140)
+        assert!(matches!(c.set_time(1).await, Err(Error::Radio(6))));
+        assert!(matches!(c.set_time(1).await, Err(Error::Unexpected(9))));
+    });
+}
+
+#[test]
+fn argument_validation() {
+    run(async {
+        let mut c = Companion::new(FakeRadio::new());
+        assert!(c.set_channel(0, &"x".repeat(32), [0; 16]).await.is_err());
+        assert!(
+            c.set_radio_params(100_000, 62_500, 8, 5, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.set_radio_params(869_618, 62_500, 13, 5, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.set_radio_params(869_618, 62_500, 8, 9, None)
+                .await
+                .is_err()
+        );
+        assert!(c.set_tx_power(-10).await.is_err());
+        assert!(c.into_transport().sent.is_empty());
+    });
+}
+
+#[test]
+fn scripted_session() {
+    run(async {
+        let radio = FakeRadio::with_frames(&[
+            &self_info_frame(),
+            &[0x88, 20, 0xB4, 0xAA, 0xBB], // pushed between command and answer
+            &[0],                          // OK for send_raw
+            &[0x88, 16, 0xB0, 0xCC],
+            &[0x88, 12, 0xAC, 0xDD, 0xEE],
+        ]);
+        let mut c = Companion::new(radio);
+        let info = c.self_info("t").await.unwrap();
+        assert_eq!(info.name, "depot");
+        c.send_raw(&[1, 2, 3, 4]).await.unwrap();
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Event::RxLog {
+                snr: 20,
+                rssi: -76,
+                raw: vec![0xAA, 0xBB]
+            }
+        );
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Event::RxLog {
+                snr: 16,
+                rssi: -80,
+                raw: vec![0xCC]
+            }
+        );
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Event::RxLog {
+                snr: 12,
+                rssi: -84,
+                raw: vec![0xDD, 0xEE]
+            }
+        );
+        let sent = c.into_transport().sent;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1], vec![65, 0, 1, 2, 3, 4]);
+    });
+}
+
+#[test]
+fn stream_transport_frames_both_ways() {
+    run(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut t = StreamTransport::new(a);
+        // The radio side sends noise, a zero-length frame, then a real frame, then an oversize frame.
+        let mut wire = vec![0x00, 0xFF, b'>', 0, 0];
+        wire.extend(encode_frame(b'>', &[0x83]));
+        wire.extend(encode_frame(b'>', &[0x88; 200]));
+        b.write_all(&wire).await.unwrap();
+        assert_eq!(t.recv().await.unwrap(), vec![0x83]);
+        assert_eq!(t.recv().await.unwrap().len(), 200); // client layer rejects it, stream stays in sync
+        t.send(&[5]).await.unwrap();
+        let mut got = [0u8; 4];
+        b.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, [b'<', 1, 0, 5]);
+        drop(b);
+        assert!(t.recv().await.is_err());
+    });
+}
+
+/// Stand-in for a timer: a deadline the test has already reached. `biased` polls the
+/// operation first, so it runs to its first wait and is then cancelled.
+macro_rules! cancel_after_first_wait {
+    ($fut:expr) => {
+        tokio::select! {
+            biased;
+            r = $fut => Some(r),
+            _ = std::future::ready(()) => None,
+        }
+    };
+}
+
+#[test]
+fn recv_cancelled_mid_frame_loses_nothing() {
+    run(async {
+        use tokio::io::AsyncWriteExt;
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut t = StreamTransport::new(a);
+        b.write_all(&[b'>', 4, 0, 0x88, 0x14]).await.unwrap();
+        assert!(cancel_after_first_wait!(t.recv()).is_none());
+        // Tail of the rx log frame, which contains the marker byte, then a whole frame.
+        b.write_all(&[b'>', 0xAA]).await.unwrap();
+        b.write_all(&encode_frame(b'>', &[0x83])).await.unwrap();
+        assert_eq!(t.recv().await.unwrap(), vec![0x88, 0x14, b'>', 0xAA]);
+        assert_eq!(t.recv().await.unwrap(), vec![0x83]);
+    });
+}
+
+#[test]
+fn implausible_length_resyncs() {
+    run(async {
+        use tokio::io::AsyncWriteExt;
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut t = StreamTransport::new(a);
+        b.write_all(&[b'>', 0xFF, 0xFF]).await.unwrap();
+        b.write_all(&encode_frame(b'>', &[0x83])).await.unwrap();
+        assert_eq!(t.recv().await.unwrap(), vec![0x83]);
+    });
+}
+
+fn stalled(send: SendStall, recv_stall: bool) -> Companion<FakeRadio> {
+    let mut radio = FakeRadio::new();
+    radio.stall_when_empty(recv_stall);
+    radio.stall_send(send);
+    Companion::new(radio)
+}
+
+/// After a poisoning, every call errors, and a fresh connection works.
+async fn assert_poisoned_then_fresh_works(mut c: Companion<FakeRadio>) {
+    assert!(c.is_poisoned());
+    assert!(matches!(c.get_time().await, Err(Error::Poisoned)));
+    assert!(matches!(c.set_time(1).await, Err(Error::Poisoned)));
+    assert!(matches!(c.sync_next_message().await, Err(Error::Poisoned)));
+    assert!(matches!(c.next_event().await, Err(Error::Poisoned)));
+    // Nothing further was written on the poisoned connection.
+    let mut fresh = Companion::new(FakeRadio::with_frames(&[&[9, 5, 0, 0, 0]]));
+    assert_eq!(fresh.get_time().await.unwrap(), 5);
+}
+
+#[test]
+fn cancel_during_send_poisons() {
+    run(async {
+        let mut c = stalled(SendStall::BeforeWrite, false);
+        assert!(cancel_after_first_wait!(c.set_time(1)).is_none());
+        assert!(c.transport_mut().sent.is_empty());
+        assert_poisoned_then_fresh_works(c).await;
+    });
+}
+
+#[test]
+fn cancel_during_flush_poisons() {
+    run(async {
+        let mut c = stalled(SendStall::AtFlush, false);
+        assert!(cancel_after_first_wait!(c.set_time(1)).is_none());
+        assert_eq!(c.transport_mut().sent.len(), 1);
+        assert_poisoned_then_fresh_works(c).await;
+        // a late answer on the old connection can no longer be taken for another command's
+    });
+}
+
+#[test]
+fn cancel_while_awaiting_answer_poisons() {
+    run(async {
+        let mut c = stalled(SendStall::None, true);
+        assert!(cancel_after_first_wait!(c.set_time(1)).is_none());
+        c.transport_mut().push_frame(&[0]); // the late answer
+        assert_poisoned_then_fresh_works(c).await;
+    });
+}
+
+#[test]
+fn deadline_expiry_poisons_on_fake_clock() {
+    run(async {
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new();
+        radio.stall_when_empty(true);
+        let mut c = Companion::with_clock(radio, clock.clone(), Some(100));
+        // The command runs first, then the driver moves the clock past the deadline.
+        let (r, _) = tokio::join!(c.set_time(1), async { clock.advance(100) });
+        assert!(matches!(r, Err(Error::TimedOut)));
+        assert_eq!(clock.now_ms(), 100);
+        assert!(c.is_poisoned());
+        assert!(matches!(c.get_time().await, Err(Error::Poisoned)));
+        assert_eq!(c.transport_mut().sent.len(), 1);
+    });
+}
+
+#[test]
+fn answer_before_deadline_does_not_poison() {
+    run(async {
+        let clock = FakeClock::new();
+        let mut c =
+            Companion::with_clock(FakeRadio::with_frames(&[&[0], &[1, 6]]), clock, Some(100));
+        c.set_time(1).await.unwrap();
+        // A radio error reply is a complete exchange.
+        assert!(matches!(c.set_time(1).await, Err(Error::Radio(6))));
+        assert!(!c.is_poisoned());
+    });
+}
+
+#[test]
+fn receive_cancel_does_not_poison() {
+    run(async {
+        let mut c = stalled(SendStall::None, true);
+        assert!(cancel_after_first_wait!(c.next_event()).is_none());
+        assert!(!c.is_poisoned());
+        c.transport_mut().push_frame(&[0x83]);
+        assert_eq!(c.next_event().await.unwrap(), Event::MessagesWaiting);
+    });
+}
+
+#[test]
+fn resync_discards_stale_frames_until_quiet() {
+    run(async {
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::with_frames(&[&[0], &[0x83]]); // stale answer and push
+        radio.stall_when_empty(true);
+        let mut c = Companion::with_clock(radio, clock.clone(), Some(100));
+        let (r, _) = tokio::join!(c.resync(50), async { clock.advance(50) });
+        r.unwrap();
+        assert_eq!(c.transport_mut().resyncs, 1);
+        assert!(!c.is_poisoned());
+        c.transport_mut().push_frame(&[9, 7, 0, 0, 0]);
+        assert_eq!(c.get_time().await.unwrap(), 7);
+    });
+}
+
+#[test]
+fn oversize_frame_during_command_does_not_end_it() {
+    run(async {
+        let big = vec![0x88; 200];
+        let mut c = Companion::new(FakeRadio::with_frames(&[&big, &[0x88], &[0]]));
+        c.set_time(1).await.unwrap();
+        assert_eq!(c.next_event().await.unwrap(), Event::Other(0x88, vec![]));
+    });
+}
+
+#[test]
+fn set_radio_params_keeps_current_repeat() {
+    run(async {
+        let mut dev = vec![13, 11, 50, 8, 0, 0, 0, 0];
+        dev.resize(80, 0);
+        dev.extend([1, 2]);
+        let mut c = Companion::new(FakeRadio::with_frames(&[&dev, &[0], &[0]]));
+        c.set_radio_params(869_618, 62_500, 8, 5, None)
+            .await
+            .unwrap();
+        c.set_radio_params(869_618, 62_500, 8, 5, Some(false))
+            .await
+            .unwrap();
+        let sent = c.into_transport().sent;
+        assert_eq!(sent[0], vec![22, 3]);
+        assert_eq!(*sent[1].last().unwrap(), 1);
+        assert_eq!(*sent[2].last().unwrap(), 0);
+        assert_eq!(sent[2].len(), 12);
+    });
+}
