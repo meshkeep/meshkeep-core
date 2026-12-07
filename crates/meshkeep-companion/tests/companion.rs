@@ -43,7 +43,9 @@ fn commands_encode_as_upstream() {
         secret[15] = 0xCD;
         c.set_channel(1, "ops", secret).await.unwrap();
         c.set_time(0x01020304).await.unwrap();
-        c.set_radio_params(869_618, 62_500, 8, 5).await.unwrap();
+        c.set_radio_params(869_618, 62_500, 8, 5, Some(true))
+            .await
+            .unwrap();
         c.set_tx_power(-3).await.unwrap();
         c.set_tuning(Tuning {
             rx_delay_base_milli: 1500,
@@ -66,7 +68,7 @@ fn commands_encode_as_upstream() {
         // CMD_SET_RADIO_PARAMS: 869618 = 0x000D44F2, 62500 = 0x0000F424 (MyMesh.cpp:1415)
         assert_eq!(
             sent[2],
-            vec![11, 0xF2, 0x44, 0x0D, 0, 0x24, 0xF4, 0, 0, 8, 5]
+            vec![11, 0xF2, 0x44, 0x0D, 0, 0x24, 0xF4, 0, 0, 8, 5, 1]
         );
         // CMD_SET_RADIO_TX_POWER (MyMesh.cpp:1451)
         assert_eq!(sent[3], vec![12, 0xFD]);
@@ -166,6 +168,8 @@ fn pushes_decode() {
         assert_eq!(
             c.next_event().await.unwrap(),
             Event::RawData {
+                snr: 8,
+                rssi: -64,
                 payload: vec![9, 8]
             }
         );
@@ -248,7 +252,7 @@ fn oversize_received_frame_is_rejected() {
 fn radio_error_and_unexpected_codes() {
     run(async {
         let mut c = Companion::new(FakeRadio::with_frames(&[&[1, 6], &[9, 0, 0, 0, 0]]));
-        // ERR_CODE_ILLEGAL_ARG = 6 (MyMesh.cpp:158)
+        // ERR_CODE_ILLEGAL_ARG = 6 (MyMesh.cpp:140)
         assert!(matches!(c.set_time(1).await, Err(Error::Radio(6))));
         assert!(matches!(c.set_time(1).await, Err(Error::Unexpected(9))));
     });
@@ -259,9 +263,21 @@ fn argument_validation() {
     run(async {
         let mut c = Companion::new(FakeRadio::new());
         assert!(c.set_channel(0, &"x".repeat(32), [0; 16]).await.is_err());
-        assert!(c.set_radio_params(100_000, 62_500, 8, 5).await.is_err());
-        assert!(c.set_radio_params(869_618, 62_500, 13, 5).await.is_err());
-        assert!(c.set_radio_params(869_618, 62_500, 8, 9).await.is_err());
+        assert!(
+            c.set_radio_params(100_000, 62_500, 8, 5, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.set_radio_params(869_618, 62_500, 13, 5, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            c.set_radio_params(869_618, 62_500, 8, 9, None)
+                .await
+                .is_err()
+        );
         assert!(c.set_tx_power(-10).await.is_err());
         assert!(c.into_transport().sent.is_empty());
     });
@@ -278,7 +294,7 @@ fn scripted_session() {
             &[0x88, 12, 0xAC, 0xDD, 0xEE],
         ]);
         let mut c = Companion::new(radio);
-        let info = c.self_info().await.unwrap();
+        let info = c.self_info("t").await.unwrap();
         assert_eq!(info.name, "depot");
         c.send_raw(&[1, 2, 3, 4]).await.unwrap();
         assert_eq!(
@@ -330,5 +346,118 @@ fn stream_transport_frames_both_ways() {
         assert_eq!(got, [b'<', 1, 0, 5]);
         drop(b);
         assert!(t.recv().await.is_err());
+    });
+}
+
+/// Stand-in for a timer: a deadline the test has already reached. `biased` polls the
+/// operation first, so it runs to its first wait and is then cancelled.
+macro_rules! cancel_after_first_wait {
+    ($fut:expr) => {
+        tokio::select! {
+            biased;
+            r = $fut => Some(r),
+            _ = std::future::ready(()) => None,
+        }
+    };
+}
+
+#[test]
+fn recv_cancelled_mid_frame_loses_nothing() {
+    run(async {
+        use tokio::io::AsyncWriteExt;
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut t = StreamTransport::new(a);
+        b.write_all(&[b'>', 4, 0, 0x88, 0x14]).await.unwrap();
+        assert!(cancel_after_first_wait!(t.recv()).is_none());
+        // Tail of the rx log frame, which contains the marker byte, then a whole frame.
+        b.write_all(&[b'>', 0xAA]).await.unwrap();
+        b.write_all(&encode_frame(b'>', &[0x83])).await.unwrap();
+        assert_eq!(t.recv().await.unwrap(), vec![0x88, 0x14, b'>', 0xAA]);
+        assert_eq!(t.recv().await.unwrap(), vec![0x83]);
+    });
+}
+
+#[test]
+fn implausible_length_resyncs() {
+    run(async {
+        use tokio::io::AsyncWriteExt;
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut t = StreamTransport::new(a);
+        b.write_all(&[b'>', 0xFF, 0xFF]).await.unwrap();
+        b.write_all(&encode_frame(b'>', &[0x83])).await.unwrap();
+        assert_eq!(t.recv().await.unwrap(), vec![0x83]);
+    });
+}
+
+#[test]
+fn command_cancelled_mid_flight_does_not_mismatch_later_answers() {
+    run(async {
+        let mut radio = FakeRadio::new();
+        radio.stall_when_empty(true);
+        let mut c = Companion::new(radio);
+        // set_time is sent, its OK never arrives before the "deadline".
+        assert!(cancel_after_first_wait!(c.set_time(1)).is_none());
+        // Late OK for set_time, then the answers to get_time.
+        c.transport_mut().push_frame(&[0]);
+        c.transport_mut().push_frame(&[0x83]);
+        c.transport_mut().push_frame(&[9, 5, 0, 0, 0]);
+        assert_eq!(c.get_time().await.unwrap(), 5);
+        assert_eq!(c.next_event().await.unwrap(), Event::MessagesWaiting);
+        let sent = c.into_transport().sent;
+        assert_eq!(sent, vec![vec![6, 1, 0, 0, 0], vec![5]]);
+    });
+}
+
+#[test]
+fn cancelled_sync_keeps_the_message() {
+    run(async {
+        let mut radio = FakeRadio::new();
+        radio.stall_when_empty(true);
+        let mut c = Companion::new(radio);
+        assert!(cancel_after_first_wait!(c.sync_next_message()).is_none());
+        c.transport_mut()
+            .push_frame(&[27, 4, 0, 0, 1, 0xFF, 1, 0, 1, 9]);
+        // next_event sees the stale answer and keeps it as a message.
+        assert_eq!(
+            c.next_event().await.unwrap(),
+            Event::ChannelData {
+                snr: 4,
+                channel_idx: 1,
+                path_len: None,
+                data_type: 1,
+                data: vec![9]
+            }
+        );
+    });
+}
+
+#[test]
+fn oversize_frame_during_command_does_not_end_it() {
+    run(async {
+        let big = vec![0x88; 200];
+        let mut c = Companion::new(FakeRadio::with_frames(&[&big, &[0x88], &[0]]));
+        c.set_time(1).await.unwrap();
+        assert_eq!(c.next_event().await.unwrap(), Event::Other(0x88, vec![]));
+    });
+}
+
+#[test]
+fn set_radio_params_keeps_current_repeat() {
+    run(async {
+        let mut dev = vec![13, 11, 50, 8, 0, 0, 0, 0];
+        dev.resize(80, 0);
+        dev.extend([1, 2]);
+        let mut c = Companion::new(FakeRadio::with_frames(&[&dev, &[0], &[0]]));
+        c.set_radio_params(869_618, 62_500, 8, 5, None)
+            .await
+            .unwrap();
+        c.set_radio_params(869_618, 62_500, 8, 5, Some(false))
+            .await
+            .unwrap();
+        let sent = c.into_transport().sent;
+        assert_eq!(sent[0], vec![22, 3]);
+        assert_eq!(*sent[1].last().unwrap(), 1);
+        assert_eq!(*sent[2].last().unwrap(), 0);
+        assert_eq!(sent[2].len(), 12);
     });
 }

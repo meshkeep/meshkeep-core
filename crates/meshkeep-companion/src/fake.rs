@@ -10,6 +10,7 @@ use crate::transport::Transport;
 pub struct FakeRadio {
     incoming: VecDeque<Vec<u8>>,
     pub sent: Vec<Vec<u8>>,
+    stall: bool,
 }
 
 impl FakeRadio {
@@ -20,6 +21,12 @@ impl FakeRadio {
     /// Queue a frame for the client to receive.
     pub fn push_frame(&mut self, frame: &[u8]) {
         self.incoming.push_back(frame.to_vec());
+    }
+
+    /// When the queue is empty, make `recv` wait forever instead of failing, so a test
+    /// can cancel a call mid-command. Frames queued later are still delivered.
+    pub fn stall_when_empty(&mut self, on: bool) {
+        self.stall = on;
     }
 
     pub fn with_frames(frames: &[&[u8]]) -> Self {
@@ -38,8 +45,13 @@ impl Transport for FakeRadio {
     }
 
     async fn recv(&mut self) -> io::Result<Vec<u8>> {
-        self.incoming.pop_front().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "fake radio script exhausted")
-        })
+        match self.incoming.pop_front() {
+            Some(f) => Ok(f),
+            None if self.stall => std::future::pending().await,
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "fake radio script exhausted",
+            )),
+        }
     }
 }

@@ -9,10 +9,15 @@ use crate::transport::Transport;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// `PUSH_CODE_LOG_RX_DATA`, MyMesh.cpp:292-302: `[0x88, snr*4 (i8), rssi (i8), raw...]`.
-    /// `snr` is the firmware's byte as sent, in quarter dB.
+    /// `snr` is the firmware's byte as sent, in quarter dB. The firmware only pushes
+    /// packets up to 173 bytes (`len + 3 <= MAX_FRAME_SIZE`, :293).
     RxLog { snr: i8, rssi: i16, raw: Vec<u8> },
     /// `PUSH_CODE_RAW_DATA`, MyMesh.cpp:818-830: `[0x84, snr*4, rssi, 0xFF, payload...]`.
-    RawData { payload: Vec<u8> },
+    RawData {
+        snr: i8,
+        rssi: i16,
+        payload: Vec<u8>,
+    },
     /// `RESP_CODE_CHANNEL_DATA_RECV`, MyMesh.cpp:587-625, delivered by `sync_next_message`:
     /// `[27, snr*4, 0, 0, channel_idx, path_len|0xFF, type_lo, type_hi, len, data...]`.
     ChannelData {
@@ -81,9 +86,23 @@ pub struct ChannelInfo {
     pub secret: [u8; 16],
 }
 
+/// Cancel safety: `recv` on the transport is cancel-safe and every `Companion` method is
+/// too, with one rule. A command whose future is dropped after the frame was sent still
+/// gets an answer from the radio; `pending` counts such answers, and the next call (or
+/// `next_event`) reads and discards them first. A discarded answer that carries a queued
+/// message (the reply to `sync_next_message`) is kept as an event instead, so it is not lost.
 pub struct Companion<T: Transport> {
     t: T,
     events: VecDeque<Event>,
+    /// Commands sent whose answer has not been read yet.
+    pending: usize,
+    /// Client-repeat flag from the last `device_query`.
+    repeat: Option<bool>,
+}
+
+/// Answers that carry a queued message: contact and channel text (v1, v3) and channel data.
+fn is_queued_message(code: u8) -> bool {
+    matches!(code, 7 | 8 | 16 | 17 | resp::CHANNEL_DATA_RECV)
 }
 
 fn u32le(b: &[u8]) -> u32 {
@@ -115,6 +134,8 @@ fn decode_event(frame: &[u8]) -> Result<Event> {
                 return Err(Error::Malformed("raw data"));
             }
             Ok(Event::RawData {
+                snr: body[0] as i8,
+                rssi: body[1] as i8 as i16,
                 payload: body[3..].to_vec(),
             })
         }
@@ -145,7 +166,14 @@ impl<T: Transport> Companion<T> {
         Companion {
             t,
             events: VecDeque::new(),
+            pending: 0,
+            repeat: None,
         }
+    }
+
+    /// Mutable access to the transport (tests queue frames on a `FakeRadio`).
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.t
     }
 
     /// Give the transport back (tests inspect `FakeRadio::sent`).
@@ -176,17 +204,48 @@ impl<T: Transport> Companion<T> {
         Ok(f)
     }
 
+    /// Queue a push as an event. A push that does not decode is kept as `Other`, never an error.
+    fn queue_push(&mut self, f: &[u8]) {
+        let ev = decode_event(f).unwrap_or_else(|_| Event::Other(f[0], f[1..].to_vec()));
+        self.events.push_back(ev);
+    }
+
+    /// Read until no answer to an earlier, cancelled command is outstanding.
+    async fn drain_pending(&mut self) -> Result<()> {
+        while self.pending > 0 {
+            let f = match self.read_frame().await {
+                Err(Error::FrameTooLong(_)) => continue,
+                r => r?,
+            };
+            if is_push(f[0]) {
+                self.queue_push(&f);
+            } else {
+                self.pending -= 1;
+                if is_queued_message(f[0]) {
+                    self.queue_push(&f);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Send a command and return the first non-push frame. Pushes that arrive
     /// meanwhile are queued for `next_event`.
     async fn request(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
+        self.drain_pending().await?;
         self.send_frame(frame).await?;
+        self.pending += 1;
         loop {
-            let f = self.read_frame().await?;
+            let f = match self.read_frame().await {
+                // A bad frame is not the answer; the answer is still coming.
+                Err(Error::FrameTooLong(_)) => continue,
+                r => r?,
+            };
             if is_push(f[0]) {
-                let ev = decode_event(&f)?;
-                self.events.push_back(ev);
+                self.queue_push(&f);
                 continue;
             }
+            self.pending -= 1;
             if f[0] == resp::ERR {
                 // writeErrFrame, MyMesh.cpp:158-162: [1, code]
                 return Err(Error::Radio(f.get(1).copied().unwrap_or(0)));
@@ -218,6 +277,7 @@ impl<T: Transport> Companion<T> {
         let f = self
             .request_code(&[cmd::DEVICE_QUERY, app_ver], resp::DEVICE_INFO)
             .await?;
+        self.repeat = f.get(80).map(|&b| b != 0);
         // 1 code, 1 ver, 1 contacts/2, 1 channels, 4 pin, 12 date, 40 maker, 20 version
         if f.len() < 80 {
             return Err(Error::Malformed("device info"));
@@ -245,9 +305,9 @@ impl<T: Transport> Companion<T> {
         parse_self_info(&f)
     }
 
-    /// Run `app_start` and return its self info (radio frequency, bandwidth, SF, CR, TX power).
-    pub async fn self_info(&mut self) -> Result<SelfInfo> {
-        self.app_start("meshkeep").await
+    /// `app_start` under the caller's app name: radio frequency, bandwidth, SF, CR, TX power.
+    pub async fn self_info(&mut self, app_name: &str) -> Result<SelfInfo> {
+        self.app_start(app_name).await
     }
 
     /// `CMD_SEND_RAW_PACKET`, MyMesh.cpp:2036: `[65, priority, raw...]`, priority 0.
@@ -329,12 +389,18 @@ impl<T: Transport> Companion<T> {
 
     /// `CMD_SET_RADIO_PARAMS`, MyMesh.cpp:1415-1449: frequency in kHz, bandwidth in Hz.
     /// Ranges are the firmware's: 150000-2500000 kHz, 7000-500000 Hz, SF 5-12, CR 5-8.
+    ///
+    /// The command carries a client-repeat byte (:1425-1438) and the firmware saves it, so
+    /// omitting it would turn repeat off. `repeat: None` keeps the radio's current setting:
+    /// the value seen by the last `device_query`, or a fresh `device_query(3)` if there was
+    /// none. A radio too old to report it (before firmware 9) gets no repeat byte.
     pub async fn set_radio_params(
         &mut self,
         freq_khz: u32,
         bw_hz: u32,
         sf: u8,
         cr: u8,
+        repeat: Option<bool>,
     ) -> Result<()> {
         if !(150_000..=2_500_000).contains(&freq_khz)
             || !(7_000..=500_000).contains(&bw_hz)
@@ -343,11 +409,23 @@ impl<T: Transport> Companion<T> {
         {
             return Err(Error::BadArg("radio params out of range"));
         }
+        let repeat = match repeat {
+            Some(r) => Some(r),
+            None => {
+                if self.repeat.is_none() {
+                    self.device_query(3).await?;
+                }
+                self.repeat
+            }
+        };
         let mut c = vec![cmd::SET_RADIO_PARAMS];
         c.extend_from_slice(&freq_khz.to_le_bytes());
         c.extend_from_slice(&bw_hz.to_le_bytes());
         c.push(sf);
         c.push(cr);
+        if let Some(r) = repeat {
+            c.push(r as u8);
+        }
         self.request_ok(&c).await
     }
 
@@ -386,8 +464,17 @@ impl<T: Transport> Companion<T> {
         if let Some(e) = self.events.pop_front() {
             return Ok(e);
         }
-        let f = self.read_frame().await?;
-        decode_event(&f)
+        loop {
+            let f = self.read_frame().await?;
+            if !is_push(f[0]) && self.pending > 0 {
+                // Answer to a cancelled command.
+                self.pending -= 1;
+                if !is_queued_message(f[0]) {
+                    continue;
+                }
+            }
+            return decode_event(&f);
+        }
     }
 }
 

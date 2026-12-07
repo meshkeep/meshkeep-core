@@ -5,26 +5,69 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::frame::{FRAME_FROM_RADIO, FRAME_TO_RADIO, encode_frame};
 
 /// A frame pipe to a radio. `send` takes a bare payload; `recv` returns one bare payload.
-#[allow(async_fn_in_trait)]
+///
+/// `recv` must be cancel-safe: dropping the future (a timeout, a `select!`) must not lose
+/// bytes of a partly received frame. `send` is not: cancelling it mid-write can leave a
+/// partial frame on the wire, so reconnect after cancelling a send.
 pub trait Transport: Send {
-    async fn send(&mut self, frame: &[u8]) -> io::Result<()>;
-    async fn recv(&mut self) -> io::Result<Vec<u8>>;
+    fn send(&mut self, frame: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    fn recv(&mut self) -> impl Future<Output = io::Result<Vec<u8>>> + Send;
 }
 
-/// Sanity cap while reading a header off the wire. Frames above 176 bytes are
-/// returned whole so the client can reject them without losing sync.
+/// Longest header-declared length treated as a real frame. Frames above 176 bytes are
+/// returned whole so the client can reject them; longer is line noise and is skipped.
 const WIRE_CAP: usize = 4096;
 /// The companion firmware's serial speed (USB CDC ignores it).
 const SERIAL_BAUD: u32 = 115_200;
 
 /// `<`/`>` + u16le length framing over any byte stream (serial or TCP).
+/// Bytes read are kept in a buffer, so a cancelled `recv` loses nothing.
 pub struct StreamTransport<S> {
     io: S,
+    buf: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
     pub fn new(io: S) -> Self {
-        StreamTransport { io }
+        StreamTransport {
+            io,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Next complete frame already buffered. Skips bytes before a marker, zero-length
+    /// frames (ArduinoSerialInterface.cpp:57) and implausible lengths (as meshkeep-proxy does).
+    fn next_buffered(&mut self) -> Option<Vec<u8>> {
+        loop {
+            match self.buf.iter().position(|&b| b == FRAME_FROM_RADIO) {
+                Some(0) => {}
+                Some(p) => {
+                    self.buf.drain(..p);
+                }
+                None => {
+                    self.buf.clear();
+                    return None;
+                }
+            }
+            if self.buf.len() < 3 {
+                return None;
+            }
+            let len = self.buf[1] as usize | ((self.buf[2] as usize) << 8);
+            if len == 0 {
+                self.buf.drain(..3);
+                continue;
+            }
+            if len > WIRE_CAP {
+                self.buf.drain(..1);
+                continue;
+            }
+            if self.buf.len() < 3 + len {
+                return None;
+            }
+            let frame = self.buf[3..3 + len].to_vec();
+            self.buf.drain(..3 + len);
+            return Some(frame);
+        }
     }
 }
 
@@ -38,29 +81,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> 
 
     async fn recv(&mut self) -> io::Result<Vec<u8>> {
         loop {
-            // Skip bytes until the marker, as the firmware does.
-            let mut b = [0u8; 1];
-            loop {
-                self.io.read_exact(&mut b).await?;
-                if b[0] == FRAME_FROM_RADIO {
-                    break;
-                }
+            if let Some(f) = self.next_buffered() {
+                return Ok(f);
             }
-            let mut hdr = [0u8; 2];
-            self.io.read_exact(&mut hdr).await?;
-            let len = hdr[0] as usize | ((hdr[1] as usize) << 8);
-            if len == 0 {
-                continue; // zero-length frames are ignored (ArduinoSerialInterface.cpp:57)
+            // read_buf is cancel-safe: bytes land in self.buf or are not consumed.
+            if self.io.read_buf(&mut self.buf).await? == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             }
-            if len > WIRE_CAP {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "implausible frame length",
-                ));
-            }
-            let mut buf = vec![0u8; len];
-            self.io.read_exact(&mut buf).await?;
-            return Ok(buf);
         }
     }
 }
