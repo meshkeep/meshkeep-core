@@ -27,8 +27,7 @@ pub use invite::{Invite, InviteUpdate, generate_region, validate_region};
 pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};
 #[cfg(feature = "alloc")]
 pub use message::{
-    GapChange, MessageId, MessageIndex, Seen, SenderStream, StreamGaps, StreamTable, attempt,
-    attempt_prefixes,
+    GapChange, MessageId, MessageIndex, Seen, SenderStream, StreamGaps, attempt, attempt_prefixes,
 };
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 pub use record::{Content, Opened, RecordHeader};

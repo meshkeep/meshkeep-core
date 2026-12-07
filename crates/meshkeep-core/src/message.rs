@@ -7,12 +7,13 @@
 //! kept. Each `(prefix, epoch)` pair is a stream that starts at sequence 0,
 //! and gaps are tracked per stream within 32 of the highest sequence seen.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use rand_core::RngCore;
 
 use crate::channel;
+use crate::error::Error;
 use crate::identity::packet_hash;
 use crate::keys::MemberKeys;
 use crate::raw::PT_GRP_DATA;
@@ -95,29 +96,37 @@ impl SenderStream {
 /// Only the attempt byte differs between attempts, so the tag and body are
 /// the same and the hash is new.
 ///
-/// Panics if `record` is not 24 to 125 bytes or `attempt` is over 15.
+/// Errors: `BadLength` for a record under 24 bytes, `TooLong` over 125, and
+/// `Invalid` for an attempt over 15.
 pub fn attempt(
     keys: &MemberKeys,
     record: &[u8],
     attempt: u8,
-) -> (heapless::Vec<u8, 184>, PacketHash) {
-    assert!(attempt < ATTEMPTS, "attempt is 0 to 15");
-    assert!(record.len() >= MIN_RECORD, "record is at least 24 bytes");
+) -> Result<(heapless::Vec<u8, 184>, PacketHash), Error> {
+    if attempt >= ATTEMPTS {
+        return Err(Error::Invalid("attempt is 0 to 15"));
+    }
+    if record.len() < MIN_RECORD {
+        return Err(Error::BadLength);
+    }
     let mut copy = heapless::Vec::<u8, { channel::MAX_RECORD }>::new();
-    copy.extend_from_slice(record)
-        .expect("record is at most 125 bytes");
+    copy.extend_from_slice(record).map_err(|_| Error::TooLong)?;
     set_attempt(&mut copy, attempt);
-    let payload = channel::seal(keys, &copy).expect("record is at most 125 bytes");
+    let payload = channel::seal(keys, &copy)?;
     let hash = packet_hash(PT_GRP_DATA, &payload);
-    (payload, hash)
+    Ok((payload, hash))
 }
 
 /// The packet hash prefixes of attempts 0 to 15, in attempt order. A member
 /// holding a record ignores these in announcements.
 ///
-/// Panics if `record` is not 24 to 125 bytes.
-pub fn attempt_prefixes(keys: &MemberKeys, record: &[u8]) -> [Prefix; 16] {
-    core::array::from_fn(|i| attempt(keys, record, i as u8).1.prefix())
+/// Errors as [`attempt`] for the record.
+pub fn attempt_prefixes(keys: &MemberKeys, record: &[u8]) -> Result<[Prefix; 16], Error> {
+    let mut out = [Prefix([0; 4]); 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = attempt(keys, record, i as u8)?.1.prefix();
+    }
+    Ok(out)
 }
 
 /// What an index made of a message it was given.
@@ -187,11 +196,13 @@ pub enum GapChange {
 }
 
 /// Gap tracking for one stream, a `(prefix, epoch)` pair. Keep one per
-/// stream, or use [`StreamTable`].
-#[derive(Clone, Default, Debug)]
+/// stream. Fixed size: it chases gaps only in the 32 sequences below the
+/// highest seen, and a gap that falls out of that window is no longer chased.
+#[derive(Clone, Copy, Default, Debug)]
 pub struct StreamGaps {
     highest: Option<u32>,
-    missing: BTreeSet<u32>,
+    /// Bit k set: sequence `highest - 1 - k` is missing.
+    missing: u32,
     unknown: bool,
 }
 
@@ -205,24 +216,32 @@ impl StreamGaps {
     /// reported.
     pub fn on_sequence(&mut self, seq: u32) -> Vec<GapChange> {
         let mut changes = Vec::new();
-        let next_expected = self.highest.map_or(0, |h| i64::from(h) + 1);
-        let seq_wide = i64::from(seq);
+        // Distance above the highest seen; the first sequence counts as
+        // above -1.
+        let highest = self.highest.map_or(-1, i64::from);
+        let d = i64::from(seq) - highest;
 
-        if seq_wide >= next_expected {
-            // Up to 32 above the highest seen is chased; first sequence
-            // counts as above -1.
-            if seq_wide - (next_expected - 1) > GAP_WINDOW {
+        if d >= 1 {
+            if d > GAP_WINDOW {
                 self.unknown = true;
+                self.missing = 0;
                 changes.push(GapChange::UnknownMissing);
             } else {
-                for missing in next_expected as u32..seq {
-                    self.missing.insert(missing);
-                    changes.push(GapChange::Missing(missing));
+                // d is 1 to 32, so the shift is under 64 and the cast fits.
+                let shifted = (u64::from(self.missing) << d) as u32;
+                let fresh = (1u64 << (d - 1)) as u32 - 1;
+                self.missing = shifted | fresh;
+                for s in (highest + 1)..i64::from(seq) {
+                    changes.push(GapChange::Missing(s as u32));
                 }
             }
             self.highest = Some(seq);
-        } else if self.missing.remove(&seq) {
-            changes.push(GapChange::Filled(seq));
+        } else if d < 0 {
+            let k = -d - 1;
+            if k < GAP_WINDOW && self.missing & (1 << k) != 0 {
+                self.missing &= !(1 << k);
+                changes.push(GapChange::Filled(seq));
+            }
         }
         changes
     }
@@ -232,40 +251,21 @@ impl StreamGaps {
         self.highest
     }
 
-    /// Sequences known missing, ascending.
+    /// Sequences known missing and still chased, ascending.
     pub fn missing(&self) -> impl Iterator<Item = u32> + '_ {
-        self.missing.iter().copied()
+        let highest = self.highest;
+        (0..32u32).rev().filter_map(move |k| {
+            if self.missing & (1 << k) != 0 {
+                highest.map(|h| h - 1 - k)
+            } else {
+                None
+            }
+        })
     }
 
-    /// True after a jump of more than 32, until the stream is rebuilt from a
-    /// depot list.
+    /// True once a jump of more than 32 has been seen.
     pub fn has_unknown_missing(&self) -> bool {
         self.unknown
-    }
-}
-
-/// [`StreamGaps`] for every `(prefix, epoch)` stream seen.
-#[derive(Clone, Default, Debug)]
-pub struct StreamTable {
-    streams: BTreeMap<([u8; 4], u16), StreamGaps>,
-}
-
-impl StreamTable {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// [`StreamGaps::on_sequence`] on the stream of this prefix and epoch,
-    /// created on first sight.
-    pub fn on_sequence(&mut self, prefix: [u8; 4], epoch: u16, seq: u32) -> Vec<GapChange> {
-        self.streams
-            .entry((prefix, epoch))
-            .or_default()
-            .on_sequence(seq)
-    }
-
-    pub fn stream(&self, prefix: [u8; 4], epoch: u16) -> Option<&StreamGaps> {
-        self.streams.get(&(prefix, epoch))
     }
 }
 
@@ -273,6 +273,7 @@ impl StreamTable {
 mod tests {
     use super::*;
     use crate::keys::ChannelSecret;
+    use alloc::collections::BTreeSet;
     use alloc::vec;
 
     /// A fixed-seed xorshift generator, so tests repeat exactly.
@@ -336,7 +337,7 @@ mod tests {
     #[test]
     fn attempts_match_python_crosscheck() {
         for (n, (payload, hash)) in [(0, ATTEMPT_0), (1, ATTEMPT_1), (15, ATTEMPT_15)] {
-            let (p, h) = attempt(&keys(), &record(), n);
+            let (p, h) = attempt(&keys(), &record(), n).unwrap();
             assert_eq!(p.as_slice(), hex(payload).as_slice(), "attempt {n}");
             assert_eq!(h.0.as_slice(), hex(hash).as_slice(), "attempt {n}");
         }
@@ -346,8 +347,8 @@ mod tests {
     fn attempt_1_has_same_tag_and_body_and_a_new_hash() {
         let k = keys();
         let rec = record();
-        let (p0, h0) = attempt(&k, &rec, 0);
-        let (p1, h1) = attempt(&k, &rec, 1);
+        let (p0, h0) = attempt(&k, &rec, 0).unwrap();
+        let (p1, h1) = attempt(&k, &rec, 1).unwrap();
         assert_ne!(h0, h1);
         assert_ne!(p0, p1);
         let r0 = channel::open(&k, &p0).unwrap();
@@ -364,13 +365,16 @@ mod tests {
         let k = keys();
         let mut rec = record();
         rec[1] = 9;
-        assert_eq!(attempt(&k, &rec, 0), attempt(&k, &record(), 0));
+        assert_eq!(
+            attempt(&k, &rec, 0).unwrap(),
+            attempt(&k, &record(), 0).unwrap()
+        );
     }
 
     #[test]
     fn prefixes_cover_sixteen_distinct_attempts() {
         let k = keys();
-        let prefixes = attempt_prefixes(&k, &record());
+        let prefixes = attempt_prefixes(&k, &record()).unwrap();
         assert_eq!(prefixes[0], PacketHash(hex_array(ATTEMPT_0.1)).prefix());
         assert_eq!(prefixes[1], PacketHash(hex_array(ATTEMPT_1.1)).prefix());
         assert_eq!(prefixes[15], PacketHash(hex_array(ATTEMPT_15.1)).prefix());
@@ -383,9 +387,42 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "attempt is 0 to 15")]
-    fn attempt_over_15_panics() {
-        attempt(&keys(), &record(), 16);
+    fn bad_inputs_are_errors_not_panics() {
+        let k = keys();
+        assert!(matches!(attempt(&k, &record(), 16), Err(Error::Invalid(_))));
+        assert_eq!(attempt(&k, &record()[..23], 0), Err(Error::BadLength));
+        assert_eq!(attempt(&k, &[], 0), Err(Error::BadLength));
+        assert!(attempt(&k, &[0; 125], 0).is_ok());
+        for len in 126..=141 {
+            assert_eq!(attempt(&k, &alloc::vec![0; len], 0), Err(Error::TooLong));
+            assert_eq!(
+                attempt_prefixes(&k, &alloc::vec![0; len]),
+                Err(Error::TooLong)
+            );
+        }
+        assert_eq!(attempt_prefixes(&k, &record()[..23]), Err(Error::BadLength));
+    }
+
+    #[test]
+    fn gap_outside_the_window_is_dropped_and_memory_is_fixed() {
+        let mut g = StreamGaps::new();
+        g.on_sequence(0);
+        assert_eq!(g.on_sequence(5).len(), 4);
+        // 33 above 5: the old gaps age out.
+        g.on_sequence(38);
+        assert!(g.missing().all(|s| s > 5));
+        assert!(g.on_sequence(3).is_empty());
+        // A long run of gaps never holds more than the window.
+        let mut seq = 38;
+        for _ in 0..1000 {
+            seq += 31;
+            g.on_sequence(seq);
+            assert!(g.missing().count() <= 32);
+        }
+        assert!(core::mem::size_of::<StreamGaps>() <= 16);
+        let v: Vec<u32> = g.missing().collect();
+        assert!(v.windows(2).all(|w| w[0] < w[1]));
+        assert!(v.iter().all(|&s| s < seq && s + 33 > seq));
     }
 
     fn id(seq: u32, digest: u8) -> MessageId {
@@ -483,16 +520,6 @@ mod tests {
         assert_eq!(g.on_sequence(31).len(), 31);
         let mut g = StreamGaps::new();
         assert_eq!(g.on_sequence(32), vec![GapChange::UnknownMissing]);
-    }
-
-    #[test]
-    fn table_keeps_streams_apart() {
-        let mut t = StreamTable::new();
-        assert!(t.on_sequence([1; 4], 1, 0).is_empty());
-        assert_eq!(t.on_sequence([1; 4], 2, 2).len(), 2);
-        assert!(t.on_sequence([1; 4], 1, 1).is_empty());
-        assert_eq!(t.stream([1; 4], 2).unwrap().missing().count(), 2);
-        assert!(t.stream([2; 4], 1).is_none());
     }
 
     #[test]
