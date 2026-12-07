@@ -8,9 +8,11 @@ extern crate alloc;
 extern crate std;
 
 pub mod error;
+pub mod keys;
 pub mod time;
 pub mod types;
 
 pub use error::Error;
+pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};
 pub use time::{FakeWallClock, Millis, WallClock};
 pub use types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
