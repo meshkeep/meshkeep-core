@@ -3,7 +3,12 @@
 #![no_main]
 
 use embedded_alloc::LlffHeap as Heap;
-use esp_backtrace as _;
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+
 use raptorq_embedded_spike::{CASES, run_case};
 
 esp_bootloader_esp_idf::esp_app_desc!();
