@@ -17,9 +17,9 @@ pub mod time;
 pub mod types;
 
 pub use error::Error;
+pub use identity::{packet_hash, region_key, transport_code};
 #[cfg(feature = "alloc")]
 pub use invite::{Invite, InviteUpdate, generate_region, validate_region};
-pub use identity::{packet_hash, region_key, transport_code};
 pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 pub use time::{FakeWallClock, Millis, WallClock};
