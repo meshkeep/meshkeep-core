@@ -14,6 +14,7 @@ pub mod identity;
 pub mod invite;
 pub mod keys;
 pub mod raw;
+pub mod record;
 pub mod time;
 pub mod types;
 
@@ -23,5 +24,6 @@ pub use identity::{packet_hash, region_key, transport_code};
 pub use invite::{Invite, InviteUpdate, generate_region, validate_region};
 pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
+pub use record::{Content, Opened, RecordHeader};
 pub use time::{FakeWallClock, Millis, WallClock};
 pub use types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
