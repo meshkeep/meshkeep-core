@@ -620,13 +620,19 @@ fn a_code_1_status_naming_a_new_epoch_confirms_it_and_replaces_the_time() {
     assert_eq!(hdr.epoch, E1);
     let out = h.heard_all(&d.answer(&out));
     assert_eq!(confirmed(&out), vec![E2]);
-    let (hdr, req, _) = d.request_in(&out).expect("lists the new store at once");
-    assert_eq!(hdr.epoch, E2);
+    // Newest index unknown: no list from 0; wait for an announcement.
+    assert_eq!(d.requests_in(&out), 0);
+    assert!(!checked(&out));
     assert_eq!(
-        req.depot_time, 40,
+        h.ms.stamp(h.now),
+        40,
         "the new epoch's time replaces a larger one"
     );
-    assert!(matches!(req.op, Op::List { since: 0, .. }));
+    let out = h.heard(&d.announce(0));
+    let (hdr, req, _) = d.request_in(&out).expect("lists the new store");
+    assert_eq!(hdr.epoch, E2);
+    assert_eq!(req.depot_time, 40);
+    assert!(matches!(req.op, Op::List { since: 0, .. }), "2 stored");
 }
 
 #[test]
@@ -642,9 +648,12 @@ fn an_epoch_the_outbox_confirmed_is_taken_without_echo() {
     });
     assert!(confirmed(&out).is_empty(), "the outbox already knows");
     assert!(out.iter().any(|o| matches!(o, SyncOutput::Persist { .. })));
-    let (hdr, req, _) = d.request_in(&out).expect("lists the new store");
-    assert_eq!((hdr.epoch, req.depot_time), (E2, 60));
+    assert_eq!(d.requests_in(&out), 0, "waits for the newest index");
     assert_eq!(h.ms.epochs(), &[E1, E2]);
+    assert_eq!(h.ms.stamp(h.now), 60);
+    let out = h.heard(&d.announce(0));
+    let (hdr, _, _) = d.request_in(&out).expect("lists the new store");
+    assert_eq!(hdr.epoch, E2);
     // Told again, nothing happens.
     assert!(
         h.input(SyncInput::EpochConfirmed {
@@ -703,8 +712,8 @@ fn late_joiner_lists_from_newest_minus_64_rounded_down_to_16() {
     assert_eq!(h.ms.cursor(), 100);
     assert_eq!(
         delivered(&all).len(),
-        68,
-        "indices 33 to 100, nothing older"
+        64,
+        "indices 37 to 100, nothing older"
     );
     assert_eq!(h.ms.state(), SyncState::Idle);
 
@@ -737,7 +746,7 @@ fn older_history_only_when_asked() {
     let (_, req, _) = d.request_in(&out).unwrap();
     assert!(matches!(req.op, Op::List { since: 0, .. }));
     let all = converse(&mut h, &d, out);
-    assert_eq!(delivered(&all).len(), 32, "indices 1 to 32");
+    assert_eq!(delivered(&all).len(), 36, "indices 1 to 36");
     assert_eq!(h.ms.cursor(), 100);
     assert_eq!(h.ms.state(), SyncState::Idle);
 }
@@ -1463,7 +1472,16 @@ fn after_a_code_1_epoch_change_it_catches_up_as_a_late_joiner() {
     });
     let out = h.heard_all(&d.answer(&out));
     assert_eq!(confirmed(&out), vec![E2]);
+    assert_eq!(d.requests_in(&out), 0, "never lists from 0");
+    let out = h.heard(&d.announce(0));
     let all = converse(&mut h, &d, out);
+    for o in &all {
+        if let Some((_, req, _)) = d.request_in(core::slice::from_ref(o))
+            && let Op::List { since, .. } = req.op
+        {
+            assert!(since >= 128, "listed from {since}");
+        }
+    }
     let got = delivered(&all);
     let want: Vec<Prefix> = d.store[136..200]
         .iter()
@@ -1522,5 +1540,63 @@ mod push_review {
         assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Push { .. }));
         let (out, _) = h.next_request(&d);
         assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Get { .. }));
+    }
+}
+
+#[test]
+fn a_lost_catch_up_page_resumes_inside_the_window() {
+    for lose in [0usize, 1] {
+        let (mut h, mut d) = synced(5);
+        d.epoch = E2;
+        d.time = 40;
+        d.store.clear();
+        d.fill(1000, 1200);
+        let out = h.input(SyncInput::SequenceGap {
+            stream: ([1, 2, 3, 4], 0x5151),
+        });
+        h.heard_all(&d.answer(&out));
+        let mut out = h.heard(&d.announce(0));
+        let mut sinces = Vec::new();
+        let mut got = Vec::new();
+        let mut page = 0;
+        for _ in 0..200 {
+            if let Some((_, req, _)) = d.request_in(&out)
+                && let Op::List { since, .. } = req.op
+            {
+                sinces.push(since);
+                page += 1;
+                if page == lose + 1 {
+                    // This page is lost: wait out REQ_WAIT and the backoff.
+                    let (o, _) = h.next_request(&d);
+                    out = o;
+                    continue;
+                }
+            }
+            let replies = d.answer(&out);
+            if replies.is_empty() {
+                if h.ms.state() == SyncState::Idle {
+                    break;
+                }
+                let t = h.ms.next_deadline().unwrap();
+                out = h.run_until(t);
+            } else {
+                out = h.heard_all(&replies);
+            }
+            got.extend(delivered(&out));
+        }
+        assert_eq!(
+            sinces[lose],
+            sinces[lose + 1],
+            "lose {lose}: resumed where it left off"
+        );
+        assert!(sinces.iter().all(|s| *s >= 128), "lose {lose}: {sinces:?}");
+        assert_eq!(got.len(), 64, "lose {lose}: only the newest 64");
+        assert!(
+            d.store[136..200]
+                .iter()
+                .all(|p| got.contains(&prefix_of(p))),
+            "lose {lose}"
+        );
+        assert_eq!(h.ms.cursor(), 200);
     }
 }

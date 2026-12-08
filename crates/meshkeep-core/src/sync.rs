@@ -303,9 +303,6 @@ struct Lack {
     due: Millis,
     /// Gets answered without it.
     tries: u8,
-    /// Found by a late-joiner list from the epoch's start: only the newest
-    /// `CATCHUP_LORA` of these are kept.
-    catchup: bool,
 }
 
 #[cfg(feature = "raptorq")]
@@ -351,11 +348,10 @@ pub struct MemberSync {
     list_more: bool,
     /// Listing older history: stop once `through` reaches this.
     older_stop: Option<u32>,
-    /// A late-joiner list from the epoch's start, the newest index unknown:
-    /// keep only the newest `CATCHUP_LORA` prefixes it finds.
-    catchup: bool,
-    /// Highest arrival index a late-joiner list has named.
-    catchup_top: u32,
+    /// A catch-up from cursor 0 (late joiner, or a new epoch): list entries
+    /// at or below this index are older than the newest `CATCHUP_LORA` and
+    /// are neither fetched nor listed for. It only ever rises.
+    catchup_floor: Option<u32>,
     /// An area push failed in this fetch; use gets until nothing lacks.
     push_failed: bool,
     persisted: Vec<u8>,
@@ -417,8 +413,7 @@ impl MemberSync {
             list_pos: 0,
             list_more: false,
             older_stop: None,
-            catchup: false,
-            catchup_top: 0,
+            catchup_floor: None,
             push_failed: false,
             persisted: Vec::new(),
             #[cfg(feature = "raptorq")]
@@ -569,6 +564,7 @@ impl MemberSync {
                     && self.current().is_some()
                 {
                     self.older_stop = Some(self.cursor);
+                    self.catchup_floor = None;
                     self.list_pos = 0;
                     self.list_page(now, paths, rng, &mut out);
                 }
@@ -822,6 +818,15 @@ impl MemberSync {
 
     /// Where a list from cursor 0 starts: `CATCHUP_LORA` below the newest
     /// index, saturating, rounded down to 16.
+    /// `newest - CATCHUP_LORA` for the current epoch, if its newest index
+    /// is known: entries above it are the newest `CATCHUP_LORA`.
+    fn newest_floor(&self) -> Option<u32> {
+        match (self.newest, self.current()) {
+            (Some((e, n)), Some(c)) if e == c => Some(n.saturating_sub(self.timers.catchup_lora)),
+            _ => None,
+        }
+    }
+
     fn catchup_since(&self, newest: u32) -> u32 {
         round_since(newest.saturating_sub(self.timers.catchup_lora))
     }
@@ -834,22 +839,23 @@ impl MemberSync {
         out: &mut Vec<SyncOutput>,
     ) {
         self.older_stop = None;
-        self.catchup = false;
-        self.catchup_top = 0;
-        self.list_pos = if self.cursor == 0 {
-            match (self.newest, self.current()) {
-                (Some((e, n)), Some(c)) if e == c => self.catchup_since(n),
-                _ => {
-                    // Newest index unknown (an epoch learned from a code 1
-                    // status): list from the start, keep the newest
-                    // `CATCHUP_LORA` found, as a late joiner would.
-                    self.catchup = true;
-                    0
-                }
-            }
+        if self.cursor == 0 {
+            let Some(floor) = self.newest_floor() else {
+                // Newest index unknown (an epoch learned from a code 1
+                // status): never list from 0. Wait for an announcement in
+                // the epoch, which gives it. Nothing was checked.
+                self.quiet_from = Some(now);
+                self.phase = Phase::Idle;
+                return;
+            };
+            // A lost page resumes inside the window; it never widens.
+            let floor = self.catchup_floor.map_or(floor, |f| f.max(floor));
+            self.catchup_floor = Some(floor);
+            self.list_pos = floor;
         } else {
-            self.cursor
-        };
+            // Mid catch-up the floor stays; the cursor is inside it.
+            self.list_pos = self.cursor.max(self.catchup_floor.unwrap_or(0));
+        }
         self.list_page(now, paths, rng, out);
     }
 
@@ -977,7 +983,7 @@ impl MemberSync {
     fn enter_idle(&mut self, now: Millis, out: &mut Vec<SyncOutput>) {
         self.phase = Phase::Idle;
         self.older_stop = None;
-        self.catchup = false;
+        self.catchup_floor = None;
         out.push(SyncOutput::CheckedAt {
             depot: self.depot,
             now,
@@ -1012,6 +1018,7 @@ impl MemberSync {
         self.list_pos = 0;
         self.list_more = false;
         self.older_stop = None;
+        self.catchup_floor = None;
         self.lacking.clear();
         self.push_failed = false;
         self.backoff = 0;
@@ -1059,17 +1066,12 @@ impl MemberSync {
             l.index = l.index.or(index);
             return true;
         }
-        let catchup = self.catchup && index.is_some();
-        if let (true, Some(ix)) = (catchup, index) {
-            // Keep only entries among the newest `CATCHUP_LORA` listed so
-            // far. Pages come in arrival order, so older ones fall out.
-            self.catchup_top = self.catchup_top.max(ix);
-            let floor = self.catchup_top.saturating_sub(self.timers.catchup_lora);
-            self.lacking
-                .retain(|l| !l.catchup || l.index.is_some_and(|i| i > floor));
-            if ix <= floor {
-                return true;
-            }
+        if let (Some(floor), Some(ix)) = (self.catchup_floor, index)
+            && self.older_stop.is_none()
+            && ix <= floor
+        {
+            // Older than the newest `CATCHUP_LORA`: skipped on purpose.
+            return true;
         }
         if self.lacking.len() >= MAX_LACKING {
             return false;
@@ -1093,7 +1095,6 @@ impl MemberSync {
             index,
             due,
             tries: 0,
-            catchup,
         });
         true
     }
@@ -1512,6 +1513,12 @@ impl MemberSync {
         paths.confirmed(now, self.depot, &p.path);
         self.backoff = 0;
 
+        if self.cursor == 0
+            && self.older_stop.is_none()
+            && let Some(f) = self.newest_floor()
+        {
+            self.catchup_floor = Some(self.catchup_floor.map_or(f, |c| c.max(f)));
+        }
         // Take entries in order while there is room. The cursor moves only
         // past entries taken, so nothing dropped for room is skipped: the
         // rest of the page is asked for again once the fetch makes room.
