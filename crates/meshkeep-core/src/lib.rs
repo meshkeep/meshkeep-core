@@ -27,6 +27,8 @@ pub mod raw;
 pub mod record;
 pub mod time;
 pub mod types;
+#[cfg(feature = "alloc")]
+pub mod view;
 
 pub use error::Error;
 pub use identity::{packet_hash, region_key, transport_code};
