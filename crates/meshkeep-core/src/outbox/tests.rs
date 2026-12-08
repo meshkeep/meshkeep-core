@@ -1,0 +1,1393 @@
+//! Scenario tests on a fake clock. Every test runs through a harness that
+//! checks, on drop, that no piece was flooded twice (across restarts too) and
+//! that every attempt value sent is 0 to 15.
+
+extern crate std;
+
+use super::*;
+use alloc::collections::BTreeMap;
+use alloc::vec;
+
+use crate::channel;
+use crate::keys::ChannelSecret;
+use crate::link::LinkHeader;
+use crate::types::Prefix;
+
+const D1: DepotId = DepotId([0xd1, 1, 1, 1]);
+const D2: DepotId = DepotId([0xd2, 2, 2, 2]);
+const E1: StoreEpoch = StoreEpoch(0x1111);
+const E2: StoreEpoch = StoreEpoch(0x2222);
+const PREFIX: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
+const WALL0: u32 = 1_800_000_000;
+const S: Millis = 1000;
+const MIN: Millis = 60 * S;
+
+#[derive(Clone)]
+struct Xorshift(u64);
+
+impl RngCore for Xorshift {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+fn keys() -> MemberKeys {
+    MemberKeys::derive(&ChannelSecret(core::array::from_fn(|i| i as u8 + 1)))
+}
+
+fn empty_path() -> Path {
+    Path::from_wire(0, &[]).unwrap()
+}
+
+fn two_hop(a: u8) -> Path {
+    Path::from_wire(0x42, &[a, 0x01, a, 0x02]).unwrap()
+}
+
+/// Test harness: one outbox, its path book, a fixed-seed RNG and a clock.
+struct H {
+    ob: Outbox,
+    paths: PathBook,
+    rng: Xorshift,
+    now: Millis,
+    timers: OutboxTimers,
+    /// Flood transmits per packet hash.
+    floods: BTreeMap<[u8; 8], u32>,
+    /// Flood hashes per message slot (epoch, sequence), and pieces expected.
+    slots: BTreeMap<(u16, u32), (usize, usize)>,
+}
+
+impl H {
+    fn new(depots: &[DepotId]) -> Self {
+        Self::with_timers(depots, OutboxTimers::default())
+    }
+
+    fn with_timers(depots: &[DepotId], timers: OutboxTimers) -> Self {
+        let mut rng = Xorshift(0x5eed_0001_d00d_beef);
+        let stream = SenderStream::new(&mut rng, &[]);
+        Self {
+            ob: Outbox::new(keys(), PREFIX, stream, depots.to_vec(), timers),
+            paths: PathBook::new(),
+            rng,
+            now: 1_000,
+            timers,
+            floods: BTreeMap::new(),
+            slots: BTreeMap::new(),
+        }
+    }
+
+    fn wall(&self) -> u32 {
+        WALL0 + (self.now / 1000) as u32
+    }
+
+    fn input(&mut self, input: OutboxInput) -> Vec<OutboxOutput> {
+        let wall = self.wall();
+        let out = self
+            .ob
+            .handle(self.now, wall, input, &mut self.paths, &mut self.rng);
+        self.observe(&out);
+        out
+    }
+
+    fn observe(&mut self, out: &[OutboxOutput]) {
+        let k = keys();
+        for o in out {
+            let OutboxOutput::Transmit { raw, .. } = o else {
+                continue;
+            };
+            let pkt = RawPacket::decode(raw).unwrap();
+            if pkt.payload_type != PT_GRP_DATA {
+                continue;
+            }
+            let rec = channel::open(&k, &pkt.payload).unwrap();
+            assert!(rec[1] <= 15, "attempt value over 15");
+            if matches!(pkt.route, Route::Flood | Route::ScopedFlood { .. }) {
+                assert_eq!(rec[1], 0, "a flood carries attempt 0");
+                let h = packet_hash(PT_GRP_DATA, &pkt.payload).0;
+                *self.floods.entry(h).or_default() += 1;
+                let hdr = RecordHeader::parse(&rec).unwrap();
+                let pieces = match record::open(&k, &rec).unwrap() {
+                    record::Opened::Known {
+                        content: Content::Coded { f, .. },
+                        ..
+                    } => usize::from(f).div_ceil(90) + 1,
+                    _ => 1,
+                };
+                let e = self
+                    .slots
+                    .entry((hdr.sender_epoch, hdr.sequence))
+                    .or_insert((0, pieces));
+                e.0 += 1;
+            }
+        }
+    }
+
+    fn tick(&mut self) -> Vec<OutboxOutput> {
+        self.input(OutboxInput::Tick)
+    }
+
+    /// Runs every deadline up to `t`, then ticks at `t`.
+    fn run_until(&mut self, t: Millis) -> Vec<OutboxOutput> {
+        let mut all = Vec::new();
+        let mut guard = 0;
+        while let Some(d) = self.ob.next_deadline() {
+            if d > t {
+                break;
+            }
+            guard += 1;
+            assert!(guard < 10_000, "deadline does not move");
+            self.now = self.now.max(d);
+            all.extend(self.tick());
+        }
+        self.now = self.now.max(t);
+        all.extend(self.tick());
+        all
+    }
+
+    fn advance(&mut self, ms: Millis) -> Vec<OutboxOutput> {
+        let t = self.now + ms;
+        self.run_until(t)
+    }
+
+    fn send(&mut self, text: &str) -> (MessageId, Vec<OutboxOutput>) {
+        let out = self.input(OutboxInput::Send { text });
+        let id = out
+            .iter()
+            .find_map(|o| match o {
+                OutboxOutput::State {
+                    message,
+                    state: OutboxState::Queued,
+                } => Some(*message),
+                _ => None,
+            })
+            .expect("queued");
+        (id, out)
+    }
+
+    fn heard(&mut self, raw: &RawPacket) -> Vec<OutboxOutput> {
+        self.input(OutboxInput::RawHeard { raw })
+    }
+
+    fn confirm(&mut self, depot: DepotId, epoch: StoreEpoch) -> Vec<OutboxOutput> {
+        self.input(OutboxInput::EpochConfirmed { depot, epoch })
+    }
+
+    /// Simulates power loss: a new outbox from the persisted records.
+    fn restart(&mut self, records: &[Vec<u8>]) -> Vec<OutboxOutput> {
+        self.restart_in(records, 0, u32::MAX)
+    }
+
+    /// As `restart`, with the invite's validity window given again.
+    fn restart_in(&mut self, records: &[Vec<u8>], from: u32, until: u32) -> Vec<OutboxOutput> {
+        let stream = SenderStream::new(&mut self.rng, &[]);
+        let depots: Vec<DepotId> = self.ob.depots.iter().map(|d| d.id).collect();
+        self.ob = Outbox::new(keys(), PREFIX, stream, depots, self.timers);
+        self.ob.valid_from = from;
+        self.ob.valid_until = until;
+        for r in records {
+            self.ob.restore(r).unwrap();
+        }
+        self.paths = PathBook::new();
+        self.now += 5 * S;
+        let wall = self.wall();
+        let out = self
+            .ob
+            .start(self.now, wall, &mut self.paths, &mut self.rng);
+        self.observe(&out);
+        out
+    }
+}
+
+impl Drop for H {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        for (h, n) in &self.floods {
+            assert_eq!(*n, 1, "piece {h:02x?} flooded {n} times");
+        }
+        for (slot, (got, want)) in &self.slots {
+            assert_eq!(got, want, "message {slot:?} flooded {got} of {want} pieces");
+        }
+    }
+}
+
+/// A depot as the outbox sees it.
+struct Depot {
+    id: DepotId,
+    epoch: StoreEpoch,
+    counter: u32,
+    held: Vec<PacketHash>,
+    oldest_age: u16,
+}
+
+impl Depot {
+    fn new(id: DepotId, epoch: StoreEpoch) -> Self {
+        Self {
+            id,
+            epoch,
+            counter: 0,
+            held: Vec::new(),
+            oldest_age: 0,
+        }
+    }
+
+    /// Stores every channel packet in `out`, as if it heard each one.
+    fn store(&mut self, out: &[OutboxOutput]) {
+        for p in grp(out) {
+            let h = packet_hash(PT_GRP_DATA, &p.payload);
+            if !self.held.contains(&h) {
+                self.held.push(h);
+            }
+        }
+    }
+
+    fn announce_via(&mut self, via: &Path, remaining: &Path, prefixes: &[Prefix]) -> RawPacket {
+        self.counter += 1;
+        self.announce_raw(self.epoch, self.counter, via, remaining, prefixes)
+    }
+
+    fn announce_raw(
+        &self,
+        epoch: StoreEpoch,
+        counter: u32,
+        via: &Path,
+        remaining: &Path,
+        prefixes: &[Prefix],
+    ) -> RawPacket {
+        let ann = Announce {
+            oldest_age: self.oldest_age,
+            held: self.held.len() as u16,
+            newest_index: self.held.len() as u32,
+            fingerprint: 0,
+            via: via.clone(),
+            prefixes: prefixes.iter().copied().collect(),
+        };
+        let hdr = LinkHeader {
+            kind: LinkKind::Announce,
+            depot: self.id,
+            epoch,
+            n: counter.to_le_bytes(),
+        };
+        let payload = link::seal(
+            &keys().link(self.id),
+            &hdr,
+            0,
+            &ann.encode_body(),
+            true,
+            via.bytes().len(),
+        )
+        .unwrap();
+        RawPacket {
+            route: Route::Direct,
+            payload_type: PT_RAW_CUSTOM,
+            path: remaining.clone(),
+            payload: payload.iter().copied().collect(),
+        }
+    }
+
+    /// A zero-hop announcement listing every prefix held.
+    fn announce(&mut self) -> RawPacket {
+        let p: Vec<Prefix> = self.held.iter().map(|h| h.prefix()).collect();
+        self.announce_via(&empty_path(), &empty_path(), &p)
+    }
+
+    /// The check to this depot in `out`, if any.
+    fn check_in(&self, out: &[OutboxOutput]) -> Option<(Request, StoreEpoch, Path)> {
+        for o in out {
+            let OutboxOutput::Transmit { raw, .. } = o else {
+                continue;
+            };
+            let p = RawPacket::decode(raw).unwrap();
+            if p.payload_type != PT_RAW_CUSTOM {
+                continue;
+            }
+            let h = link::peek(&p.payload).unwrap();
+            if h.depot != self.id {
+                continue;
+            }
+            let (lh, req) = Request::open(&keys().link(self.id), &p.payload).unwrap();
+            return Some((req, lh.epoch, p.path));
+        }
+        None
+    }
+
+    /// Answers the check in `out` with `code`, from what it holds.
+    fn answer(&self, out: &[OutboxOutput], code: StatusCode) -> Option<RawPacket> {
+        let (req, _, _) = self.check_in(out)?;
+        let Op::Check { hashes } = &req.op else {
+            panic!("not a check");
+        };
+        let mut bitmap = 0u16;
+        for (i, h) in hashes.iter().enumerate() {
+            if self.held.contains(h) {
+                bitmap |= 1 << i;
+            }
+        }
+        Some(self.status(req.tag, code, hashes.len() as u8, bitmap))
+    }
+
+    fn status(&self, tag: [u8; 4], code: StatusCode, n: u8, bitmap: u16) -> RawPacket {
+        let st = Status {
+            send_counter: self.counter,
+            code,
+            n,
+            bitmap,
+        };
+        let hdr = LinkHeader {
+            kind: LinkKind::Status,
+            depot: self.id,
+            epoch: self.epoch,
+            n: tag,
+        };
+        let payload =
+            link::seal(&keys().link(self.id), &hdr, 0, &st.encode_body(), true, 0).unwrap();
+        RawPacket {
+            route: Route::Direct,
+            payload_type: PT_RAW_CUSTOM,
+            path: empty_path(),
+            payload: payload.iter().copied().collect(),
+        }
+    }
+}
+
+/// Steps deadlines until the next check to `d` goes out.
+fn next_check(h: &mut H, d: &Depot) -> Vec<OutboxOutput> {
+    for _ in 0..1000 {
+        let t = h.ob.next_deadline().expect("a deadline");
+        let out = h.run_until(t);
+        if d.check_in(&out).is_some() {
+            return out;
+        }
+    }
+    panic!("no check");
+}
+
+fn grp(out: &[OutboxOutput]) -> Vec<RawPacket> {
+    out.iter()
+        .filter_map(|o| match o {
+            OutboxOutput::Transmit { raw, .. } => Some(RawPacket::decode(raw).unwrap()),
+            _ => None,
+        })
+        .filter(|p| p.payload_type == PT_GRP_DATA)
+        .collect()
+}
+
+fn floods(out: &[OutboxOutput]) -> Vec<RawPacket> {
+    grp(out)
+        .into_iter()
+        .filter(|p| p.route == Route::Flood)
+        .collect()
+}
+
+fn resends(out: &[OutboxOutput]) -> Vec<RawPacket> {
+    grp(out)
+        .into_iter()
+        .filter(|p| p.route == Route::Direct)
+        .collect()
+}
+
+fn attempt_of(p: &RawPacket) -> u8 {
+    channel::open(&keys(), &p.payload).unwrap()[1]
+}
+
+fn handle_of(out: &[OutboxOutput], p: &RawPacket) -> u32 {
+    out.iter()
+        .find_map(|o| match o {
+            OutboxOutput::Transmit { handle, raw } if RawPacket::decode(raw).unwrap() == *p => {
+                Some(*handle)
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn states(out: &[OutboxOutput]) -> Vec<OutboxState> {
+    out.iter()
+        .filter_map(|o| match o {
+            OutboxOutput::State { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect()
+}
+
+fn persists(out: &[OutboxOutput]) -> Vec<Vec<u8>> {
+    out.iter()
+        .filter_map(|o| match o {
+            OutboxOutput::Persist { value, .. } => Some(value.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn not_storing(out: &[OutboxOutput]) -> Vec<DepotId> {
+    out.iter()
+        .filter_map(|o| match o {
+            OutboxOutput::DepotNotStoring { depot } => Some(*depot),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The flood as a repeater passes it on.
+fn echo(p: &RawPacket) -> RawPacket {
+    RawPacket {
+        route: Route::Flood,
+        payload_type: p.payload_type,
+        path: Path::from_wire(0x41, &[0x12, 0x34]).unwrap(),
+        payload: p.payload.clone(),
+    }
+}
+
+/// A packet sent along a path as its first hop passes it on.
+fn pass_on(p: &RawPacket) -> RawPacket {
+    let b = p.path.bytes();
+    RawPacket {
+        route: Route::Direct,
+        payload_type: p.payload_type,
+        path: Path::from_wire(p.path.path_len_byte() - 1, &b[2..]).unwrap(),
+        payload: p.payload.clone(),
+    }
+}
+
+/// D1 confirmed in E1 with a two-hop path; one message sent and echoed.
+fn checking_setup() -> (H, Depot, MessageId, Vec<OutboxOutput>) {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let a = d.announce_via(&two_hop(0x70), &empty_path(), &[]);
+    h.heard(&a);
+    let (id, out) = h.send("hello");
+    let f = floods(&out);
+    h.heard(&echo(&f[0]));
+    let out = h.advance(h.timers.check0);
+    assert_eq!(states(&out), vec![OutboxState::Checking]);
+    assert!(d.check_in(&out).is_some());
+    (h, d, id, out)
+}
+
+// ---- Queued and Sent ----
+
+#[test]
+fn send_persists_before_flooding_once() {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    assert!(
+        matches!(out[0], OutboxOutput::State { state: OutboxState::Queued, message } if message == id)
+    );
+    assert!(matches!(out[1], OutboxOutput::Persist { .. }));
+    let OutboxOutput::Transmit { raw, .. } = &out[2] else {
+        panic!("flood expected")
+    };
+    assert_eq!(&raw[..2], &[0x19, 0x40]);
+    assert_eq!(out.len(), 3);
+    assert_eq!(id.sender_prefix, PREFIX);
+    assert_eq!(id.sequence, 0);
+    // Nothing floods again however long it runs.
+    let later = h.advance(24 * 60 * MIN);
+    assert!(floods(&later).is_empty());
+}
+
+#[test]
+fn own_flood_echo_moves_to_sent() {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    let f = floods(&out);
+    // Heard with no hops is not a repeat.
+    let mut zero = echo(&f[0]);
+    zero.path = Path::empty(2);
+    assert!(states(&h.heard(&zero)).is_empty());
+    assert_eq!(states(&h.heard(&echo(&f[0]))), vec![OutboxState::Sent]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Sent));
+    // CHECK0 runs from the echo: no path, so Waiting at echo + CHECK0.
+    let t = h.now;
+    assert!(states(&h.run_until(t + h.timers.check0 - 1)).is_empty());
+    assert_eq!(
+        states(&h.run_until(t + h.timers.check0)),
+        vec![OutboxState::Waiting]
+    );
+}
+
+#[test]
+fn transmitted_report_moves_to_sent() {
+    let mut h = H::new(&[D1]);
+    let (_, out) = h.send("hello");
+    let f = floods(&out);
+    let handle = handle_of(&out, &f[0]);
+    assert_eq!(
+        states(&h.input(OutboxInput::Transmitted { handle })),
+        vec![OutboxState::Sent]
+    );
+}
+
+#[test]
+fn no_echo_after_check0_is_sent() {
+    let mut h = H::new(&[D1]);
+    h.send("hello");
+    assert!(states(&h.advance(h.timers.check0 - 1)).is_empty());
+    assert_eq!(
+        states(&h.advance(1)),
+        vec![OutboxState::Sent, OutboxState::Waiting]
+    );
+}
+
+#[test]
+fn announcement_listing_prefix_is_stored_1() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    let (id, out) = h.send("hello");
+    d.store(&out);
+    // Unconfirmed epoch: ignored.
+    let a = d.announce();
+    assert!(states(&h.heard(&a)).is_empty());
+    let unconfirmed = d.announce_raw(E2, 99, &empty_path(), &empty_path(), &[d.held[0].prefix()]);
+    h.confirm(D1, E1);
+    assert!(states(&h.heard(&unconfirmed)).is_empty());
+    let out = h.heard(&a);
+    assert_eq!(
+        states(&out),
+        vec![OutboxState::Sent, OutboxState::Stored(1)]
+    );
+    let state_at = out
+        .iter()
+        .position(|o| {
+            matches!(
+                o,
+                OutboxOutput::State {
+                    state: OutboxState::Stored(1),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let persist_at = out
+        .iter()
+        .position(|o| matches!(o, OutboxOutput::Persist { .. }))
+        .unwrap();
+    assert!(state_at < persist_at, "event before the record");
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    // A replay of the same counter changes nothing.
+    assert!(h.heard(&a).is_empty());
+}
+
+#[test]
+fn check0_with_path_checks_newest_hash() {
+    let (mut h, mut d, id, out) = checking_setup();
+    let (req, epoch, path) = d.check_in(&out).unwrap();
+    assert_eq!(epoch, E1);
+    // Learned path: the via path reversed.
+    assert_eq!(path.bytes(), &[0x70, 0x02, 0x70, 0x01]);
+    assert_eq!(req.reply_path, path);
+    let Op::Check { hashes } = &req.op else {
+        panic!()
+    };
+    assert_eq!(hashes.len(), 1);
+    // The depot holds the flood.
+    d.held.push(hashes[0]);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    assert_eq!(states(&h.heard(&st)), vec![OutboxState::Stored(1)]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[test]
+fn no_path_waits_then_held() {
+    let mut h = H::new(&[D1]);
+    let (id, _) = h.send("hello");
+    h.advance(h.timers.check0);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Waiting));
+    assert!(states(&h.advance(h.timers.no_depot_wait - 1)).is_empty());
+    assert_eq!(states(&h.advance(1)), vec![OutboxState::Held]);
+    // Held sends nothing on its own.
+    assert!(h.advance(24 * 60 * MIN).is_empty());
+}
+
+#[test]
+fn waiting_path_learned_checks_with_jitter() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, _) = h.send("hello");
+    h.advance(h.timers.check0);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Waiting));
+    let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    assert_eq!(states(&out), vec![OutboxState::Checking]);
+    let t = h.now;
+    let out = h.run_until(t + h.timers.req_wait / 4);
+    assert!(d.check_in(&out).is_some(), "check within the jitter");
+}
+
+#[test]
+fn waiting_path_still_held_checks_when_epoch_confirmed() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    // Path learned from an announcement whose epoch is not yet confirmed.
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let (id, _) = h.send("hello");
+    h.advance(h.timers.check0);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Waiting));
+    assert_eq!(states(&h.confirm(D1, E1)), vec![OutboxState::Checking]);
+}
+
+#[test]
+fn companion_connect_zero_hop_respects_gap() {
+    let mut h = H::new(&[D1]);
+    h.send("hello");
+    h.advance(h.timers.check0);
+    let out = h.input(OutboxInput::CompanionConnected);
+    let r = resends(&out);
+    assert_eq!(r.len(), 1);
+    let OutboxOutput::Transmit { raw, .. } = &out[0] else {
+        panic!()
+    };
+    assert_eq!(&raw[..2], &[0x1a, 0x00]);
+    assert_eq!(attempt_of(&r[0]), 0, "reuses the newest attempt sent");
+    h.advance(5 * MIN);
+    assert!(resends(&h.input(OutboxInput::CompanionConnected)).is_empty());
+    h.advance(5 * MIN);
+    assert_eq!(resends(&h.input(OutboxInput::CompanionConnected)).len(), 1);
+}
+
+// ---- Checking ----
+
+#[test]
+fn not_held_resends_new_attempts_with_deposit_wait_doubling() {
+    let (mut h, mut d, id, out) = checking_setup();
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    let r = resends(&out);
+    assert_eq!(r.len(), 1);
+    assert_eq!(attempt_of(&r[0]), 1);
+    assert_eq!(r[0].path.bytes(), &[0x70, 0x02, 0x70, 0x01]);
+    h.heard(&pass_on(&r[0]));
+    // Next check after DEPOSIT_WAIT.
+    let t = h.now;
+    assert!(
+        d.check_in(&h.run_until(t + h.timers.deposit_wait - 1))
+            .is_none()
+    );
+    let out = h.run_until(t + h.timers.deposit_wait);
+    let (req, _, _) = d.check_in(&out).unwrap();
+    let Op::Check { hashes } = &req.op else {
+        panic!()
+    };
+    assert_eq!(hashes.len(), 2, "newest attempts first");
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    let r = resends(&out);
+    assert_eq!(attempt_of(&r[0]), 2);
+    // Doubled.
+    let t = h.now;
+    assert!(
+        d.check_in(&h.run_until(t + 2 * h.timers.deposit_wait - 1))
+            .is_none()
+    );
+    let out = h.run_until(t + 2 * h.timers.deposit_wait);
+    // The depot stored attempt 2.
+    d.store(&[OutboxOutput::Transmit {
+        handle: 0,
+        raw: r[0].encode().unwrap(),
+    }]);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    assert_eq!(states(&h.heard(&st)), vec![OutboxState::Stored(1)]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+/// Two confirmed resends to D1 that are still not held.
+fn two_confirmed(h: &mut H, d: &Depot, mut out: Vec<OutboxOutput>) -> Vec<OutboxOutput> {
+    for _ in 0..2 {
+        let st = d.answer(&out, StatusCode::Done).unwrap();
+        let o = h.heard(&st);
+        let r = resends(&o);
+        assert_eq!(r.len(), 1);
+        h.heard(&pass_on(&r[0]));
+        out = next_check(h, d);
+    }
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    h.heard(&st)
+}
+
+#[test]
+fn two_confirmed_resends_not_held_marks_depot_and_holds() {
+    let (mut h, d, id, out) = checking_setup();
+    let out = two_confirmed(&mut h, &d, out);
+    assert_eq!(not_storing(&out), vec![D1]);
+    assert_eq!(states(&out), vec![OutboxState::Held]);
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+#[test]
+fn unconfirmed_resends_do_not_count_against_depot() {
+    let (mut h, d, _, mut out) = checking_setup();
+    for _ in 0..4 {
+        let st = d.answer(&out, StatusCode::Done).unwrap();
+        let o = h.heard(&st);
+        assert!(not_storing(&o).is_empty());
+        assert_eq!(resends(&o).len(), 1);
+        out = next_check(&mut h, &d);
+    }
+}
+
+#[test]
+fn faulty_depot_carries_on_with_another() {
+    let mut h = H::new(&[D1, D2]);
+    let mut d1 = Depot::new(D1, E1);
+    let mut d2 = Depot::new(D2, E2);
+    h.confirm(D1, E1);
+    h.confirm(D2, E2);
+    h.heard(&d1.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    h.heard(&d2.announce_via(&two_hop(0x80), &empty_path(), &[]));
+    let (id, out) = h.send("hello");
+    let f = floods(&out);
+    h.heard(&echo(&f[0]));
+    let out = h.advance(h.timers.check0);
+    let out = two_confirmed(&mut h, &d1, out);
+    assert_eq!(not_storing(&out), vec![D1]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+    assert!(d2.check_in(&out).is_some(), "now checks D2");
+}
+
+#[test]
+fn status_3_marks_depot_not_storing() {
+    let (mut h, d, id, out) = checking_setup();
+    let st = d.answer(&out, StatusCode::NotStoring).unwrap();
+    let out = h.heard(&st);
+    assert_eq!(not_storing(&out), vec![D1]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    assert!(resends(&out).is_empty());
+}
+
+#[test]
+fn stale_status_refreshes_and_resends_once() {
+    let (mut h, mut d, _, out) = checking_setup();
+    d.counter = 40;
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    let (req, _, _) = d.check_in(&out).expect("check resent at once");
+    assert_eq!(req.seen_counter, 40);
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    assert!(d.check_in(&out).is_none(), "only once");
+    let out = h.advance(h.timers.check0 * 5 / 4);
+    assert!(d.check_in(&out).is_some(), "then backs off");
+}
+
+#[test]
+fn stale_status_with_new_epoch_confirms_it() {
+    let (mut h, mut d, _, out) = checking_setup();
+    d.epoch = E2;
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    let (_, epoch, _) = d.check_in(&out).expect("checks again at once");
+    assert_eq!(epoch, E2);
+}
+
+#[test]
+fn over_limit_backs_off() {
+    let (mut h, d, _, out) = checking_setup();
+    let st = d.answer(&out, StatusCode::OverLimit).unwrap();
+    assert!(d.check_in(&h.heard(&st)).is_none());
+    assert!(d.check_in(&h.advance(h.timers.check0 - 1)).is_none());
+    assert!(d.check_in(&h.advance(h.timers.check0 / 4 + 1)).is_some());
+}
+
+#[test]
+fn no_answer_backs_off_doubling_to_check_max_then_waits() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    // Four paths: twelve unanswered checks before every path is stale.
+    for a in [0x70, 0x71, 0x72, 0x73] {
+        h.heard(&d.announce_via(&two_hop(a), &empty_path(), &[]));
+    }
+    let (id, _) = h.send("hello");
+    let mut out = h.advance(h.timers.check0);
+    let mut sent_at = h.now;
+    let mut base = h.timers.check0;
+    let mut checks = 1;
+    loop {
+        assert!(d.check_in(&out).is_some());
+        // Step to each deadline until the next check or Waiting.
+        let mut next = Vec::new();
+        while d.check_in(&next).is_none() && h.ob.state(&id) == Some(OutboxState::Checking) {
+            let t = h.ob.next_deadline().unwrap();
+            next = h.run_until(t);
+        }
+        if h.ob.state(&id) == Some(OutboxState::Waiting) {
+            break;
+        }
+        let gap = h.now - sent_at - h.timers.req_wait;
+        assert!(
+            gap >= base && gap <= base + base / 4,
+            "gap {gap} base {base}"
+        );
+        base = (base * 2).min(h.timers.check_max);
+        sent_at = h.now;
+        checks += 1;
+        out = next;
+    }
+    assert_eq!(checks, 12);
+    assert!(base == h.timers.check_max, "reached CHECK_MAX");
+    // NO_DEPOT_WAIT restarted on entering Waiting.
+    assert!(states(&h.advance(h.timers.no_depot_wait - 1)).is_empty());
+    assert_eq!(states(&h.advance(1)), vec![OutboxState::Held]);
+}
+
+#[test]
+fn attempt_values_used_up_holds() {
+    let (mut h, d, id, mut out) = checking_setup();
+    let mut spent = 0;
+    loop {
+        let st = d.answer(&out, StatusCode::Done).unwrap();
+        let o = h.heard(&st);
+        spent += resends(&o).len();
+        if h.ob.state(&id) != Some(OutboxState::Checking) {
+            break;
+        }
+        out = next_check(&mut h, &d);
+    }
+    assert_eq!(spent, 15, "attempts 1 to 15");
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+// ---- Validity window and KEEP_MAX ----
+
+#[test]
+fn outside_validity_window_nothing_is_flooded() {
+    let mut h = H::new(&[D1]);
+    h.input(OutboxInput::InviteChanged {
+        depots: &[D1],
+        valid_from: WALL0 + 3600,
+        valid_until: WALL0 + 7200,
+    });
+    let (id, out) = h.send("early");
+    assert!(floods(&out).is_empty());
+    assert_eq!(persists(&out).len(), 1, "record written before the flood");
+    let out = h.run_until(3600 * S - 1);
+    assert!(floods(&out).is_empty());
+    let out = h.run_until(3601 * S);
+    assert_eq!(floods(&out).len(), 1);
+    assert_eq!(persists(&out).len(), 1);
+    assert!(h.ob.state(&id).is_some());
+    // After the window: queued, never flooded.
+    h.run_until(7300 * S);
+    let (_, out) = h.send("late");
+    assert!(floods(&out).is_empty());
+    assert!(floods(&h.advance(24 * 60 * MIN)).is_empty());
+    assert!(h.input(OutboxInput::CompanionConnected).is_empty());
+}
+
+#[test]
+fn window_ended_while_checking_holds() {
+    let (mut h, _, id, _) = checking_setup();
+    let w = h.wall();
+    h.input(OutboxInput::InviteChanged {
+        depots: &[D1],
+        valid_from: 0,
+        valid_until: w + 10,
+    });
+    h.advance(20 * S);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+#[test]
+fn keep_max_holds_while_checking() {
+    let t = OutboxTimers {
+        keep_max: 10 * MIN,
+        ..OutboxTimers::default()
+    };
+    let mut h = H::with_timers(&[D1], t);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let (id, _) = h.send("hello");
+    let mut seen_checking = false;
+    while h.now < 11 * MIN {
+        let out = h.advance(10 * S);
+        seen_checking |= states(&out).contains(&OutboxState::Checking);
+    }
+    assert!(seen_checking);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+#[test]
+fn keep_max_retires_stored() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, out) = h.send("hello");
+    d.store(&out);
+    h.heard(&d.announce());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    let out = h.advance(h.timers.keep_max);
+    assert_eq!(states(&out), vec![OutboxState::Retired { expired: false }]);
+    assert_eq!(persists(&out), vec![Vec::<u8>::new()], "record deleted");
+    assert!(h.ob.is_empty());
+}
+
+// ---- Held ----
+
+#[test]
+fn held_path_learned_checks() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, _) = h.send("hello");
+    h.advance(h.timers.check0 + h.timers.no_depot_wait);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    assert_eq!(states(&out), vec![OutboxState::Checking]);
+}
+
+#[test]
+fn held_try_again_waits_with_one_zero_hop() {
+    let mut h = H::new(&[D1]);
+    let (id, _) = h.send("hello");
+    h.advance(h.timers.check0 + h.timers.no_depot_wait);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    let out = h.input(OutboxInput::UserRetry { message: id });
+    assert_eq!(states(&out), vec![OutboxState::Waiting]);
+    let r = resends(&out);
+    assert_eq!(r.len(), 1);
+    assert_eq!(attempt_of(&r[0]), 0);
+    assert!(r[0].path.hops() == 0);
+    assert!(states(&h.advance(h.timers.no_depot_wait - 1)).is_empty());
+    assert_eq!(states(&h.advance(1)), vec![OutboxState::Held]);
+}
+
+// ---- Stored ----
+
+fn stored_at_both() -> (H, Depot, Depot, MessageId) {
+    let mut h = H::new(&[D1, D2]);
+    let mut d1 = Depot::new(D1, E1);
+    let mut d2 = Depot::new(D2, E2);
+    h.confirm(D1, E1);
+    h.confirm(D2, E2);
+    let (id, out) = h.send("hello");
+    d1.store(&out);
+    d2.store(&out);
+    assert_eq!(
+        states(&h.heard(&d1.announce())),
+        vec![OutboxState::Sent, OutboxState::Stored(1)]
+    );
+    let out = h.heard(&d2.announce());
+    assert_eq!(states(&out), vec![OutboxState::Stored(2)]);
+    assert_eq!(persists(&out).len(), 1);
+    (h, d1, d2, id)
+}
+
+#[test]
+fn another_depot_confirming_adds_to_stored() {
+    stored_at_both();
+}
+
+#[test]
+fn new_epoch_resupplies_with_used_attempts() {
+    let (mut h, d, id, out) = checking_setup();
+    // One resend: attempts 0 and 1 used; the depot stores attempt 1.
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    let mut d = d;
+    d.store(&out);
+    let out = h.advance(h.timers.deposit_wait);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    assert_eq!(states(&h.heard(&st)), vec![OutboxState::Stored(1)]);
+    // The depot is wiped.
+    d.epoch = E2;
+    d.held.clear();
+    let out = h.confirm(D1, E2);
+    assert_eq!(states(&out), vec![OutboxState::Checking]);
+    assert_eq!(persists(&out).len(), 1);
+    let mut used = Vec::new();
+    let mut out = out;
+    for _ in 0..3 {
+        let (_, epoch, _) = d.check_in(&out).unwrap();
+        assert_eq!(epoch, E2);
+        let st = d.answer(&out, StatusCode::Done).unwrap();
+        let o = h.heard(&st);
+        used.push(attempt_of(&resends(&o)[0]));
+        out = next_check(&mut h, &d);
+    }
+    assert_eq!(used, vec![1, 0, 2], "used values first, then a new one");
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+}
+
+#[test]
+fn invite_dropping_depot_returns_to_checking() {
+    let mut h = H::new(&[D1, D2]);
+    let mut d1 = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    h.confirm(D2, E2);
+    let (id, out) = h.send("hello");
+    d1.store(&out);
+    h.heard(&d1.announce());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    let out = h.input(OutboxInput::InviteChanged {
+        depots: &[D2],
+        valid_from: 0,
+        valid_until: u32::MAX,
+    });
+    assert!(
+        states(&out).contains(&OutboxState::Checking)
+            || states(&out).contains(&OutboxState::Waiting)
+    );
+    assert_eq!(persists(&out).len(), 1);
+}
+
+#[test]
+fn release_needs_every_recorded_depot_to_answer_not_held() {
+    let (mut h, mut d1, mut d2, id) = stored_at_both();
+    let flood = d1.held[0];
+    h.advance(3 * 60 * MIN);
+    // D1's oldest packet is 1 h old, the message 3 h: release check.
+    d1.oldest_age = 6;
+    let out = h.heard(&d1.announce_via(&empty_path(), &empty_path(), &[]));
+    let (req, _, _) = d1.check_in(&out).expect("release check");
+    let Op::Check { hashes } = &req.op else {
+        panic!()
+    };
+    assert_eq!(hashes.as_slice(), &[flood], "the recorded attempt hash");
+    d1.held.clear();
+    let st = d1.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    // Evicted at D1, D2 still holds: copy kept.
+    assert!(
+        !states(&out)
+            .iter()
+            .any(|s| matches!(s, OutboxState::Retired { .. }))
+    );
+    assert!(h.ob.state(&id).is_some());
+    assert!(
+        resends(&out).is_empty(),
+        "an evicted piece is never re-supplied"
+    );
+    // At most once per D per CHECK_MAX.
+    let out = h.heard(&d1.announce_via(&empty_path(), &empty_path(), &[]));
+    assert!(d1.check_in(&out).is_none());
+    // D2 says held: still kept.
+    d2.oldest_age = 6;
+    let out = h.heard(&d2.announce_via(&empty_path(), &empty_path(), &[]));
+    let st = d2.answer(&out, StatusCode::Done).unwrap();
+    assert!(
+        !states(&h.heard(&st))
+            .iter()
+            .any(|s| matches!(s, OutboxState::Retired { .. }))
+    );
+    // An hour on, D2 has evicted it too: retired, shown expired.
+    h.advance(h.timers.check_max);
+    let out = h.heard(&d2.announce_via(&empty_path(), &empty_path(), &[]));
+    d2.held.clear();
+    let st = d2.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    assert_eq!(states(&out), vec![OutboxState::Retired { expired: true }]);
+    assert_eq!(persists(&out), vec![Vec::<u8>::new()]);
+    assert!(h.ob.state(&id).is_none());
+}
+
+#[test]
+fn no_release_check_when_depot_holds_older_packets() {
+    let (mut h, mut d1, _, _) = stored_at_both();
+    h.advance(60 * MIN);
+    d1.oldest_age = 12; // 2 h, older than the message
+    let out = h.heard(&d1.announce_via(&empty_path(), &empty_path(), &[]));
+    assert!(d1.check_in(&out).is_none());
+}
+
+#[test]
+fn release_answer_after_epoch_change_releases_nothing() {
+    let (mut h, mut d1, _, id) = stored_at_both();
+    h.advance(3 * 60 * MIN);
+    d1.oldest_age = 1;
+    let out = h.heard(&d1.announce_via(&empty_path(), &empty_path(), &[]));
+    let (req, _, _) = d1.check_in(&out).unwrap();
+    h.confirm(D1, E2);
+    d1.epoch = E2;
+    d1.held.clear();
+    let st = d1.status(req.tag, StatusCode::Done, 1, 0);
+    h.heard(&st);
+    // D1's records are dropped by the new epoch, not marked evicted: D2
+    // still holds it and nothing retires.
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[cfg(feature = "raptorq")]
+#[test]
+fn long_message_is_stored_only_when_every_piece_is_held() {
+    let mut h = H::new(&[D1, D2]);
+    let mut d1 = Depot::new(D1, E1);
+    let mut d2 = Depot::new(D2, E2);
+    h.confirm(D1, E1);
+    h.confirm(D2, E2);
+    let text: String = core::iter::repeat_n('x', 200).collect();
+    let (id, out) = h.send(&text);
+    let f = floods(&out);
+    assert_eq!(f.len(), 4, "K = 3 source symbols and one repair");
+    d1.store(&out);
+    d2.store(&out);
+    let p1: Vec<Prefix> = d1.held.iter().map(|h| h.prefix()).collect();
+    h.heard(&d1.announce_via(&empty_path(), &empty_path(), &p1[..3]));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Sent));
+    h.heard(&d1.announce_via(&empty_path(), &empty_path(), &p1[3..]));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    h.heard(&d2.announce_via(&empty_path(), &empty_path(), &p1[..2]));
+    assert_eq!(
+        h.ob.state(&id),
+        Some(OutboxState::Stored(1)),
+        "n is the fewest"
+    );
+    h.heard(&d2.announce_via(&empty_path(), &empty_path(), &p1[2..]));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(2)));
+}
+
+// ---- Power loss, restart, snapshot ----
+
+#[test]
+fn restart_keeps_stored_message() {
+    let (mut h, _, _, id) = stored_at_both();
+    let rec = h.ob.messages[0].clone();
+    let value = encode_record(&rec);
+    let out = h.restart(&[value]);
+    assert_eq!(states(&out), vec![OutboxState::Stored(2)]);
+    assert!(grp(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(2)));
+}
+
+#[test]
+fn restart_after_flood_never_floods_again() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    let (id, out) = h.send("hello");
+    let recs = persists(&out);
+    // Power lost before any echo.
+    let out = h.restart(&recs);
+    assert_eq!(states(&out), vec![OutboxState::Sent]);
+    assert!(floods(&out).is_empty());
+    // Timers re-armed from the restart; depot reachable again.
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let out = h.advance(h.timers.check0);
+    assert!(d.check_in(&out).is_some());
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+    // A new message after restart takes the next free sequence or stream.
+    let (id2, _) = h.send("again");
+    assert_ne!(id2, id);
+}
+
+#[test]
+fn restart_before_window_floods_when_window_opens() {
+    let mut h = H::new(&[D1]);
+    h.input(OutboxInput::InviteChanged {
+        depots: &[D1],
+        valid_from: WALL0 + 600,
+        valid_until: WALL0 + 7200,
+    });
+    let (_, out) = h.send("early");
+    let recs = persists(&out);
+    let out = h.restart_in(&recs, WALL0 + 600, WALL0 + 7200);
+    assert_eq!(states(&out), vec![OutboxState::Queued]);
+    assert!(floods(&out).is_empty());
+    let out = h.run_until(601 * S);
+    assert_eq!(floods(&out).len(), 1);
+}
+
+#[test]
+fn restart_in_new_epoch_resupplies_stored() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, out) = h.send("hello");
+    d.store(&out);
+    let out = h.heard(&d.announce());
+    let recs = persists(&out);
+    h.restart(&recs[recs.len() - 1..]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    // Member sync confirms E1, then a wiped depot's E2.
+    h.confirm(D1, E1);
+    // No path since the restart: Checking, then Waiting for a depot.
+    assert_eq!(
+        states(&h.confirm(D1, E2)),
+        vec![OutboxState::Checking, OutboxState::Waiting]
+    );
+}
+
+#[test]
+fn restore_rejects_bad_records() {
+    let mut h = H::new(&[D1]);
+    let (_, out) = h.send("hello");
+    let rec = persists(&out).remove(0);
+    let mut newer = rec.clone();
+    newer[0] = 2;
+    assert_eq!(h.ob.restore(&newer), Err(Error::UnknownVersion));
+    assert!(h.ob.restore(&rec[..rec.len() - 1]).is_err());
+    let mut wrong = rec.clone();
+    wrong[10] ^= 1; // digest
+    assert!(h.ob.restore(&wrong).is_err());
+    assert!(h.ob.restore(&rec).is_err(), "already held");
+    let mut rng = Xorshift(7);
+    for _ in 0..500 {
+        let n = (rng.next_u32() % 64) as usize;
+        let mut b = vec![0u8; n];
+        rng.fill_bytes(&mut b);
+        let _ = h.ob.restore(&b);
+        let _ = Outbox::from_snapshot(keys(), OutboxTimers::default(), &b);
+    }
+}
+
+#[test]
+fn snapshot_mid_scenario_continues_identically() {
+    let (mut h, d, _, out) = checking_setup();
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    let r = resends(&out);
+    // Mid-scenario: a resend unconfirmed, a check pending.
+    let snap = h.ob.snapshot();
+    let mut twin = Outbox::from_snapshot(keys(), h.timers, &snap).unwrap();
+    assert_eq!(twin.snapshot(), snap);
+    let mut paths2 = h.paths.clone();
+    let mut rng2 = h.rng.clone();
+    let mut d2 = Depot::new(D1, E1);
+    d2.counter = d.counter;
+    let script = |ob: &mut Outbox, paths: &mut PathBook, rng: &mut Xorshift| {
+        let mut log = Vec::new();
+        let mut now = h.now;
+        let wall = |n: Millis| WALL0 + (n / 1000) as u32;
+        log.extend(ob.handle(
+            now,
+            wall(now),
+            OutboxInput::RawHeard {
+                raw: &pass_on(&r[0]),
+            },
+            paths,
+            rng,
+        ));
+        for _ in 0..6 {
+            let Some(t) = ob.next_deadline() else { break };
+            now = t;
+            let o = ob.handle(now, wall(now), OutboxInput::Tick, paths, rng);
+            if let Some(st) = d2.answer(&o, StatusCode::Done) {
+                log.extend(o);
+                log.extend(ob.handle(
+                    now,
+                    wall(now),
+                    OutboxInput::RawHeard { raw: &st },
+                    paths,
+                    rng,
+                ));
+            } else {
+                log.extend(o);
+            }
+        }
+        log
+    };
+    let a = script(&mut h.ob, &mut h.paths, &mut h.rng);
+    let b = script(&mut twin, &mut paths2, &mut rng2);
+    assert!(!a.is_empty());
+    assert_eq!(a, b);
+    assert_eq!(h.ob.snapshot(), twin.snapshot());
+    h.observe(&a);
+}
+
+// ---- Bounds and hostile input ----
+
+#[test]
+fn bounded_outbox_refuses_when_full_or_too_long() {
+    let mut h = H::new(&[D1]);
+    for i in 0..MAX_MESSAGES {
+        let t = alloc::format!("m{i}");
+        h.send(&t);
+    }
+    let out = h.input(OutboxInput::Send { text: "one more" });
+    assert_eq!(
+        out,
+        vec![OutboxOutput::Refused {
+            reason: Refusal::Full
+        }]
+    );
+    let long: String = core::iter::repeat_n('y', 400).collect();
+    let mut h2 = H::new(&[D1]);
+    assert_eq!(
+        h2.input(OutboxInput::Send { text: &long }),
+        vec![OutboxOutput::Refused {
+            reason: Refusal::TooLong
+        }]
+    );
+}
+
+#[test]
+fn hostile_packets_never_panic() {
+    let (mut h, d, _, _) = checking_setup();
+    let mut rng = Xorshift(0xfeed_f00d_1234_5678);
+    for i in 0..3000 {
+        let n = 9 + (rng.next_u32() % 170) as usize;
+        let mut b = vec![0u8; n];
+        rng.fill_bytes(&mut b);
+        // Bias towards link packets for pinned depots.
+        if i % 2 == 0 {
+            b[0] = 0x3e;
+            b[1] = 0x00;
+            b[2] = 0x6b;
+            b[3] = 0x10 | (rng.next_u32() % 8) as u8;
+            if b.len() > 8 {
+                b[4..8].copy_from_slice(&d.id.0);
+            }
+        }
+        if let Ok(raw) = RawPacket::decode(&b) {
+            h.heard(&raw);
+        }
+    }
+    // A forged status with a wrong MAC changes nothing.
+    let mut st = d.status([0; 4], StatusCode::NotStoring, 0, 0);
+    let last = st.payload.len() - 1;
+    st.payload[last] ^= 1;
+    assert!(not_storing(&h.heard(&st)).is_empty());
+}
+
+#[test]
+fn release_checks_are_batched_across_messages() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (a, out) = h.send("one");
+    d.store(&out);
+    let (b, out) = h.send("two");
+    d.store(&out);
+    h.heard(&d.announce());
+    assert_eq!(h.ob.state(&a), Some(OutboxState::Stored(1)));
+    assert_eq!(h.ob.state(&b), Some(OutboxState::Stored(1)));
+    h.advance(60 * MIN);
+    d.oldest_age = 1;
+    let out = h.heard(&d.announce_via(&empty_path(), &empty_path(), &[]));
+    let (req, _, _) = d.check_in(&out).unwrap();
+    let Op::Check { hashes } = &req.op else {
+        panic!()
+    };
+    assert_eq!(hashes.len(), 2, "one check names both messages");
+    d.held.clear();
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    assert_eq!(
+        states(&out),
+        vec![
+            OutboxState::Retired { expired: true },
+            OutboxState::Retired { expired: true }
+        ]
+    );
+    assert!(h.ob.is_empty());
+}
