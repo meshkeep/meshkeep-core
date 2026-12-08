@@ -18,6 +18,8 @@ pub mod invite;
 pub mod keys;
 pub mod link;
 #[cfg(feature = "alloc")]
+pub mod member;
+#[cfg(feature = "alloc")]
 pub mod message;
 #[cfg(feature = "alloc")]
 pub mod outbox;
@@ -40,6 +42,10 @@ pub use identity::{
 pub use invite::{Invite, InviteUpdate, generate_region, validate_region};
 pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};
 #[cfg(feature = "alloc")]
+pub use member::{
+    Member, MemberConfig, MemberEvent, MemberOutput, MemberTerms, MemberTx, RecordKey,
+};
+#[cfg(feature = "alloc")]
 pub use message::{
     GapChange, MessageId, MessageIndex, Seen, SenderStream, StreamGaps, attempt, attempt_prefixes,
 };
@@ -47,5 +53,5 @@ pub use message::{
 pub use paths::PathBook;
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 pub use record::{Content, Opened, RecordHeader};
-pub use time::{FakeWallClock, Millis, WallClock};
+pub use time::{FakeWallClock, Millis, Now, WallClock};
 pub use types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};

@@ -5,6 +5,26 @@ use core::cell::Cell;
 /// Monotonic milliseconds, always supplied by the caller.
 pub type Millis = u64;
 
+/// The time passed to every stateful call of a facade: monotonic
+/// milliseconds since this boot and the wall clock when known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Now {
+    pub mono: Millis,
+    /// Unix seconds; `None` when unknown.
+    pub unix: Option<u32>,
+}
+
+impl Now {
+    pub fn new(mono: Millis, unix: Option<u32>) -> Self {
+        Self { mono, unix }
+    }
+
+    /// The wall clock as the state machines take it: 0 when unknown.
+    pub fn wall(&self) -> u32 {
+        self.unix.unwrap_or(0)
+    }
+}
+
 /// Source of wall-clock time.
 pub trait WallClock {
     fn unix_seconds(&self) -> u32;
