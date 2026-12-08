@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use meshkeep_companion::{FakeClock, Transport, codes};
 use meshkeep_core::link::{self, Announce, LinkHeader, LinkKind};
-use meshkeep_core::record::RecordHeader;
-use meshkeep_core::{DepotId, PT_RAW_CUSTOM, Path, Route, StoreEpoch};
+use meshkeep_core::record::{Content, RecordHeader};
+use meshkeep_core::sync::{SyncInput, SyncOutput};
+use meshkeep_core::{
+    PT_GRP_DATA, PT_RAW_CUSTOM, Path, PathBook, RawPacket, Route, StoreEpoch, content_hash,
+};
 
 use super::*;
 
@@ -609,4 +612,11 @@ async fn a_failed_state_write_stops_the_transmit_and_reports_a_fault() {
     assert!(radio.raw_sent().is_empty(), "nothing went on air");
     assert!(c.send("again").await.is_err());
     assert!(radio.raw_sent().is_empty());
+
+    // Once the directory can be written, the next retry saves both and they go out.
+    fs::remove_file(dir.root().join("outbox")).unwrap();
+    time.advance_s(10);
+    c.tick().await.unwrap();
+    assert_eq!(floods(&radio).len(), 2);
+    assert_eq!(dir.list("outbox").len(), 2);
 }

@@ -1,38 +1,36 @@
 //! `mkhost client`: a member on a stock companion, with the outbox and member sync
 //! running on the host (issue meshkeep-spec#58).
 //!
-//! `Client` composes the companion client, the outbox, one member sync per pinned depot,
-//! the channel view and the invite codec. All protocol state is sans-IO; this module owns
-//! the clocks (injected through [`Time`] and the companion's clock), the random source,
-//! the state directory and the radio.
+//! `Client` drives the core's member facade ([`Member`]), which composes the outbox, one
+//! member sync per pinned depot, the path book and the channel view and owns durability
+//! ordering. This module owns the clocks (injected through [`Time`] and the companion's
+//! clock), the random source, the state directory and the radio: it writes each record the
+//! member asks for, answers it, and sends only the packets the member releases.
 //!
 //! State directory layout:
 //! - `invite.txt`: the invite text.
 //! - `meta`: `slot=N`, the companion channel slot.
-//! - `stream`: sender epoch and next sequence, 6 bytes.
+//! - `stream`: format version, sender epoch and next sequence, 7 bytes (6 without the version).
 //! - `outbox/<id>`: one outbox message record each.
 //! - `sync/<depot>`: member sync's record for each pinned depot.
 //! - `log`: one line per message heard (`h`) or sent (`o`), replayed at start into the view.
 //! - `checked/<depot>`, `path/<depot>`: last time a depot was current, and the best path.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path as FsPath, PathBuf};
 
 use meshkeep_companion::{Clock, Companion, Event, Transport};
-use meshkeep_core::fec::coded::{LONG_T, LongAssembler};
-use meshkeep_core::message::{MessageId, MessageIndex, Seen, SenderStream, StreamGaps};
-use meshkeep_core::outbox::{
-    InviteTerms, Outbox, OutboxInput, OutboxOutput, OutboxState, OutboxTimers, Refusal,
-};
-use meshkeep_core::record::{Content, Opened};
-use meshkeep_core::sync::{MemberSync, SyncInput, SyncOutput, SyncTimers};
-use meshkeep_core::view::{ChannelView, StreamKey, ViewItem};
+use meshkeep_core::member::{CLASS_MESSAGE, CLASS_STREAM, CLASS_SYNC};
+use meshkeep_core::message::{MessageId, SenderStream};
+use meshkeep_core::outbox::{OutboxState, Refusal};
+use meshkeep_core::sync::{MemberSync, SyncTimers};
+use meshkeep_core::view::ViewItem;
 use meshkeep_core::{
-    ChannelSecret, DepotId, Invite, MemberKeys, Millis, PT_GRP_DATA, PathBook, RawPacket, channel,
-    content_hash, record,
+    ChannelSecret, DepotId, Invite, Member, MemberConfig, MemberEvent, MemberKeys, MemberOutput,
+    MemberTerms, Millis, Now, RecordKey, channel, record,
 };
 use rand_core::RngCore;
 
@@ -384,32 +382,44 @@ fn status_line(s: &DepotStatus) -> String {
 /// The stored channel as one line per item, with no radio.
 pub fn history(dir: &StateDir) -> Result<Vec<String>> {
     let invite = dir.load_invite()?;
-    let keys = MemberKeys::derive(&invite.secret);
-    let mut col = Collector::new(keys.clone());
-    let log = read_log(dir);
     let own = dir
         .read("own")
-        .and_then(|b| b.get(..4).map(|s| [s[0], s[1], s[2], s[3]]));
+        .and_then(|b| b.get(..4).map(|s| [s[0], s[1], s[2], s[3]]))
+        .unwrap_or([0; 4]);
+    let mut m = Member::new(member_config(&invite, own));
+    replay_log(dir, &mut m);
+    Ok(m.view().items().iter().map(|i| item_line(own, i)).collect())
+}
+
+fn member_config(invite: &Invite, own: [u8; 4]) -> MemberConfig {
+    MemberConfig::new(MemberKeys::derive(&invite.secret), own, terms_of(invite))
+}
+
+fn terms_of(invite: &Invite) -> MemberTerms {
+    MemberTerms {
+        depots: invite.depots.to_vec(),
+        valid_from: invite.valid_from,
+        valid_until: invite.valid_until,
+        region: region_of(invite),
+    }
+}
+
+/// The log replayed into a member's view, in the order it was written.
+fn replay_log(dir: &StateDir, m: &mut Member) {
+    let log = read_log(dir);
     let (mut hi, mut oi) = (0, 0);
-    for is_heard in &log.order {
-        if *is_heard {
+    for is_heard in log.order {
+        if is_heard {
             let (t, p) = &log.heard[hi];
             hi += 1;
-            if let Ok(rec) = channel::open(&keys, p)
-                && let Ok(opened) = record::open(&keys, &rec)
-            {
-                col.hear(&rec, &opened, *t);
-            }
+            m.replay_heard(p, *t);
         } else {
             let (id, ts, rcv, text) = &log.own[oi];
             oi += 1;
-            col.own(id, *ts, text, *rcv);
+            m.replay_own(id, *ts, text, *rcv);
         }
     }
-    let own = own.unwrap_or([0; 4]);
-    Ok(col.view.items().iter().map(|i| item_line(own, i)).collect())
 }
-
 /// Per-depot status from the state directory alone; no radio needed.
 pub fn status(dir: &StateDir) -> Result<Vec<String>> {
     let invite = dir.load_invite()?;
@@ -441,99 +451,6 @@ pub fn status(dir: &StateDir) -> Result<Vec<String>> {
         }));
     }
     Ok(out)
-}
-
-/// What hearing one record did.
-enum Heard {
-    /// Already held, or a piece of a long message that is not yet whole.
-    Nothing,
-    /// A new message or slot.
-    New,
-    /// A long message just became whole.
-    Long(String),
-}
-
-/// The channel as one member sees it: the index, the view, gaps and long-message assembly.
-/// Both the live client and `history` fill it from the same records.
-struct Collector {
-    keys: MemberKeys,
-    view: ChannelView,
-    index: MessageIndex,
-    gaps: BTreeMap<StreamKey, StreamGaps>,
-    asms: HashMap<MessageId, LongAssembler>,
-    shown: HashSet<MessageId>,
-}
-
-impl Collector {
-    fn new(keys: MemberKeys) -> Self {
-        Self {
-            keys: keys.clone(),
-            view: ChannelView::new(),
-            index: MessageIndex::new(),
-            gaps: BTreeMap::new(),
-            asms: HashMap::new(),
-            shown: HashSet::new(),
-        }
-    }
-
-    fn track_gap(&mut self, prefix: [u8; 4], epoch: u16, seq: u32) {
-        self.gaps
-            .entry((prefix, epoch))
-            .or_default()
-            .on_sequence(seq);
-    }
-
-    fn own(&mut self, id: &MessageId, ts: u32, text: &str, received: u32) {
-        self.index.insert(*id);
-        self.view.insert_own(id, ts, text, received);
-        self.track_gap(id.sender_prefix, id.sender_epoch, id.sequence);
-    }
-
-    /// Add a record (`rec`, opened as `opened`) heard at `received`.
-    fn hear(&mut self, rec: &[u8], opened: &Opened, received: u32) -> Heard {
-        let (hdr, digest) = match opened {
-            Opened::Known { hdr, content, tag } => match content {
-                Content::Coded { digest, .. } => (hdr, *digest),
-                _ => (hdr, *tag),
-            },
-            Opened::Unreadable { hdr } => (hdr, [0u8; 8]),
-        };
-        let id = MessageId::from_header(hdr, digest);
-        let first = self.index.insert(id) != Seen::Duplicate;
-        if first {
-            self.view.insert_record(opened, received);
-            self.track_gap(hdr.sender_prefix, hdr.sender_epoch, hdr.sequence);
-        }
-        if let Opened::Known {
-            content: Content::Coded { f, .. },
-            ..
-        } = opened
-            && !self.shown.contains(&id)
-        {
-            let k = usize::from(*f).div_ceil(LONG_T) as u8;
-            let asm = self
-                .asms
-                .entry(id)
-                .or_insert_with(|| LongAssembler::new(id, k, *f));
-            if let Ok(Some(text)) = asm.add(&self.keys, rec) {
-                self.shown.insert(id);
-                self.asms.remove(&id);
-                self.view.insert_decoded(hdr, digest, &text, received);
-                return Heard::Long(text);
-            }
-        }
-        if first { Heard::New } else { Heard::Nothing }
-    }
-
-    fn gap_set(&self) -> Vec<(StreamKey, u32)> {
-        let mut v = Vec::new();
-        for (k, g) in &self.gaps {
-            for s in g.missing() {
-                v.push((*k, s));
-            }
-        }
-        v
-    }
 }
 
 /// Member text made safe to print: control characters and anything outside ASCII are escaped.
@@ -568,7 +485,7 @@ fn refusal_text(r: Refusal) -> &'static str {
     }
 }
 
-/// The member: companion, outbox, syncs, view and the state on disk.
+/// The member: companion, the core's member facade and the state on disk.
 pub struct Client<T: Transport, C: Clock, R: RngCore> {
     comp: Companion<T, C>,
     clock: C,
@@ -576,17 +493,12 @@ pub struct Client<T: Transport, C: Clock, R: RngCore> {
     time: Box<dyn Time>,
     rng: R,
     invite: Invite,
-    keys: MemberKeys,
     own: [u8; 4],
-    outbox: Outbox,
-    syncs: Vec<MemberSync>,
-    paths: PathBook,
-    col: Collector,
-    logged: BTreeSet<[u8; 8]>,
-    fault: Option<String>,
-    tx: Vec<Vec<u8>>,
+    member: Member,
+    /// The first failed write of the current call, as the line to report.
+    write_error: Option<String>,
+    refused: Option<Refusal>,
     lines: Vec<String>,
-    pending_text: Option<String>,
     sent_id: Option<MessageId>,
     saved_paths: BTreeMap<[u8; 4], Vec<u8>>,
 }
@@ -674,22 +586,62 @@ pub async fn join<T: Transport, C: Clock>(
     )])
 }
 
+/// The sender stream record: format version 1, epoch, next sequence. A 6-byte file from
+/// before the version byte is read as version 1.
 fn write_stream(dir: &StateDir, s: SenderStream) -> Result<()> {
-    let mut b = Vec::with_capacity(6);
+    let mut b = Vec::with_capacity(7);
+    b.push(1);
     b.extend_from_slice(&s.epoch.to_le_bytes());
     b.extend_from_slice(&s.next_sequence.to_le_bytes());
     dir.write("stream", &b)
 }
 
-fn read_stream(dir: &StateDir) -> Option<SenderStream> {
+fn stream_record(dir: &StateDir) -> Option<Vec<u8>> {
     let b = dir.read("stream")?;
-    if b.len() != 6 {
+    if b.len() == 6 {
+        let mut v = vec![1];
+        v.extend_from_slice(&b);
+        Some(v)
+    } else {
+        Some(b)
+    }
+}
+
+#[cfg(test)]
+fn read_stream(dir: &StateDir) -> Option<SenderStream> {
+    let b = stream_record(dir)?;
+    if b.len() != 7 || b[0] != 1 {
         return None;
     }
     Some(SenderStream {
-        epoch: u16::from_le_bytes([b[0], b[1]]),
-        next_sequence: u32::from_le_bytes([b[2], b[3], b[4], b[5]]),
+        epoch: u16::from_le_bytes([b[1], b[2]]),
+        next_sequence: u32::from_le_bytes([b[3], b[4], b[5], b[6]]),
     })
+}
+
+/// Where a record lives in the state directory.
+fn record_file(key: &RecordKey) -> Option<String> {
+    match key.class {
+        CLASS_STREAM => Some("stream".into()),
+        CLASS_MESSAGE => Some(format!("outbox/{}", hex(&key.id[..14]))),
+        CLASS_SYNC => Some(format!("sync/{}", hex(&key.id[..4]))),
+        _ => None,
+    }
+}
+
+fn key_of(class: u8, name: &str) -> Option<RecordKey> {
+    let b = unhex(name)?;
+    let want = match class {
+        CLASS_MESSAGE => 14,
+        CLASS_SYNC => 4,
+        _ => return None,
+    };
+    if b.len() != want {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    id[..want].copy_from_slice(&b);
+    Some(RecordKey { class, id })
 }
 
 /// The log lines, replayed into the view without printing.
@@ -757,13 +709,13 @@ fn id_bytes(id: &MessageId) -> Vec<u8> {
 }
 
 impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
-    /// Connect to the companion and bring the outbox and syncs up from the state directory.
+    /// Connect to the companion and bring the member up from the state directory.
     pub async fn start(
         dir: StateDir,
         transport: T,
         clock: C,
         time: Box<dyn Time>,
-        mut rng: R,
+        rng: R,
     ) -> Result<Self> {
         let invite = dir.load_invite()?;
         let mut comp = open_companion(transport, clock.clone(), Some(COMMAND_TIMEOUT_MS));
@@ -776,42 +728,31 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
             Err(e) => return Err(e.into()),
         }
         dir.write("own", &own)?;
-        let keys = MemberKeys::derive(&invite.secret);
-        let stream = match read_stream(&dir) {
-            Some(s) => s,
-            None => {
-                let s = SenderStream::new(&mut rng, &[]);
-                write_stream(&dir, s)?;
-                s
-            }
-        };
-        let region = region_of(&invite);
-        let terms = InviteTerms {
-            depots: &invite.depots,
-            valid_from: invite.valid_from,
-            valid_until: invite.valid_until,
-            region,
-        };
-        let mut outbox = Outbox::new(keys.clone(), own, stream, terms, OutboxTimers::default());
+        let mut member = Member::new(member_config(&invite, own));
         let mut lines = Vec::new();
-        for name in dir.list("outbox") {
-            let Some(v) = dir.read(&format!("outbox/{name}")) else {
-                continue;
-            };
-            if let Err(e) = outbox.restore(&v) {
-                lines.push(format!("note outbox record {name} skipped: {e:?}"));
+        let mut records: Vec<(RecordKey, String)> = Vec::new();
+        if dir.read("stream").is_some() {
+            records.push((RecordKey::stream(), "stream".into()));
+        }
+        for (class, sub) in [(CLASS_MESSAGE, "outbox"), (CLASS_SYNC, "sync")] {
+            for name in dir.list(sub) {
+                if let Some(k) = key_of(class, &name) {
+                    records.push((k, format!("{sub}/{name}")));
+                }
             }
         }
-        let mut syncs = Vec::new();
-        for d in invite.depots.iter() {
-            let restored = dir.read(&format!("sync/{}", hex(&d.0))).and_then(|v| {
-                MemberSync::restore(keys.clone(), *d, SyncTimers::default(), &v).ok()
-            });
-            syncs.push(
-                restored
-                    .unwrap_or_else(|| MemberSync::new(keys.clone(), *d, SyncTimers::default())),
-            );
+        for (key, file) in records {
+            let value = if key.class == CLASS_STREAM {
+                stream_record(&dir)
+            } else {
+                dir.read(&file)
+            };
+            let Some(v) = value else { continue };
+            if let Err(e) = member.restore(&key, &v) {
+                lines.push(format!("note record {file} skipped: {e:?}"));
+            }
         }
+        replay_log(&dir, &mut member);
         let mut c = Client {
             comp,
             clock,
@@ -819,81 +760,26 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
             time,
             rng,
             invite,
-            keys: keys.clone(),
             own,
-            outbox,
-            syncs,
-            paths: PathBook::new(),
-            col: Collector::new(keys),
-            logged: BTreeSet::new(),
-            fault: None,
-            tx: Vec::new(),
+            member,
+            write_error: None,
+            refused: None,
             lines,
-            pending_text: None,
             sent_id: None,
             saved_paths: BTreeMap::new(),
         };
-        c.replay_log();
-        let now = c.time.mono_ms();
-        let wall = c.time.unix();
-        let epochs: Vec<(DepotId, meshkeep_core::StoreEpoch)> = c
-            .syncs
-            .iter()
-            .flat_map(|s| {
-                s.epochs()
-                    .iter()
-                    .map(|e| (s.depot(), *e))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let out = c.outbox.start(now, wall, &epochs, &mut c.paths, &mut c.rng);
-        c.apply_outbox(out);
-        c.connected();
+        let now = c.now();
+        c.member
+            .start(now, &mut c.rng)
+            .map_err(|e| Error::Msg(format!("state refused: {e:?}")))?;
+        c.member.companion_connected(now, &mut c.rng);
         c.flush().await?;
         Ok(c)
     }
 
-    fn replay_log(&mut self) {
-        let log = read_log(&self.dir);
-        let (mut hi, mut oi) = (0, 0);
-        for is_heard in log.order {
-            if is_heard {
-                let (t, p) = &log.heard[hi];
-                hi += 1;
-                if let Ok(rec) = channel::open(&self.keys, p)
-                    && let Ok(opened) = record::open(&self.keys, &rec)
-                {
-                    self.logged.insert(content_hash(p).0);
-                    self.col.hear(&rec, &opened, *t);
-                }
-            } else {
-                let (id, ts, rcv, text) = &log.own[oi];
-                oi += 1;
-                self.col.own(id, *ts, text, *rcv);
-            }
-        }
-    }
-
-    fn connected(&mut self) {
-        let now = self.time.mono_ms();
-        let wall = self.time.unix();
-        let out = self.outbox.handle(
-            now,
-            wall,
-            OutboxInput::CompanionConnected,
-            &mut self.paths,
-            &mut self.rng,
-        );
-        self.apply_outbox(out);
-        for i in 0..self.syncs.len() {
-            let out = self.syncs[i].handle(
-                now,
-                SyncInput::CompanionConnected,
-                &mut self.paths,
-                &mut self.rng,
-            );
-            self.apply_sync(i, out);
-        }
+    fn now(&self) -> Now {
+        let unix = self.time.unix();
+        Now::new(self.time.mono_ms(), (unix != 0).then_some(unix))
     }
 
     /// Lines produced since the last call.
@@ -906,7 +792,7 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
     }
 
     pub fn outbox_state(&self, id: &MessageId) -> Option<OutboxState> {
-        self.outbox.state(id)
+        self.member.outbox_state(id)
     }
 
     /// The id of the message `send` queued last.
@@ -916,15 +802,16 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
 
     /// The channel as one line per item.
     pub fn history_lines(&self) -> Vec<String> {
-        self.col
-            .view
+        self.member
+            .view()
             .items()
             .iter()
             .map(|i| item_line(self.own, i))
             .collect()
     }
 
-    /// Queue a text. Refused with one line outside the invite's validity window.
+    /// Queue a text. Refused with one line outside the invite's validity window, and
+    /// reported as a fault if a state write failed (the message waits for it).
     pub async fn send(&mut self, text: &str) -> Result<()> {
         let wall = self.time.unix();
         if wall != 0 && !self.invite.is_valid_at(wall) {
@@ -935,32 +822,28 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
                 fmt_utc(wall)
             )));
         }
-        let now = self.time.mono_ms();
-        self.pending_text = Some(text.to_string());
-        let out = self.outbox.handle(
-            now,
-            wall,
-            OutboxInput::Send { text },
-            &mut self.paths,
-            &mut self.rng,
-        );
-        let refused = out.iter().find_map(|o| match o {
-            OutboxOutput::Refused { reason } => Some(*reason),
-            _ => None,
-        });
-        self.apply_outbox(out);
-        self.pending_text = None;
+        let now = self.now();
+        self.refused = None;
+        self.write_error = None;
+        let r = self.member.send(now, text, &mut self.rng);
         self.flush().await?;
-        match refused {
-            Some(r) => Err(Error::Msg(format!("refused: {}", refusal_text(r)))),
-            None => Ok(()),
+        if let Some(e) = self.write_error.take() {
+            return Err(Error::Msg(e));
+        }
+        match (r, self.refused.take()) {
+            (Err(e), _) => Err(Error::Msg(format!("refused: {e:?}"))),
+            (Ok(_), Some(reason)) => Err(Error::Msg(format!("refused: {}", refusal_text(reason)))),
+            (Ok(_), None) => Ok(()),
         }
     }
 
     /// Feed one companion event.
     pub async fn on_event(&mut self, ev: Event) -> Result<()> {
+        let now = self.now();
         match ev {
-            Event::RxLog { raw, .. } => self.on_raw(&raw),
+            Event::RxLog { raw, .. } => {
+                self.member.on_rx(now, &raw, &mut self.rng);
+            }
             Event::MessagesWaiting => loop {
                 let e = match self.comp.sync_next_message().await {
                     Ok(Some(e)) => e,
@@ -974,114 +857,149 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
                 match e {
                     Event::ChannelData {
                         data_type, data, ..
-                    } if data_type == DATA_TYPE => self.on_record(&data),
+                    } if data_type == DATA_TYPE => {
+                        let now = self.now();
+                        self.member.on_channel_record(now, &data, &mut self.rng);
+                        self.drain();
+                    }
                     _ => {}
                 }
             },
             Event::ChannelData {
                 data_type, data, ..
-            } if data_type == DATA_TYPE => self.on_record(&data),
+            } if data_type == DATA_TYPE => {
+                self.member.on_channel_record(now, &data, &mut self.rng);
+            }
             _ => {}
         }
         self.flush().await
     }
 
-    /// A record the companion queued for the channel. The depot trailer is rebuilt so the
-    /// packet is the one on air.
-    fn on_record(&mut self, rec: &[u8]) {
-        if let Ok(payload) = channel::seal(&self.keys, rec) {
-            self.on_channel_payload(&payload);
-        }
+    /// Run every timer that is due.
+    pub async fn tick(&mut self) -> Result<()> {
+        let now = self.now();
+        self.member.tick(now, &mut self.rng);
+        self.flush().await
     }
 
-    fn on_raw(&mut self, bytes: &[u8]) {
-        let Ok(raw) = RawPacket::decode(bytes) else {
-            return;
-        };
-        let now = self.time.mono_ms();
-        let wall = self.time.unix();
-        if raw.payload_type == PT_GRP_DATA {
-            self.on_channel_payload(&raw.payload);
-        }
-        let out = self.outbox.handle(
-            now,
-            wall,
-            OutboxInput::RawHeard { raw: &raw },
-            &mut self.paths,
-            &mut self.rng,
-        );
-        self.apply_outbox(out);
-        for i in 0..self.syncs.len() {
-            let out = self.syncs[i].handle(
-                now,
-                SyncInput::RawHeard { raw: &raw },
-                &mut self.paths,
-                &mut self.rng,
-            );
-            self.apply_sync(i, out);
-        }
-        self.save_paths();
+    /// The earliest monotonic time a timer needs a call.
+    pub fn next_deadline(&self) -> Option<Millis> {
+        self.member.next_deadline()
     }
 
-    fn on_channel_payload(&mut self, payload: &[u8]) {
-        let Ok(rec) = channel::open(&self.keys, payload) else {
-            return;
-        };
-        let Ok(opened) = record::open(&self.keys, &rec) else {
-            return;
-        };
-        let wall = self.time.unix();
-        let now = self.time.mono_ms();
-        let hash = content_hash(payload);
-        for i in 0..self.syncs.len() {
-            let out = self.syncs[i].handle(
-                now,
-                SyncInput::PacketHeld { hash },
-                &mut self.paths,
-                &mut self.rng,
-            );
-            self.apply_sync(i, out);
-        }
-        let before = self.col.gap_set();
-        let heard = self.col.hear(&rec, &opened, wall);
-        if self.logged.insert(hash.0) {
-            self.log_line(&format!("h {wall} {}", hex(payload)));
-        }
-        if let Opened::Known { hdr, content, .. } = &opened {
-            let from_other = hdr.sender_prefix != self.own;
-            match (&heard, content) {
-                (Heard::New, Content::Text(t)) if from_other => {
-                    self.lines.push(format!(
-                        "msg {}/{} {}",
-                        hex(&hdr.sender_prefix),
-                        hdr.sequence,
-                        clean(t.as_str())
-                    ));
-                }
-                (Heard::Long(t), _) if from_other => {
-                    self.lines.push(format!(
-                        "msg {}/{} {}",
-                        hex(&hdr.sender_prefix),
-                        hdr.sequence,
-                        clean(t)
-                    ));
-                }
-                (Heard::New, Content::InviteUpdate(u)) => self.on_invite_update(u),
-                _ => {}
+    fn save_paths(&mut self) {
+        for d in self.member.depots() {
+            let Some(p) = self.member.best_path(d) else {
+                continue;
+            };
+            let b = p.bytes().to_vec();
+            if self.saved_paths.get(&d.0) != Some(&b) {
+                let _ = self.dir.write(&format!("path/{}", hex(&d.0)), &b);
+                self.saved_paths.insert(d.0, b);
             }
         }
-        let after = self.col.gap_set();
-        for (stream, seq) in after.iter().filter(|g| !before.contains(g)) {
-            self.lines
-                .push(format!("gap {}/{} missing", who(self.own, stream.0), seq));
-            for i in 0..self.syncs.len() {
-                let out = self.syncs[i].handle(
-                    now,
-                    SyncInput::SequenceGap { stream: *stream },
-                    &mut self.paths,
-                    &mut self.rng,
-                );
-                self.apply_sync(i, out);
+    }
+
+    fn write_failed(&mut self, e: Error) {
+        if self.write_error.is_none() {
+            self.write_error = Some(format!("fault: state write failed ({e}); held until saved"));
+        }
+    }
+
+    fn log_line(&mut self, line: &str) {
+        if let Err(e) = self.dir.append("log", line) {
+            self.write_failed(e);
+        }
+    }
+
+    /// Take every output of the member: write records, answer them, report events.
+    fn drain(&mut self) {
+        while let Some(o) = self.member.poll_output() {
+            match o {
+                MemberOutput::Persist { key, value } => {
+                    let r = match record_file(&key) {
+                        None => Ok(()),
+                        Some(f) if value.is_empty() => {
+                            self.dir.remove(&f);
+                            Ok(())
+                        }
+                        Some(f) => self.dir.write(&f, &value),
+                    };
+                    let ok = r.is_ok();
+                    if let Err(e) = r {
+                        self.write_failed(e);
+                    }
+                    let now = self.now();
+                    self.member.persist_done(now, ok);
+                }
+                MemberOutput::Event(e) => self.on_member_event(e),
+            }
+        }
+    }
+
+    fn on_member_event(&mut self, e: MemberEvent) {
+        match e {
+            MemberEvent::Queued {
+                message,
+                sender_ts,
+                text,
+            } => {
+                let wall = self.time.unix();
+                self.sent_id = Some(message);
+                self.log_line(&format!(
+                    "o {wall} {} {sender_ts} {}",
+                    hex(&id_bytes(&message)),
+                    hex(text.as_bytes())
+                ));
+            }
+            MemberEvent::State { message, state } => {
+                self.lines.push(format!(
+                    "state me/{} {}",
+                    message.sequence,
+                    state_word(state)
+                ));
+            }
+            MemberEvent::Refused { reason } => {
+                self.refused = Some(reason);
+                self.lines
+                    .push(format!("refused: {}", refusal_text(reason)));
+            }
+            MemberEvent::DepotNotStoring { depot } => {
+                self.lines
+                    .push(format!("depot {} not storing", hex(&depot.0)));
+            }
+            MemberEvent::Heard { payload, received } => {
+                self.log_line(&format!("h {received} {}", hex(&payload)));
+            }
+            MemberEvent::Message { id, text, .. } => {
+                self.lines.push(format!(
+                    "msg {}/{} {}",
+                    hex(&id.sender_prefix),
+                    id.sequence,
+                    clean(&text)
+                ));
+            }
+            MemberEvent::Gap { stream, sequence } => {
+                self.lines.push(format!(
+                    "gap {}/{} missing",
+                    who(self.own, stream.0),
+                    sequence
+                ));
+            }
+            MemberEvent::InviteUpdate(u) => self.on_invite_update(&u),
+            MemberEvent::CheckedAt { depot, unix } => {
+                if let Some(at) = unix {
+                    let _ = self
+                        .dir
+                        .write(&format!("checked/{}", hex(&depot.0)), &at.to_le_bytes());
+                }
+            }
+            MemberEvent::StorageFault => {
+                self.lines
+                    .push("fault: state writes failing; retrying every 10 minutes".into());
+            }
+            MemberEvent::StorageRecovered => {
+                self.lines.push("note state writes recovered".into());
             }
         }
     }
@@ -1095,199 +1013,40 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
         if !self.invite.apply_update(&upd) {
             return;
         }
-        let r = self
+        if let Err(e) = self
             .dir
-            .write("invite.txt", self.invite.to_text().as_bytes());
-        self.durable(r);
+            .write("invite.txt", self.invite.to_text().as_bytes())
+        {
+            self.write_failed(e);
+        }
         self.lines.push(format!(
             "invite v{} valid to {}",
             self.invite.version,
             fmt_utc(self.invite.valid_until)
         ));
-        let terms = InviteTerms {
-            depots: &self.invite.depots,
-            valid_from: self.invite.valid_from,
-            valid_until: self.invite.valid_until,
-            region: region_of(&self.invite),
-        };
-        let now = self.time.mono_ms();
-        let wall = self.time.unix();
-        let out = self.outbox.handle(
-            now,
-            wall,
-            OutboxInput::InviteChanged { terms },
-            &mut self.paths,
-            &mut self.rng,
-        );
-        self.apply_outbox(out);
+        let now = self.now();
+        let terms = terms_of(&self.invite);
+        let _ = self.member.invite_changed(now, terms, &mut self.rng);
     }
 
-    /// Run every timer that is due.
-    pub async fn tick(&mut self) -> Result<()> {
-        let now = self.time.mono_ms();
-        let wall = self.time.unix();
-        let out = self
-            .outbox
-            .handle(now, wall, OutboxInput::Tick, &mut self.paths, &mut self.rng);
-        self.apply_outbox(out);
-        for i in 0..self.syncs.len() {
-            let out = self.syncs[i].handle(now, SyncInput::Tick, &mut self.paths, &mut self.rng);
-            self.apply_sync(i, out);
-        }
-        self.save_paths();
-        self.flush().await
-    }
-
-    /// The earliest monotonic time a timer needs a call.
-    pub fn next_deadline(&self) -> Option<Millis> {
-        self.syncs
-            .iter()
-            .filter_map(MemberSync::next_deadline)
-            .chain(self.outbox.next_deadline())
-            .min()
-    }
-
-    fn save_paths(&mut self) {
-        for d in self.invite.depots.iter() {
-            let Some(p) = self.paths.best(*d) else {
-                continue;
-            };
-            let b = p.bytes().to_vec();
-            if self.saved_paths.get(&d.0) != Some(&b) {
-                let _ = self.dir.write(&format!("path/{}", hex(&d.0)), &b);
-                self.saved_paths.insert(d.0, b);
-            }
-        }
-    }
-
-    /// Remember the first failed state write. A faulted client sends nothing more: what
-    /// a transmit depends on (stream, attempt values) may not be durable.
-    fn durable(&mut self, r: Result<()>) {
-        if let Err(e) = r
-            && self.fault.is_none()
-        {
-            self.fault = Some(format!("fault: state write failed ({e}); nothing sent"));
-        }
-    }
-
-    fn log_line(&mut self, line: &str) {
-        let r = self.dir.append("log", line);
-        self.durable(r);
-    }
-
+    /// Drain the member, then send every packet it releases.
     async fn flush(&mut self) -> Result<()> {
-        if let Some(f) = &self.fault {
-            self.tx.clear();
-            return Err(Error::Msg(f.clone()));
+        self.drain();
+        self.save_paths();
+        if let Some(e) = &self.write_error
+            && !self.lines.contains(e)
+        {
+            self.lines.push(e.clone());
         }
-        for raw in std::mem::take(&mut self.tx) {
-            self.comp.send_raw(&raw).await?;
+        loop {
+            let now = self.now();
+            let Some(t) = self.member.poll_transmit(now) else {
+                break;
+            };
+            self.comp.send_raw(&t.raw).await?;
         }
         Ok(())
     }
-
-    fn apply_outbox(&mut self, outs: Vec<OutboxOutput>) {
-        let wall = self.time.unix();
-        for o in outs {
-            match &o {
-                OutboxOutput::Transmit { raw, .. } => self.tx.push(raw.to_vec()),
-                OutboxOutput::State { message, state } => {
-                    if *state == OutboxState::Queued
-                        && let Some(text) = self.pending_text.take()
-                    {
-                        self.col.own(message, wall, &text, wall);
-                        self.sent_id = Some(*message);
-                        self.log_line(&format!(
-                            "o {wall} {} {wall} {}",
-                            hex(&id_bytes(message)),
-                            hex(text.as_bytes())
-                        ));
-                    }
-                    self.col.view.apply(&o);
-                    self.lines.push(format!(
-                        "state me/{} {}",
-                        message.sequence,
-                        state_word(*state)
-                    ));
-                }
-                OutboxOutput::DepotNotStoring { depot } => {
-                    self.lines
-                        .push(format!("depot {} not storing", hex(&depot.0)));
-                }
-                OutboxOutput::Persist { message, value } => {
-                    let name = format!("outbox/{}", hex(&id_bytes(message)[4..]));
-                    if value.is_empty() {
-                        self.dir.remove(&name);
-                    } else {
-                        let r = self.dir.write(&name, value);
-                        self.durable(r);
-                    }
-                }
-                OutboxOutput::Refused { reason } => {
-                    self.lines
-                        .push(format!("refused: {}", refusal_text(*reason)));
-                }
-                OutboxOutput::PersistStream { stream } => {
-                    let r = write_stream(&self.dir, *stream);
-                    self.durable(r);
-                }
-                OutboxOutput::EpochConfirmed {
-                    depot,
-                    epoch,
-                    depot_time,
-                } => {
-                    let now = self.time.mono_ms();
-                    if let Some(i) = self.syncs.iter().position(|s| s.depot() == *depot) {
-                        let out = self.syncs[i].handle(
-                            now,
-                            SyncInput::EpochConfirmed {
-                                epoch: *epoch,
-                                depot_time: *depot_time,
-                            },
-                            &mut self.paths,
-                            &mut self.rng,
-                        );
-                        self.apply_sync(i, out);
-                    }
-                }
-            }
-        }
-    }
-
-    fn apply_sync(&mut self, idx: usize, outs: Vec<SyncOutput>) {
-        let depot = self.syncs[idx].depot();
-        for o in outs {
-            match o {
-                SyncOutput::Transmit { raw } => self.tx.push(raw.to_vec()),
-                SyncOutput::Deliver { payload } => self.on_channel_payload(&payload),
-                SyncOutput::EpochConfirmed { depot, epoch } => {
-                    let now = self.time.mono_ms();
-                    let wall = self.time.unix();
-                    let out = self.outbox.handle(
-                        now,
-                        wall,
-                        OutboxInput::EpochConfirmed { depot, epoch },
-                        &mut self.paths,
-                        &mut self.rng,
-                    );
-                    self.apply_outbox(out);
-                }
-                SyncOutput::CheckedAt { depot, now } => {
-                    let age_s = (self.time.mono_ms().saturating_sub(now) / 1000) as u32;
-                    let at = self.time.unix().saturating_sub(age_s);
-                    let _ = self
-                        .dir
-                        .write(&format!("checked/{}", hex(&depot.0)), &at.to_le_bytes());
-                }
-                SyncOutput::Announcement { .. } => {}
-                SyncOutput::Persist { value } => {
-                    let r = self.dir.write(&format!("sync/{}", hex(&depot.0)), &value);
-                    self.durable(r);
-                }
-            }
-        }
-    }
-
     /// Process events and timers until `until` (monotonic ms) passes, `stop` says so, or
     /// the radio closes. Lines are handed to `out` as they appear.
     pub async fn run(

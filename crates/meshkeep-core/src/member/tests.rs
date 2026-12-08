@@ -1,0 +1,624 @@
+//! Scenario tests on a fake clock: durability ordering, failed writes,
+//! restart from records and the routing between the machines.
+
+extern crate std;
+
+use super::*;
+use alloc::vec;
+
+use crate::keys::ChannelSecret;
+use crate::link::{self, Announce, LinkHeader, LinkKind};
+use crate::raw::{PT_RAW_CUSTOM, Route};
+use crate::record::RecordHeader;
+
+const D1: DepotId = DepotId([0xd1, 1, 1, 1]);
+const D2: DepotId = DepotId([0xd2, 2, 2, 2]);
+const E1: StoreEpoch = StoreEpoch(0x1111);
+const PREFIX: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
+const OTHER: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+const WALL0: u32 = 1_800_000_000;
+const S: Millis = 1000;
+
+struct Xorshift(u64);
+
+impl RngCore for Xorshift {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+fn keys() -> MemberKeys {
+    MemberKeys::derive(&ChannelSecret(core::array::from_fn(|i| i as u8 + 1)))
+}
+
+fn empty_path() -> Path {
+    Path::from_wire(0, &[]).unwrap()
+}
+
+/// The host side: a clock, a record store, the events and packets seen.
+struct H {
+    m: Member,
+    rng: Xorshift,
+    mono: Millis,
+    store: BTreeMap<RecordKey, Vec<u8>>,
+    events: Vec<MemberEvent>,
+    sent: Vec<RawPacket>,
+    /// Every output in order, as `P` (persist) or `E` (event).
+    trace: Vec<char>,
+}
+
+impl H {
+    fn new(depots: &[DepotId]) -> Self {
+        let mut h = Self::fresh(depots, 0x5eed_0001_d00d_beef);
+        h.start();
+        h.drain_ok();
+        h
+    }
+
+    fn fresh(depots: &[DepotId], seed: u64) -> Self {
+        let cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(depots));
+        Self {
+            m: Member::new(cfg),
+            rng: Xorshift(seed),
+            mono: 1_000,
+            store: BTreeMap::new(),
+            events: Vec::new(),
+            sent: Vec::new(),
+            trace: Vec::new(),
+        }
+    }
+
+    fn now(&self) -> Now {
+        Now::new(self.mono, Some(WALL0 + (self.mono / 1000) as u32))
+    }
+
+    fn start(&mut self) {
+        let now = self.now();
+        self.m.start(now, &mut self.rng).unwrap();
+    }
+
+    /// Restart: a new member restored from the store.
+    fn restart(&mut self, depots: &[DepotId]) {
+        let mut next = Self::fresh(depots, 0x1234_5678_9abc_def1);
+        next.mono = 500;
+        next.store = core::mem::take(&mut self.store);
+        for (k, v) in next.store.clone() {
+            next.m.restore(&k, &v).unwrap();
+        }
+        next.start();
+        *self = next;
+    }
+
+    fn advance(&mut self, ms: Millis) {
+        self.mono += ms;
+        let now = self.now();
+        self.m.tick(now, &mut self.rng);
+    }
+
+    /// Takes one output. A `Persist` is returned without an answer.
+    fn take(&mut self) -> Option<MemberOutput> {
+        let o = self.m.poll_output()?;
+        match &o {
+            MemberOutput::Persist { .. } => self.trace.push('P'),
+            MemberOutput::Event(e) => {
+                self.trace.push('E');
+                self.events.push(e.clone());
+            }
+        }
+        Some(o)
+    }
+
+    fn answer(&mut self, key: RecordKey, value: Vec<u8>, ok: bool) {
+        if ok {
+            if value.is_empty() {
+                self.store.remove(&key);
+            } else {
+                self.store.insert(key, value);
+            }
+        }
+        let now = self.now();
+        self.m.persist_done(now, ok);
+    }
+
+    /// Drains outputs, answering each write with `ok(key)`, then takes
+    /// every transmit allowed.
+    fn drain(&mut self, ok: impl Fn(&RecordKey) -> bool) {
+        while let Some(o) = self.take() {
+            if let MemberOutput::Persist { key, value } = o {
+                let good = ok(&key);
+                self.answer(key, value, good);
+            }
+        }
+        self.transmit();
+    }
+
+    fn drain_ok(&mut self) {
+        self.drain(|_| true);
+    }
+
+    fn transmit(&mut self) {
+        let now = self.now();
+        while let Some(t) = self.m.poll_transmit(now) {
+            self.sent.push(RawPacket::decode(&t.raw).unwrap());
+        }
+    }
+
+    fn send(&mut self, text: &str) -> MessageId {
+        let now = self.now();
+        self.m.send(now, text, &mut self.rng).unwrap().unwrap()
+    }
+
+    fn rx(&mut self, raw: &RawPacket) {
+        let now = self.now();
+        let b = raw.encode().unwrap();
+        assert!(self.m.on_rx(now, &b, &mut self.rng));
+    }
+
+    fn floods(&self) -> Vec<RawPacket> {
+        self.sent
+            .iter()
+            .filter(|p| p.payload_type == PT_GRP_DATA && p.route == Route::Flood)
+            .cloned()
+            .collect()
+    }
+
+    fn requests(&self) -> Vec<RawPacket> {
+        self.sent
+            .iter()
+            .filter(|p| p.payload_type == PT_RAW_CUSTOM)
+            .cloned()
+            .collect()
+    }
+
+    fn has(&self, e: &MemberEvent) -> bool {
+        self.events.contains(e)
+    }
+}
+
+fn echo(p: &RawPacket) -> RawPacket {
+    RawPacket {
+        route: Route::Flood,
+        payload_type: p.payload_type,
+        path: Path::from_wire(0x41, &[0x12, 0x34]).unwrap(),
+        payload: p.payload.clone(),
+    }
+}
+
+/// A zero-hop announcement from `depot` in epoch E1 listing nothing.
+fn announce(depot: DepotId, counter: u32) -> RawPacket {
+    let ann = Announce {
+        depot_time: 5100,
+        oldest_age: 0,
+        held: 0,
+        newest_index: 0,
+        fingerprint: 0,
+        via: empty_path(),
+        prefixes: heapless::Vec::new(),
+    };
+    let hdr = LinkHeader {
+        kind: LinkKind::Announce,
+        depot,
+        epoch: E1,
+        n: counter.to_le_bytes(),
+    };
+    let payload = link::seal(&keys().link(depot), &hdr, 0, &ann.encode_body(), true, 0).unwrap();
+    RawPacket {
+        route: Route::Direct,
+        payload_type: PT_RAW_CUSTOM,
+        path: empty_path(),
+        payload: payload.iter().copied().collect(),
+    }
+}
+
+fn text_from(prefix: [u8; 4], seq: u32, text: &str) -> RawPacket {
+    let hdr = RecordHeader {
+        version: 1,
+        kind: 1,
+        attempt: 0,
+        sender_prefix: prefix,
+        sender_epoch: 0x0102,
+        sequence: seq,
+        timestamp: WALL0,
+    };
+    let content = Content::Text(heapless::String::try_from(text).unwrap());
+    let rec = record::build(&keys(), &hdr, &content).unwrap();
+    let payload = channel::seal(&keys(), &rec).unwrap();
+    RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: Path::from_wire(0x41, &[0x12, 0x34]).unwrap(),
+        payload: payload.iter().copied().collect(),
+    }
+}
+
+#[test]
+fn first_start_persists_a_new_stream() {
+    let h = H::new(&[D1]);
+    assert!(h.store.contains_key(&RecordKey::stream()));
+    assert_eq!(h.store[&RecordKey::stream()].len(), 7);
+}
+
+#[test]
+fn a_send_floods_once_every_record_is_durable() {
+    let mut h = H::new(&[D1]);
+    let ts = h.now().wall();
+    let id = h.send("hello");
+    h.drain_ok();
+    assert_eq!(h.floods().len(), 1);
+    assert!(h.store.contains_key(&RecordKey::message(&id)));
+    assert!(h.has(&MemberEvent::Queued {
+        message: id,
+        sender_ts: ts,
+        text: "hello".into(),
+    }));
+    assert!(h.has(&MemberEvent::State {
+        message: id,
+        state: OutboxState::Queued,
+    }));
+    let items = h.m.view().items();
+    assert!(matches!(
+        &items[..],
+        [crate::view::ViewItem::Message {
+            state: Some(OutboxState::Queued),
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn events_come_before_the_records_of_a_send() {
+    let mut h = H::new(&[D1]);
+    h.trace.clear();
+    h.send("hello");
+    h.drain_ok();
+    // Queued, State, then the stream and the message record.
+    assert_eq!(h.trace, vec!['E', 'E', 'P', 'P']);
+}
+
+#[test]
+fn a_persist_acknowledged_late_delays_the_transmit() {
+    let mut h = H::new(&[D1]);
+    h.send("hello");
+    let mut writes = Vec::new();
+    loop {
+        match h.take() {
+            Some(MemberOutput::Persist { key, value }) => {
+                // Nothing more is offered while the write is unanswered.
+                assert!(h.m.poll_output().is_none());
+                assert!(h.m.poll_transmit(h.now()).is_none());
+                h.mono += 30 * S;
+                assert!(
+                    h.m.poll_transmit(h.now()).is_none(),
+                    "transmit before durable"
+                );
+                writes.push(key);
+                h.answer(key, value, true);
+            }
+            Some(MemberOutput::Event(_)) => {}
+            None => break,
+        }
+    }
+    assert_eq!(writes.len(), 2);
+    h.transmit();
+    assert_eq!(h.floods().len(), 1);
+}
+
+#[test]
+fn a_failed_persist_is_retried_then_faults_with_no_transmit() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    let msg = RecordKey::message(&id);
+    let not_msg = move |k: &RecordKey| *k != msg;
+    h.drain(not_msg);
+    assert!(h.sent.is_empty());
+    assert!(!h.m.status().storage_fault);
+    // Retries after 1 s, 10 s and 60 s, each failing; nothing before due.
+    for wait in [S, 10 * S, 60 * S] {
+        h.advance(wait - 1);
+        h.drain(not_msg);
+        assert!(h.m.status().unsaved == 1);
+        h.advance(1);
+        let mut offered = false;
+        while let Some(o) = h.take() {
+            if let MemberOutput::Persist { key, value } = o {
+                assert_eq!(key, msg);
+                offered = true;
+                h.answer(key, value, false);
+            }
+        }
+        assert!(offered, "retry after {wait} ms");
+        h.transmit();
+        assert!(
+            h.sent.is_empty(),
+            "nothing on air while the record is unsaved"
+        );
+    }
+    assert!(h.m.status().storage_fault);
+    assert!(h.has(&MemberEvent::StorageFault));
+    // Every 10 minutes from now on; a success clears the fault and sends.
+    h.advance(10 * 60 * S - 1);
+    h.drain(not_msg);
+    assert!(h.sent.is_empty());
+    h.advance(1);
+    h.drain_ok();
+    assert!(!h.m.status().storage_fault);
+    assert!(h.has(&MemberEvent::StorageRecovered));
+    assert_eq!(h.floods().len(), 1);
+    assert!(h.store.contains_key(&msg));
+}
+
+#[test]
+fn one_failed_write_retried_once_then_sends() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    let msg = RecordKey::message(&id);
+    h.drain(move |k| *k != msg);
+    assert!(h.floods().is_empty());
+    assert_eq!(h.m.next_deadline().map(|t| t <= h.mono + S), Some(true));
+    h.advance(S);
+    h.drain_ok();
+    assert_eq!(h.floods().len(), 1);
+    assert!(!h.has(&MemberEvent::StorageFault));
+}
+
+#[test]
+fn a_newer_value_replaces_a_failed_write_and_keeps_its_place() {
+    let mut h = H::new(&[D1]);
+    h.send("one");
+    let stream = RecordKey::stream();
+    h.drain(move |k| *k != stream);
+    assert!(h.floods().is_empty());
+    // The second send writes the stream again: the failed write is replaced,
+    // and neither flood goes until the newer stream is durable.
+    h.send("two");
+    let mut stream_writes = 0;
+    while let Some(o) = h.take() {
+        if let MemberOutput::Persist { key, value } = o {
+            if key == stream {
+                stream_writes += 1;
+                assert!(h.m.poll_transmit(h.now()).is_none());
+            }
+            h.answer(key, value, true);
+        }
+    }
+    assert_eq!(stream_writes, 1);
+    assert_eq!(h.m.status().unsaved, 0);
+    h.transmit();
+    assert_eq!(h.floods().len(), 2);
+    // No retry is left over to overwrite the newer stream.
+    h.advance(2 * S);
+    while let Some(o) = h.take() {
+        if let MemberOutput::Persist { key, value } = o {
+            assert_ne!(key, stream, "a stale stream retried");
+            h.answer(key, value, true);
+        }
+    }
+}
+
+#[test]
+fn transmits_that_depend_on_no_unsaved_record_carry_on() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    let msg = RecordKey::message(&id);
+    h.drain(move |k| *k != msg);
+    assert!(h.sent.is_empty());
+    // An announcement from an epoch not yet confirmed makes sync list.
+    h.rx(&announce(D1, 1));
+    h.drain(move |k| *k != msg);
+    assert_eq!(h.requests().len(), 1, "sync's list goes");
+    assert!(h.floods().is_empty(), "the flood waits for its record");
+}
+
+#[test]
+fn restart_from_records_keeps_the_message_and_never_refloods() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    h.drain_ok();
+    assert_eq!(h.floods().len(), 1);
+    h.restart(&[D1]);
+    h.drain_ok();
+    assert_eq!(h.m.outbox_state(&id), Some(OutboxState::Queued));
+    assert!(h.has(&MemberEvent::State {
+        message: id,
+        state: OutboxState::Queued,
+    }));
+    h.advance(60 * S);
+    h.drain_ok();
+    assert!(
+        h.floods().is_empty(),
+        "a restored message is not flooded again"
+    );
+    // The stream continues past the restored message.
+    let id2 = h.send("again");
+    assert_eq!(id2.sender_epoch, id.sender_epoch);
+    assert_eq!(id2.sequence, id.sequence + 1);
+}
+
+#[test]
+fn restart_keeps_confirmed_epochs_from_sync_records() {
+    let mut h = H::new(&[D1]);
+    // Store a sync record with E1 confirmed, as member sync writes it.
+    let mut rec = vec![1u8];
+    rec.extend_from_slice(&D1.0);
+    rec.push(1);
+    rec.extend_from_slice(&E1.0.to_le_bytes());
+    rec.extend_from_slice(&0u32.to_le_bytes());
+    rec.push(0);
+    rec.extend_from_slice(&0u32.to_le_bytes());
+    h.store.insert(RecordKey::sync(D1), rec);
+    h.restart(&[D1]);
+    assert_eq!(h.m.epochs(D1), vec![E1]);
+}
+
+#[test]
+fn records_of_a_newer_version_are_refused_and_unknown_depots_deleted() {
+    let mut h = H::fresh(&[D1], 1);
+    assert_eq!(
+        h.m.restore(&RecordKey::stream(), &[9, 0, 0, 0, 0, 0, 0]),
+        Err(Error::UnknownVersion)
+    );
+    let mut rec = vec![1u8];
+    rec.extend_from_slice(&D2.0);
+    rec.extend_from_slice(&[0; 10]);
+    h.m.restore(&RecordKey::sync(D2), &rec).unwrap();
+    h.start();
+    let mut deleted = false;
+    while let Some(o) = h.take() {
+        if let MemberOutput::Persist { key, value } = o {
+            if key == RecordKey::sync(D2) {
+                deleted = value.is_empty();
+            }
+            h.answer(key, value, true);
+        }
+    }
+    assert!(deleted);
+}
+
+#[test]
+fn calls_before_start_are_refused_or_ignored() {
+    let mut h = H::fresh(&[D1], 1);
+    let now = h.now();
+    assert!(h.m.send(now, "x", &mut h.rng).is_err());
+    assert!(!h.m.on_rx(now, &[0u8; 4], &mut h.rng));
+    assert!(h.m.poll_output().is_none());
+    assert!(h.m.poll_transmit(now).is_none());
+}
+
+#[test]
+fn an_echo_moves_the_message_to_sent_in_the_view() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    h.drain_ok();
+    let flood = h.floods()[0].clone();
+    h.rx(&echo(&flood));
+    h.drain_ok();
+    assert_eq!(h.m.outbox_state(&id), Some(OutboxState::Sent));
+    let items = h.m.view().items();
+    assert!(matches!(
+        &items[..],
+        [crate::view::ViewItem::Message {
+            state: Some(OutboxState::Sent),
+            ..
+        }]
+    ));
+    // The own echo is not reported as a message from another member.
+    assert!(
+        !h.events
+            .iter()
+            .any(|e| matches!(e, MemberEvent::Message { .. }))
+    );
+}
+
+#[test]
+fn messages_from_others_are_reported_once_with_gaps() {
+    let mut h = H::new(&[D1]);
+    h.rx(&text_from(OTHER, 0, "first"));
+    h.drain_ok();
+    h.rx(&text_from(OTHER, 0, "first"));
+    h.rx(&text_from(OTHER, 2, "third"));
+    h.drain_ok();
+    let texts: Vec<String> = h
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            MemberEvent::Message { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec![String::from("first"), String::from("third")]);
+    let heard = h
+        .events
+        .iter()
+        .filter(|e| matches!(e, MemberEvent::Heard { .. }))
+        .count();
+    assert_eq!(heard, 2);
+    assert!(h.has(&MemberEvent::Gap {
+        stream: (OTHER, 0x0102),
+        sequence: 1,
+    }));
+}
+
+#[test]
+fn a_companion_record_is_handled_as_the_packet_on_air() {
+    let mut h = H::new(&[D1]);
+    let pkt = text_from(OTHER, 0, "via companion");
+    let rec = channel::open(&keys(), &pkt.payload).unwrap();
+    let now = h.now();
+    h.m.on_channel_record(now, &rec, &mut h.rng);
+    h.drain_ok();
+    assert!(
+        h.events
+            .iter()
+            .any(|e| matches!(e, MemberEvent::Message { text, .. } if text == "via companion"))
+    );
+}
+
+#[test]
+fn replayed_history_fills_the_view_without_events() {
+    let mut h = H::new(&[D1]);
+    let pkt = text_from(OTHER, 0, "old");
+    h.m.replay_heard(&pkt.payload, WALL0);
+    assert!(h.m.poll_output().is_none());
+    assert_eq!(h.m.view().items().len(), 1);
+    // Heard again live, it is not reported a second time.
+    h.rx(&pkt);
+    h.drain_ok();
+    assert!(
+        !h.events
+            .iter()
+            .any(|e| matches!(e, MemberEvent::Heard { .. }))
+    );
+}
+
+#[test]
+fn an_invite_change_drops_and_adds_sync_machines() {
+    let mut h = H::new(&[D1]);
+    h.store.insert(RecordKey::sync(D1), vec![1]);
+    let now = h.now();
+    h.m.invite_changed(now, MemberTerms::open(&[D2]), &mut h.rng)
+        .unwrap();
+    h.drain_ok();
+    assert_eq!(h.m.depots(), vec![D2]);
+    assert!(!h.store.contains_key(&RecordKey::sync(D1)));
+}
+
+#[test]
+fn a_refused_send_returns_none_and_reports_why() {
+    let mut h = H::new(&[D1]);
+    let now = h.now();
+    let long: String = core::iter::repeat_n('x', 2000).collect();
+    assert_eq!(h.m.send(now, &long, &mut h.rng).unwrap(), None);
+    h.drain_ok();
+    assert!(h.has(&MemberEvent::Refused {
+        reason: Refusal::TooLong
+    }));
+}
+
+#[test]
+fn queues_stay_bounded_when_the_host_never_drains() {
+    let mut h = H::new(&[D1]);
+    for i in 0..(MAX_OUTPUTS as u32 + 50) {
+        h.rx(&text_from(OTHER, i % 30, "x"));
+        h.rx(&text_from([i as u8, 9, 9, 9], 0, "y"));
+    }
+    let st = h.m.status();
+    assert!(st.outputs_waiting as usize <= MAX_OUTPUTS);
+    assert!(st.events_dropped > 0);
+}
