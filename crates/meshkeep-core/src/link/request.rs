@@ -6,8 +6,9 @@
 //! member believes current and a fresh random tag; the body carries the
 //! highest send counter the member has seen, the reply path, and the op.
 //!
-//! The reply path is the path the request travels, reversed, so its byte
-//! length is the path length [`Request::seal`] must budget for.
+//! The reply path is the path this request is sent along, member to depot;
+//! the depot reverses it to answer. Its byte length is the path length
+//! [`Request::seal`] must budget for.
 
 use heapless::Vec;
 
@@ -43,11 +44,12 @@ const OP_PUSH: u8 = 5;
 const SEEN: usize = 4;
 
 /// Longest request body: seen counter, path_len, a 32-byte path, the op and
-/// eight packet hashes, 103 bytes.
+/// the largest arguments (a get with 16 prefixes or a check with eight
+/// hashes), 103 bytes.
 pub const MAX_BODY: usize = SEEN + 1 + MAX_REPLY_PATH + 1 + 1 + 8 * MAX_CHECK_HASHES;
 
-/// A request travels along the reply path reversed, so along 32 bytes it must
-/// fit 172 - 32: header (12), body and MAC (8) come to at most 140.
+/// A request travels along its reply path, member to depot, so along 32 bytes
+/// it must fit 172 - 32: header (12), body and MAC (8) come to at most 140.
 const _: () = assert!(12 + MAX_BODY + 8 <= super::MAX_SEND_PAYLOAD - MAX_REPLY_PATH);
 
 /// What a member asks a depot for.
@@ -223,7 +225,8 @@ pub struct Request {
     pub tag: [u8; 4],
     /// The highest send counter the member has seen from (depot, epoch).
     pub seen_counter: u32,
-    /// The path to answer along, member to depot reversed.
+    /// The path this request is sent along, member to depot. The depot
+    /// reverses it to answer.
     pub reply_path: Path,
     pub op: Op,
 }
@@ -285,9 +288,9 @@ impl Request {
     /// Seals the request as a link packet: the header carries `depot`,
     /// `epoch` and the tag as N, the body is encrypted and MACed.
     ///
-    /// The request travels along the reply path reversed, so the path's byte
-    /// length is the send budget. With a reply path of at most 32 bytes every
-    /// request fits a companion's 172-byte send limit.
+    /// The request travels along its reply path, member to depot, so the
+    /// path's byte length is the send budget. With a reply path of at most 32
+    /// bytes every request fits a companion's 172-byte send limit.
     pub fn seal(
         &self,
         keys: &LinkKeys,
@@ -308,6 +311,11 @@ impl Request {
     ///
     /// The reply number of the counter block is 0 for every kind but a
     /// replay. A packet of another link kind is [`Error::Invalid`].
+    ///
+    /// The header's depot ID is not checked against the key: a member holding
+    /// the channel secret can derive these keys and name another depot. A
+    /// depot opening requests must compare `hdr.depot` with its own ID before
+    /// acting.
     pub fn open(keys: &LinkKeys, bytes: &[u8]) -> Result<(super::LinkHeader, Self), Error> {
         let (hdr, body) = super::open(keys, bytes, 0, true)?;
         if hdr.kind != super::LinkKind::Request {

@@ -42,9 +42,10 @@ const _: () = assert!(MAX_PACKET == 159);
 /// [`open_replay`] searches, so anything above it is refused: a member could
 /// never find such a replay.
 ///
-/// A payload over [`MAX_PAYLOAD`] is [`Error::TooLong`]. A host depot can
-/// answer along at most 172 - 159 = 13 path bytes, which is the caller's
-/// concern: this function seals the largest replay a depot may build.
+/// A payload over [`MAX_PAYLOAD`] is [`Error::TooLong`]. The path is the
+/// caller's concern: this function seals the payload without one, and the
+/// largest result is 159 bytes, which a host depot can send along at most 13
+/// path bytes.
 pub fn seal_replay(
     keys: &LinkKeys,
     depot: DepotId,
@@ -77,8 +78,14 @@ pub fn seal_replay(
 /// 4-byte prefix is compared, as a get names prefixes (wire format section
 /// 5, "Replay").
 ///
-/// A packet of another link kind, a replay over [`MAX_PACKET`] bytes, and one
-/// whose payload matches no wanted prefix are [`Error::Invalid`].
+/// A packet of another link kind and one whose payload matches no wanted
+/// prefix are [`Error::Invalid`]. A packet over [`MAX_PACKET`] bytes is
+/// [`Error::TooLong`], and one shorter than the 12-byte header is
+/// [`Error::Truncated`].
+///
+/// The payload is only hash-matched here: it carries the outer 2-byte MAC and
+/// the inner 8-byte tag as part of its bytes, and the caller must check both
+/// before trusting it (wire format section 5, "Replay").
 pub fn open_replay(
     keys: &LinkKeys,
     bytes: &[u8],
