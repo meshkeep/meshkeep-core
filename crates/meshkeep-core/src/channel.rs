@@ -12,6 +12,12 @@
 //! `K_depot` and checks `T` with [`admit`] before storing anything, so only a
 //! member can get a packet stored, and the depot never decrypts
 //! (ADR 0016).
+//!
+//! A depot cannot check the outer MAC, so it stores and serves the canonical
+//! form, with the MAC field zeroed (ADR 0032). [`open`] does not test the
+//! MAC at all: a copy from a depot or from the air is accepted on its trailer
+//! and the caller's inner tag check, whatever its MAC bytes, and
+//! [`restore_mac`] rebuilds the MeshCore packet when it is needed.
 
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
@@ -83,14 +89,20 @@ fn seal_fields(keys: &MemberKeys, data_type: u16, data_len: u8, body: &[u8]) -> 
     payload
 }
 
-/// Member side: checks the channel hash, MeshCore's outer MAC over `C || T`,
-/// the trailer, then decrypts and checks `data_type` and `data_len`.
+/// Member side: checks the channel hash, the trailer, then decrypts and
+/// checks `data_type` and `data_len`. The caller checks the inner tag.
+///
+/// The outer MAC is not a test (state machines, member sync "Verify"): the
+/// canonical form a depot serves has it zeroed, and a copy with wrong MAC
+/// bytes heard first must not cost the member the message. The trailer
+/// under `K_depot` authenticates `C`, and every copy names the same packet
+/// by its content hash.
 pub fn open(keys: &MemberKeys, payload: &[u8]) -> Result<Vec<u8, 141>, Error> {
     let (channel_hash, rest) = payload.split_first().ok_or(Error::Truncated)?;
     if rest.len() < MAC_LEN {
         return Err(Error::Truncated);
     }
-    let (mac, ct) = rest.split_at(MAC_LEN);
+    let ct = &rest[MAC_LEN..];
     // ct is C || T: one or more cipher blocks plus the 16-byte trailer.
     if ct.len() < 2 * BLOCK || ct.len() % BLOCK != 0 {
         return Err(Error::BadLength);
@@ -100,9 +112,6 @@ pub fn open(keys: &MemberKeys, payload: &[u8]) -> Result<Vec<u8, 141>, Error> {
     }
 
     let (c, t) = ct.split_at(ct.len() - TRAILER_LEN);
-    if mac.ct_eq(&outer_mac(&keys.secret, c, t)).unwrap_u8() != 1 {
-        return Err(Error::BadMac);
-    }
     if t.ct_eq(&trailer(&keys.depot, keys.channel_hash, c))
         .unwrap_u8()
         != 1
@@ -131,6 +140,29 @@ pub fn open(keys: &MemberKeys, payload: &[u8]) -> Result<Vec<u8, 141>, Error> {
         .extend_from_slice(&p0[3..3 + data_len])
         .map_err(|_| Error::TooLong)?;
     Ok(record)
+}
+
+/// The MeshCore packet for a payload in any form: the same bytes with the
+/// MAC field set to `HMAC-SHA256(K || 0^16, C || T)[0..2]`.
+///
+/// Checks the channel hash and framing, not the trailer: [`open`] does that.
+/// Errors as [`open`] for a payload of the wrong shape or channel.
+pub fn restore_mac(keys: &MemberKeys, payload: &[u8]) -> Result<Vec<u8, 184>, Error> {
+    let (channel_hash, rest) = payload.split_first().ok_or(Error::Truncated)?;
+    let ct = rest.get(MAC_LEN..).ok_or(Error::Truncated)?;
+    if ct.len() < 2 * BLOCK || ct.len() % BLOCK != 0 || ct.len() > MAX_CIPHER_BYTES + TRAILER_LEN {
+        return Err(Error::BadLength);
+    }
+    if *channel_hash != keys.channel_hash {
+        return Err(Error::WrongChannel);
+    }
+    let (c, t) = ct.split_at(ct.len() - TRAILER_LEN);
+    let mut out = Vec::<u8, 184>::new();
+    out.push(*channel_hash).map_err(|_| Error::TooLong)?;
+    out.extend_from_slice(&outer_mac(&keys.secret, c, t))
+        .map_err(|_| Error::TooLong)?;
+    out.extend_from_slice(ct).map_err(|_| Error::TooLong)?;
+    Ok(out)
 }
 
 /// Depot side: true if the payload names this channel and its trailer
@@ -341,10 +373,77 @@ mod tests {
         let mut over = payload.clone();
         over.push(0).unwrap();
         assert_eq!(open(&keys, &over), Err(Error::BadLength));
+    }
 
-        let mut bad_mac = payload.clone();
-        bad_mac[1] ^= 0x01;
-        assert_eq!(open(&keys, &bad_mac), Err(Error::BadMac));
+    #[test]
+    fn open_accepts_the_canonical_form_and_restore_mac_rebuilds_the_packet() {
+        let keys = test_keys();
+        for len in [0usize, 24, 125] {
+            let genuine = seal(&keys, &record(len)).unwrap();
+            let mut canonical = genuine.clone();
+            crate::identity::canonicalize(&mut canonical);
+            assert_eq!(&canonical[1..3], &[0, 0]);
+
+            assert_eq!(&open(&keys, &canonical).unwrap()[..], &record(len)[..]);
+            assert!(admit(keys.channel_hash, &keys.depot, &canonical));
+            assert_eq!(restore_mac(&keys, &canonical).unwrap(), genuine);
+            assert_eq!(restore_mac(&keys, &genuine).unwrap(), genuine);
+            assert_eq!(
+                crate::identity::content_hash(&canonical),
+                crate::identity::content_hash(&genuine)
+            );
+        }
+    }
+
+    #[test]
+    fn open_accepts_any_mac_value() {
+        let keys = test_keys();
+        let genuine = seal(&keys, &record(24)).unwrap();
+        let real = [genuine[1], genuine[2]];
+        for mac in [
+            [0x00, 0x01],
+            [0x01, 0x00],
+            [0xff, 0xff],
+            [real[0] ^ 0x80, real[1]],
+        ] {
+            if mac == real {
+                continue;
+            }
+            let mut forged = genuine.clone();
+            forged[1..3].copy_from_slice(&mac);
+            assert_eq!(
+                &open(&keys, &forged).unwrap()[..],
+                &record(24)[..],
+                "{mac:02x?}"
+            );
+            // The depot cannot tell either, and the content is the same.
+            assert!(admit(keys.channel_hash, &keys.depot, &forged));
+            assert_eq!(restore_mac(&keys, &forged).unwrap(), genuine);
+        }
+    }
+
+    #[test]
+    fn a_canonical_copy_with_a_bad_trailer_is_refused() {
+        let keys = test_keys();
+        let mut canonical = seal(&keys, &record(24)).unwrap();
+        crate::identity::canonicalize(&mut canonical);
+        let last = canonical.len() - 1;
+        canonical[last] ^= 0x01;
+        assert_eq!(open(&keys, &canonical), Err(Error::BadTrailer));
+    }
+
+    #[test]
+    fn restore_mac_refuses_bad_shapes() {
+        let keys = test_keys();
+        let payload = seal(&keys, &record(24)).unwrap();
+        assert_eq!(restore_mac(&keys, &[]), Err(Error::Truncated));
+        assert_eq!(restore_mac(&keys, &payload[..2]), Err(Error::Truncated));
+        assert_eq!(restore_mac(&keys, &payload[..34]), Err(Error::BadLength));
+        let mut other = payload.clone();
+        other[0] ^= 0x01;
+        assert_eq!(restore_mac(&keys, &other), Err(Error::WrongChannel));
+        let long = [keys.channel_hash; 3 + 192];
+        assert_eq!(restore_mac(&keys, &long), Err(Error::BadLength));
     }
 
     #[test]
@@ -412,6 +511,26 @@ mod tests {
         assert_eq!(&sealed_125[..], &expected_125[..]);
         assert_eq!(&open(&keys, &expected_125).unwrap()[..], &record(125)[..]);
         assert!(admit(keys.channel_hash, &keys.depot, &expected_125));
+    }
+
+    // Expected values from tools/crosscheck/envelope.py.
+    #[test]
+    fn content_hash_of_a_sealed_payload_and_a_mac_variant() {
+        use crate::identity::{content_hash, packet_hash};
+        let keys = test_keys();
+        let payload = seal(&keys, &record(24)).unwrap();
+        let mut variant = payload.clone();
+        variant[1..3].copy_from_slice(&[0xff, 0xff]);
+        let mut canonical = payload.clone();
+        crate::identity::canonicalize(&mut canonical);
+
+        let h = |s: &str| crate::types::PacketHash(hex::<8>(s));
+        assert_eq!(packet_hash(0x06, &payload), h("61bd187dddc35c0b"));
+        assert_eq!(packet_hash(0x06, &variant), h("284def76ef8b35b1"));
+        assert_eq!(packet_hash(0x06, &canonical), h("983fff48305eb807"));
+        assert_eq!(content_hash(&payload), h("983fff48305eb807"));
+        assert_eq!(content_hash(&variant), h("983fff48305eb807"));
+        assert_eq!(content_hash(&payload).prefix().0, hex::<4>("983fff48"));
     }
 
     #[test]

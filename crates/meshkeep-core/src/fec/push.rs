@@ -3,8 +3,10 @@
 //! A batch is K stored packets of one channel, K at most 32, coded as one
 //! RFC 6330 object with T = 1 + the largest stored payload, Z = N = Al = 1
 //! and F = K T. Source symbol i is `length (1) || stored payload i || zero
-//! padding to T`. A listener that holds packet i already knows source symbol
-//! i.
+//! padding to T`. Stored payloads are in canonical form, the outer MAC field
+//! zeroed, and prefixes are content hashes (ADR 0032). A listener that holds
+//! packet i already knows source symbol i, whatever MAC bytes its copy has:
+//! both sides zero them.
 //!
 //! All RaptorQ goes through [`super::Encoder`] and [`super::Decoder`], the
 //! full object-level interface (ADR 0028).
@@ -13,10 +15,9 @@ use alloc::vec::Vec;
 
 use super::{Decoder, Encoder, Oti, Symbol};
 use crate::error::Error;
-use crate::identity::packet_hash;
+use crate::identity::{canonicalize, content_hash};
 use crate::link::batch::{MAX_K, MAX_T, MIN_T, check_k_t};
 use crate::link::{Batch, PushSymbol};
-use crate::raw::PT_GRP_DATA;
 use crate::types::Prefix;
 
 /// Longest stored payload in a batch: T at most 148, less the length byte.
@@ -37,16 +38,27 @@ fn oti(k: u8, t: u8) -> Result<Oti, Error> {
 }
 
 fn prefix_of(payload: &[u8]) -> Prefix {
-    packet_hash(PT_GRP_DATA, payload).prefix()
+    content_hash(payload).prefix()
 }
 
-/// Source symbol bytes: length, payload, zero padding to `t`.
+/// Source symbol bytes: length, payload in canonical form, zero padding to
+/// `t`.
 fn source_bytes(payload: &[u8], t: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(t);
     out.push(payload.len() as u8);
     out.extend_from_slice(payload);
     out.resize(t, 0);
+    canonicalize_symbol(&mut out);
     out
+}
+
+/// Zeroes the MAC field of the payload inside a source symbol, as its
+/// length byte gives it. Anything too short to have one is left alone.
+fn canonicalize_symbol(symbol: &mut [u8]) {
+    let len = usize::from(symbol.first().copied().unwrap_or(0));
+    if let Some(payload) = symbol.get_mut(1..1 + len) {
+        canonicalize(payload);
+    }
 }
 
 /// Encodes a batch of stored packets.
@@ -63,7 +75,9 @@ pub struct BatchEncoder {
 impl BatchEncoder {
     /// `stored_payloads` are the K stored packets in source order. K is 1 to
     /// 32 and each payload 1 to 147 bytes; anything else is
-    /// [`Error::Invalid`]. T is 1 + the longest payload.
+    /// [`Error::Invalid`]. T is 1 + the longest payload. A payload's MAC
+    /// field is zeroed in its source symbol, so the batch carries the
+    /// canonical form whatever is passed.
     ///
     /// Returns the encoder and the [`Batch`] to send as a link kind 6 packet.
     pub fn new(batch_id: u16, stored_payloads: &[&[u8]]) -> Result<(Self, Batch), Error> {
@@ -161,9 +175,10 @@ pub struct BatchDecoder {
 
 impl BatchDecoder {
     /// With the batch packet: pre-fills the source symbol of every prefix the
-    /// listener holds. `held` returns the stored payload for a prefix. A
-    /// payload whose hash does not start with the prefix, or that is too long
-    /// for T, is ignored. A batch with K or T out of range gives a decoder
+    /// listener holds. `held` returns the listener's copy for a prefix, with
+    /// any MAC bytes: its canonical form is used. A payload whose content
+    /// hash does not start with the prefix, or that is too long for T, is
+    /// ignored. A batch with K or T out of range gives a decoder
     /// that never decodes.
     pub fn with_batch(batch: &Batch, held: impl Fn(&Prefix) -> Option<Vec<u8>>) -> Self {
         let mut dec = Self::new(batch.batch_id, batch.k, batch.t);
@@ -212,7 +227,9 @@ impl BatchDecoder {
         if usize::from(esi) < self.sources.len() {
             let slot = &mut self.sources[usize::from(esi)];
             if slot.is_none() && usize::from(symbol[0]) < usize::from(self.t) {
-                *slot = Some(symbol.to_vec());
+                let mut sym = symbol.to_vec();
+                canonicalize_symbol(&mut sym);
+                *slot = Some(sym);
             }
         } else if self.repairs.len() < MAX_REPAIRS_KEPT && !self.repairs.iter().any(|r| r.0 == esi)
         {
@@ -254,9 +271,9 @@ impl BatchDecoder {
         (self.sources.len().saturating_sub(self.held_symbols())) as u8
     }
 
-    /// Tries to decode. Returns the stored payloads in source order once the
-    /// batch is recovered. With the batch packet, a payload whose hash does
-    /// not start with its prefix is dropped from the result, so the result can
+    /// Tries to decode. Returns the stored payloads, in canonical form, in
+    /// source order once the batch is recovered. With the batch packet, a
+    /// payload whose content hash does not start with its prefix is dropped from the result, so the result can
     /// be shorter than K and then no longer lines up with the prefixes.
     pub fn decode(&mut self) -> Option<Vec<Vec<u8>>> {
         if self.done.is_none() {
@@ -300,13 +317,14 @@ impl BatchDecoder {
             if len == 0 || len >= t {
                 continue;
             }
-            let payload = &sym[1..=len];
+            let mut payload = sym[1..=len].to_vec();
+            canonicalize(&mut payload);
             if let Some(prefixes) = &self.prefixes
-                && prefixes.get(i) != Some(&prefix_of(payload))
+                && prefixes.get(i) != Some(&prefix_of(&payload))
             {
                 continue;
             }
-            out.push(payload.to_vec());
+            out.push(payload);
         }
         Some(out)
     }
@@ -341,21 +359,21 @@ mod tests {
     // Expected values from tools/crosscheck/push.py: prefixes and link packets
     // from the wire format, repair symbols from the plain RFC 6330 encoder
     // in conformance/rfc6330/reference.
-    const PREFIXES: [&str; 3] = ["ad699698", "59d0b18b", "c1257a67"];
+    const PREFIXES: [&str; 3] = ["3dc88227", "8cfbe823", "a7b7d970"];
     const SOURCE: [&str; 3] = [
-        "2800070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11",
-        "1901080f161d242b323940474e555c636a71787f868d949ba2a9000000000000000000000000000000",
-        "21020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe200000000000000",
+        "28000000151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11",
+        "19010000161d242b323940474e555c636a71787f868d949ba2a9000000000000000000000000000000",
+        "21020000171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe200000000000000",
     ];
     const REPAIR: [&str; 3] = [
-        "f9f6ae62960280af9703dce8da0050addb0159b69206183793079843fdd90556acd2e7eef5fc030a11",
-        "f46715fc8eb5b543e5de3ab29f633795f4087a503f049761546f3b5789bf18ec7e3fb65d7d964aa181",
-        "9f4579f8703d8714f8b53746e33035196bb884796a27bc2fe2af5c14a9eef3086206f764cc5fe370d8",
+        "f9f60000960280af9703dce8da0050addb0159b69206183793079843fdd90556acd2e7eef5fc030a11",
+        "f46700008eb5b543e5de3ab29f633795f4087a503f049761546f3b5789bf18ec7e3fb65d7d964aa181",
+        "9f450000703d8714f8b53746e33035196bb884796a27bc2fe2af5c14a9eef3086206f764cc5fe370d8",
     ];
     const BATCH_PACKET: &str =
-        "6b1601020304341202010300ec4fa9f932b1616d0acc728f40f76b5b8969524c306102a9";
-    const SOURCE_PACKET: &str = "6b1701020304341202010100e1fad5dc280b1da62da769d2386c4943f45dda6c9cef2b02d58c2f2f5760db658f33c9cbe4971560a04e81";
-    const REPAIR_PACKET: &str = "6b170102030434120201030039d5037052b739792a8b80e9491b6ed6cf9b194b7b7338492ca36b9dffea8d0f311a6f9c2f217682a90a2d";
+        "6b1601020304341202010300ec4fa9f9a21075d2dfe72b272665c84c88a6546a2bbddeb1";
+    const SOURCE_PACKET: &str = "6b1701020304341202010100e1fad5dc20041da62da769d2386c4943f45dda6c9cef2b02d58c2f2f5760db658f33c9cbe4971560a04e81";
+    const REPAIR_PACKET: &str = "6b170102030434120201030039d50370fcd539792a8b80e9491b6ed6cf9b194b7b7338492ca36b9dffea8d0f311a6f9c2f217682a90a2d";
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len() / 2)
@@ -368,7 +386,19 @@ mod tests {
         MemberKeys::derive(&secret).link(DEPOT)
     }
 
-    /// The three payloads tools/crosscheck/push.py pins.
+    /// Each payload in canonical form: what a decoder returns.
+    fn canon(p: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        p.iter()
+            .map(|v| {
+                let mut c = v.clone();
+                canonicalize(&mut c);
+                c
+            })
+            .collect()
+    }
+
+    /// The three payloads tools/crosscheck/push.py pins, as heard: their MAC
+    /// fields are not zero.
     fn payloads() -> Vec<Vec<u8>> {
         [40usize, 25, 33]
             .iter()
@@ -465,7 +495,51 @@ mod tests {
         dec.add_symbol(1, &enc.source_symbol(1));
         assert_eq!(dec.missing_bitmap(), 0);
         assert_eq!(dec.needed(), 0);
-        assert_eq!(dec.decode(), Some(p));
+        assert_eq!(dec.decode(), Some(canon(&p)));
+    }
+
+    #[test]
+    fn a_listener_holding_copies_with_other_mac_bytes_decodes() {
+        let p = payloads();
+        let (mut enc, batch) = encoder(&canon(&p));
+        // The listener heard packets 0 and 2 with MAC bytes that are neither
+        // the depot's zeros nor what the sender sent.
+        let variant = |i: usize| {
+            let mut v = p[i].clone();
+            v[1] ^= 0x5a;
+            v[2] = 0xff;
+            v
+        };
+        let held = |prefix: &Prefix| {
+            let i = batch.prefixes.iter().position(|x| x == prefix).unwrap();
+            (i != 1).then(|| variant(i))
+        };
+        let mut dec = BatchDecoder::with_batch(&batch, held);
+        assert_eq!(dec.missing_bitmap(), 0b010);
+        for (esi, sym) in enc.repair_symbols(1) {
+            dec.add_symbol(esi, &sym);
+        }
+        assert_eq!(dec.decode(), Some(canon(&p)));
+    }
+
+    #[test]
+    fn source_symbols_are_canonical_whatever_the_encoder_is_given() {
+        let p = payloads();
+        let (a, ba) = encoder(&p);
+        let (b, bb) = encoder(&canon(&p));
+        assert_eq!(ba, bb);
+        for esi in 0..3 {
+            assert_eq!(a.source_symbol(esi), b.source_symbol(esi));
+            assert_eq!(&a.source_symbol(esi)[2..4], &[0, 0]);
+        }
+        // A source symbol heard with its MAC field flipped decodes the same.
+        let mut dec = BatchDecoder::with_batch(&ba, |_| None);
+        let mut flipped = a.source_symbol(0);
+        flipped[2] ^= 0x33;
+        dec.add_symbol(0, &flipped);
+        dec.add_symbol(1, &a.source_symbol(1));
+        dec.add_symbol(2, &a.source_symbol(2));
+        assert_eq!(dec.decode(), Some(canon(&p)));
     }
 
     #[test]
@@ -481,7 +555,7 @@ mod tests {
         for (esi, sym) in enc.repair_symbols(1) {
             dec.add_symbol(esi, &sym);
         }
-        assert_eq!(dec.decode(), Some(p));
+        assert_eq!(dec.decode(), Some(canon(&p)));
     }
 
     #[test]
@@ -496,14 +570,14 @@ mod tests {
         dec.add_symbol(repairs[0].0, &repairs[0].1);
         assert_eq!(dec.decode(), None);
         dec.add_symbol(repairs[3].0, &repairs[3].1);
-        assert_eq!(dec.decode(), Some(p.clone()));
+        assert_eq!(dec.decode(), Some(canon(&p)));
 
         // Repairs alone decode too.
         let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
         for (esi, sym) in &repairs[..3] {
             dec.add_symbol(*esi, sym);
         }
-        assert_eq!(dec.decode(), Some(p));
+        assert_eq!(dec.decode(), Some(canon(&p)));
     }
 
     #[test]
@@ -524,7 +598,7 @@ mod tests {
         for (esi, sym) in &repairs {
             dec.add_symbol(*esi, sym);
         }
-        assert_eq!(dec.decode(), Some(p));
+        assert_eq!(dec.decode(), Some(canon(&p)));
     }
 
     #[test]
@@ -576,7 +650,8 @@ mod tests {
         for esi in 0..3 {
             dec.add_symbol(esi, &enc.source_symbol(esi));
         }
-        assert_eq!(dec.decode(), Some(vec![p[0].clone(), p[2].clone()]));
+        let c = canon(&p);
+        assert_eq!(dec.decode(), Some(vec![c[0].clone(), c[2].clone()]));
 
         // A held payload that does not match its prefix is not trusted.
         let held = |prefix: &Prefix| (*prefix == batch.prefixes[1]).then(|| p[0].clone());
@@ -594,7 +669,8 @@ mod tests {
         dec.add_symbol(0, &forged);
         dec.add_symbol(1, &enc.source_symbol(1));
         dec.add_symbol(2, &enc.source_symbol(2));
-        assert_eq!(dec.decode(), Some(vec![p[1].clone(), p[2].clone()]));
+        let c = canon(&p);
+        assert_eq!(dec.decode(), Some(vec![c[1].clone(), c[2].clone()]));
     }
 
     #[test]

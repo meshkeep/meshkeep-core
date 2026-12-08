@@ -139,7 +139,7 @@ impl H {
             }
             if matches!(pkt.route, Route::Flood | Route::ScopedFlood { .. }) {
                 assert_eq!(rec[1], 0, "a flood carries attempt 0");
-                let h = packet_hash(PT_GRP_DATA, &pkt.payload).0;
+                let h = content_hash(&pkt.payload).0;
                 *self.floods.entry(h).or_default() += 1;
                 let hdr = RecordHeader::parse(&rec).unwrap();
                 let pieces = match record::open(&k, &rec).unwrap() {
@@ -289,7 +289,7 @@ impl Depot {
     /// Stores every channel packet in `out`, as if it heard each one.
     fn store(&mut self, out: &[OutboxOutput]) {
         for p in grp(out) {
-            let h = packet_hash(PT_GRP_DATA, &p.payload);
+            let h = content_hash(&p.payload);
             if !self.held.contains(&h) {
                 self.held.push(h);
             }
@@ -562,6 +562,76 @@ fn own_flood_echo_moves_to_sent() {
         states(&h.run_until(t + h.timers.check0)),
         vec![OutboxState::Waiting]
     );
+}
+
+#[test]
+fn an_echo_with_other_mac_bytes_moves_to_sent() {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    let mut e = echo(&floods(&out)[0]);
+    e.payload[1] ^= 0x5a;
+    assert_eq!(states(&h.heard(&e)), vec![OutboxState::Sent]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Sent));
+}
+
+/// The attack of meshkeep-core PR 25 against the real depot machine: a
+/// forged copy of the flood reaches the depot first, then the genuine one,
+/// then junk. The depot's announcement marks the message Stored, and that
+/// mark is true: the depot holds the content under the hash the sender
+/// computed.
+#[test]
+fn a_forged_copy_first_still_gives_a_true_stored() {
+    use crate::depot::store::{MemStore, Store};
+    use crate::depot::{Depot as Machine, DepotOutput};
+    use crate::keys::DepotChannelKeys;
+
+    let mut h = H::new(&[D1]);
+    let mut rng = Xorshift(0xfeed_0032);
+    let mut d = Machine::with_slot(
+        DepotChannelKeys::for_depot(&keys(), D1),
+        vec![],
+        MemStore::new(40, 4096).unwrap(),
+        0,
+    );
+    d.on_tick(0, &mut rng);
+    d.persist_done(0, true, &mut rng);
+    let epoch = d.epoch().unwrap();
+    h.confirm(D1, epoch);
+
+    let (id, out) = h.send("hello");
+    let genuine = floods(&out)[0].clone();
+    let mut forged = echo(&genuine);
+    forged.payload[1] ^= 0x5a;
+    forged.path = two_hop(0xee);
+    d.on_raw(S, &forged, &mut rng);
+    d.on_raw(S, &echo(&genuine), &mut rng);
+    for i in 0..20u8 {
+        let mut junk = echo(&genuine);
+        junk.payload[1..3].copy_from_slice(&[i, 0xa5]);
+        junk.path = two_hop(i);
+        d.on_raw(S, &junk, &mut rng);
+    }
+    assert_eq!(d.store().held(0), 1);
+
+    let mut stored = false;
+    for o in d.on_tick(30 * S, &mut rng) {
+        let DepotOutput::Transmit { raw, .. } = o else {
+            continue;
+        };
+        let raw = RawPacket::decode(&raw).unwrap();
+        if raw.path.hops() != 0 {
+            continue;
+        }
+        let ann = RawPacket {
+            path: empty_path(),
+            ..raw
+        };
+        stored |= states(&h.heard(&ann)).contains(&OutboxState::Stored(1));
+    }
+    assert!(stored);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    let want = content_hash(&genuine.payload);
+    assert!(d.store_mut().contains(0, &want).unwrap());
 }
 
 #[test]

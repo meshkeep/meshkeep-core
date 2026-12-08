@@ -6,6 +6,9 @@
 //! only a packet heard as `GRP_DATA` and made durable is queued as new. There
 //! is deliberately no other entry point that queues a prefix.
 //!
+//! Every depot announces on its own timers. There is no suppression by
+//! another depot's announcements: a depot cannot authenticate a peer.
+//!
 //! Encoding the announcement and its send counter belong to the depot machine,
 //! not here.
 //!
@@ -17,7 +20,7 @@
 use alloc::vec::Vec;
 
 use crate::time::Millis;
-use crate::types::{DepotId, Path, Prefix};
+use crate::types::{Path, Prefix};
 
 /// Prefixes in one announcement.
 pub const MAX_PREFIXES: usize = 16;
@@ -28,8 +31,6 @@ pub const MAX_PREFIXES: usize = 16;
 pub const MAX_QUEUED: usize = 256;
 /// Provisioned area paths kept.
 pub const MAX_PROVISIONED_AREAS: usize = 16;
-/// Lower-ID peers remembered.
-pub const MAX_PEERS: usize = 8;
 
 /// Announcer timers. Defaults are the spec's shared timers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,8 +41,6 @@ pub struct AnnounceTimers {
     pub ann_gap: Millis,
     /// `IDLE_ANN`: idle announcement interval.
     pub idle_ann: Millis,
-    /// How recent a lower-ID depot's zero-hop announcement must be to suppress ours.
-    pub peer_window: Millis,
 }
 
 impl Default for AnnounceTimers {
@@ -50,7 +49,6 @@ impl Default for AnnounceTimers {
             hold: 20_000,
             ann_gap: 60_000,
             idle_ann: 30 * 60_000,
-            peer_window: 10 * 60_000,
         }
     }
 }
@@ -77,30 +75,17 @@ struct Queued {
     due: Millis,
 }
 
-#[derive(Clone, Debug)]
-struct Peer {
-    id: DepotId,
-    at: Millis,
-    listed: heapless::Vec<Prefix, MAX_PREFIXES>,
-}
-
 /// The announcer for one channel.
 #[derive(Clone, Debug)]
 pub struct Announcer {
-    own_id: DepotId,
     timers: AnnounceTimers,
     /// Provisioned area paths; idle announcements go along these.
     areas: Vec<Path>,
     queue: Vec<Queued>,
-    peers: Vec<Peer>,
     hold_deadline: Option<Millis>,
     idle_at: Option<Millis>,
     seq: u64,
     dropped: u64,
-}
-
-fn id_value(id: DepotId) -> u32 {
-    u32::from_le_bytes(id.0)
 }
 
 fn covers(longer: &Path, shorter: &Path) -> bool {
@@ -125,18 +110,16 @@ fn merge(paths: Vec<Path>) -> Vec<Path> {
 
 impl Announcer {
     /// `area_paths` are the provisioned area paths.
-    pub fn new(own_id: DepotId, area_paths: Vec<Path>, timers: AnnounceTimers) -> Self {
+    pub fn new(area_paths: Vec<Path>, timers: AnnounceTimers) -> Self {
         let areas = area_paths
             .into_iter()
             .filter(|p| p.hops() > 0)
             .take(MAX_PROVISIONED_AREAS)
             .collect();
         Self {
-            own_id,
             timers,
             areas,
             queue: Vec::new(),
-            peers: Vec::new(),
             hold_deadline: None,
             idle_at: None,
             seq: 0,
@@ -185,45 +168,6 @@ impl Announcer {
         self.dropped
     }
 
-    /// A depot of the same channel announced. Only zero-hop announcements from
-    /// a lower ID count, for suppression.
-    pub fn on_peer_announce(
-        &mut self,
-        now: Millis,
-        peer: DepotId,
-        zero_hop: bool,
-        prefixes: &[Prefix],
-    ) {
-        self.arm_idle(now);
-        if !zero_hop || id_value(peer) >= id_value(self.own_id) {
-            return;
-        }
-        let mut listed = heapless::Vec::new();
-        for p in prefixes.iter().take(MAX_PREFIXES) {
-            let _ = listed.push(*p);
-        }
-        let entry = Peer {
-            id: peer,
-            at: now,
-            listed,
-        };
-        if let Some(e) = self.peers.iter_mut().find(|e| e.id == peer) {
-            *e = entry;
-            return;
-        }
-        if self.peers.len() >= MAX_PEERS
-            && let Some(i) = self
-                .peers
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.at)
-                .map(|(i, _)| i)
-        {
-            self.peers.remove(i);
-        }
-        self.peers.push(entry);
-    }
-
     /// Announcements due at `now`. `newest(n)` returns up to `n` newest held
     /// prefixes in arrival order, for idle announcements. Call once at start
     /// so the idle timer is armed, then at [`Self::next_deadline`].
@@ -233,8 +177,6 @@ impl Announcer {
         newest: impl Fn(usize) -> Vec<Prefix>,
     ) -> Vec<AnnouncePlan> {
         self.arm_idle(now);
-        self.peers
-            .retain(|p| now.saturating_sub(p.at) <= self.timers.peer_window);
 
         let hold_ripe = self.hold_deadline.is_some_and(|d| d <= now);
         let mut ripe: Vec<usize> = self
@@ -286,9 +228,7 @@ impl Announcer {
             };
             self.idle_at = Some(now.saturating_add(self.timers.idle_ann));
             let mut plans = Vec::new();
-            if !self.suppressed(now, &prefixes) {
-                plans.push(self.plan(now, None, &prefixes));
-            }
+            plans.push(self.plan(now, None, &prefixes));
             for a in merge(areas) {
                 plans.push(self.plan(now, Some(a), &prefixes));
             }
@@ -300,9 +240,6 @@ impl Announcer {
             let mut prefixes = heapless::Vec::new();
             for p in newest(MAX_PREFIXES).into_iter().take(MAX_PREFIXES) {
                 let _ = prefixes.push(p);
-            }
-            if self.suppressed(now, &prefixes) {
-                return Vec::new();
             }
             let mut plans = Vec::new();
             plans.push(self.plan(now, None, &prefixes));
@@ -338,21 +275,6 @@ impl Announcer {
         }
     }
 
-    /// A lower-ID depot announced zero-hop within the window, and it listed
-    /// every prefix we would announce. A peer lists at most 16 prefixes, so
-    /// "prefixes the other did not list" can only be judged on the prefixes
-    /// this announcement would carry, not on everything held.
-    fn suppressed(&self, now: Millis, prefixes: &[Prefix]) -> bool {
-        let fresh = |p: &&Peer| now.saturating_sub(p.at) <= self.timers.peer_window;
-        self.peers.iter().any(|p| fresh(&p))
-            && prefixes.iter().all(|x| {
-                self.peers
-                    .iter()
-                    .filter(fresh)
-                    .any(|p| p.listed.contains(x))
-            })
-    }
-
     fn plan(
         &self,
         now: Millis,
@@ -373,10 +295,6 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    const OWN: DepotId = DepotId([5, 0, 0, 0]);
-    const LOW: DepotId = DepotId([1, 0, 0, 0]);
-    const HIGH: DepotId = DepotId([9, 0, 0, 0]);
-
     fn p(n: u8) -> Prefix {
         Prefix([n, 0, 0, 0])
     }
@@ -390,7 +308,7 @@ mod tests {
     }
 
     fn ann(areas: Vec<Path>) -> Announcer {
-        Announcer::new(OWN, areas, AnnounceTimers::default())
+        Announcer::new(areas, AnnounceTimers::default())
     }
 
     fn vias(plans: &[AnnouncePlan]) -> Vec<Vec<u8>> {
@@ -470,52 +388,6 @@ mod tests {
     }
 
     #[test]
-    fn lower_peer_suppresses_idle_and_zero_hop() {
-        let mut a = ann(vec![path(&[7])]);
-        a.poll(0, none);
-        a.on_peer_announce(1_700_000, LOW, true, &[p(1)]);
-        // Idle suppressed, rearmed.
-        assert!(a.poll(1_800_000, |_| vec![p(1)]).is_empty());
-        // A new prefix the peer did not list: zero-hop goes out.
-        a.on_peer_announce(1_900_000, LOW, true, &[p(1)]);
-        a.on_stored(1_900_000, p(2), &path(&[4]));
-        let plans = a.poll(1_920_000, none);
-        assert_eq!(vias(&plans), vec![vec![], vec![4]]);
-        a.poll(1_980_000, none);
-        // A listed prefix only: zero-hop skipped, area still sent.
-        a.on_peer_announce(2_000_000, LOW, true, &[p(3)]);
-        a.on_stored(2_000_000, p(3), &path(&[4]));
-        let plans = a.poll(2_020_000, none);
-        assert_eq!(vias(&plans), vec![vec![4]]);
-    }
-
-    #[test]
-    fn peer_that_does_not_suppress() {
-        let mut a = ann(vec![]);
-        a.poll(0, none);
-        a.on_peer_announce(0, HIGH, true, &[]);
-        a.on_peer_announce(0, OWN, true, &[]);
-        a.on_peer_announce(0, LOW, false, &[]);
-        assert_eq!(a.poll(1_800_000, none).len(), 1);
-        // Heard zero-hop but older than 10 minutes.
-        a.on_peer_announce(1_800_000, LOW, true, &[]);
-        assert!(a.poll(3_600_000, none).len() == 1);
-    }
-
-    #[test]
-    fn id_compared_as_little_endian() {
-        // 0x00000100 vs 0x01000000 as LE: [0,1,0,0] is 256, [0,0,0,1] is 2^24.
-        let mut a = Announcer::new(DepotId([0, 0, 0, 1]), vec![], AnnounceTimers::default());
-        a.poll(0, none);
-        a.on_peer_announce(1_700_000, DepotId([0, 1, 0, 0]), true, &[]);
-        assert!(a.poll(1_800_000, none).is_empty());
-        let mut b = Announcer::new(DepotId([0, 1, 0, 0]), vec![], AnnounceTimers::default());
-        b.poll(0, none);
-        b.on_peer_announce(1_700_000, DepotId([0, 0, 0, 1]), true, &[]);
-        assert_eq!(b.poll(1_800_000, none).len(), 1);
-    }
-
-    #[test]
     fn idle_uses_provisioned_paths_only() {
         let mut a = ann(vec![path(&[7])]);
         a.on_stored(0, p(1), &path(&[1, 2]));
@@ -540,14 +412,12 @@ mod tests {
 
     #[test]
     fn bounded_memory() {
-        let mut a = Announcer::new(DepotId([0, 0, 1, 0]), vec![], AnnounceTimers::default());
+        let mut a = Announcer::new(vec![], AnnounceTimers::default());
         for i in 0..2000u32 {
             let n = i as u8;
             a.on_stored(0, Prefix([n, (i >> 8) as u8, 1, 0]), &path(&[n, 1]));
-            a.on_peer_announce(0, DepotId([n, (i >> 8) as u8, 0, 0]), true, &[]);
         }
         assert!(a.queue.len() <= MAX_QUEUED);
-        assert_eq!(a.peers.len(), MAX_PEERS);
     }
 
     #[test]

@@ -43,9 +43,9 @@ EXPECTED_PACKET = {
 }
 EXPECTED_SIZE = {"list": 31, "get": 39, "check": 47, "need": 35, "push": 37}
 EXPECTED_REPLAY = (
-    "6b15010203043412deadbeefa6cf6699501456b013f1ac96a96a4b345f0df91b89e8afa2f00f80a7a8d3a0be1a568839455cde3335d70f28f04e141343cdb5c606e77aa8e8bcc7ec05378e8bb8ed11122e12184c0381e97d1518385a81aaca401f2a008e0c152112adf21b30a91cd9c2c394cb096639d3b14f354e47ffe78415ad72fe91d83931433b392db775e17dc7827b4dc3af37c095e1bb5987b46275"
+    "6b15010203043412deadbeefa6ce6499501456b013f1ac96a96a4b345f0df91b89e8afa2f00f80a7a8d3a0be1a568839455cde3335d70f28f04e141343cdb5c606e77aa8e8bcc7ec05378e8bb8ed11122e12184c0381e97d1518385a81aaca401f2a008e0c152112adf21b30a91cd9c2c394cb096639d3b14f354e47ffe78415ad72fe91d83931433b392db775e17dc7827b4dc3af37c095e1bb5987b46275"
 )
-EXPECTED_REPLAY_PREFIX = "e10fdda5"
+EXPECTED_REPLAY_PREFIX = "a46569b5"
 
 
 def hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
@@ -189,14 +189,17 @@ if __name__ == "__main__":
             check(f"{name}_since_aligned", since % 16, 0)
         check(f"{name}_path_at_most_32", len(bodies[name][2]) <= 32, True)
 
-    # Replay: stored payload exactly as heard, no MAC, 12 + payload.
-    payload = bytes(range(147))
+    # Replay: stored payload in canonical form (MAC field zeroed), no MAC,
+    # 12 + payload.
+    payload = bytes([0, 0, 0]) + bytes(range(3, 147))
     replay = seal(secret, depot, epoch, 5, tag, 3, payload, with_mac=False)
     check("replay_packet", replay.hex(), EXPECTED_REPLAY)
     check("replay_size", len(replay), 12 + 147)
     check("replay_size_limit", len(replay), 159)
 
-    # The hash rule: SHA-256(0x06 || payload)[0..4] is what a get names.
+    # The hash rule: the content hash, SHA-256(0x06 || canonical form)[0..4],
+    # is what a get names. The payload is already canonical.
+    check("replay_canonical", payload[1:3], bytes(2))
     prefix = hashlib.sha256(bytes([0x06]) + payload).hexdigest()[:8]
     check("replay_prefix", prefix, EXPECTED_REPLAY_PREFIX)
 

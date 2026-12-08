@@ -27,6 +27,13 @@
 //! `fault`; while faulted every storage operation returns `StoreError::Stuck`
 //! until `recover` succeeds.
 //!
+//! Packets: each record's hash is the packet's content hash and its payload
+//! the canonical form, with the outer MAC field zeroed (ADR 0032). The
+//! store does not compute either; the depot machine passes both. Format
+//! version 1 carries these meanings. A log written when records held the
+//! MeshCore packet hash and the payload as heard must be wiped, not reused:
+//! its hashes would read as "not held" for packets still in it.
+//!
 //! Arrival indices start at 1 per channel and epoch, are assigned by `append`
 //! and are never lowered by eviction, so a channel's held indices are one
 //! contiguous run. `append` times are the depot's running time in
@@ -151,10 +158,11 @@ pub trait Store {
     fn reset_epoch(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError>;
     fn epoch(&self, slot: Slot) -> Option<StoreEpoch>;
 
-    /// `Ok(false)` is "not held"; `Err` is a failed read.
+    /// `Ok(false)` is "not held"; `Err` is a failed read. `hash` is a
+    /// content hash.
     fn contains(&mut self, slot: Slot, hash: &PacketHash) -> Result<bool, StoreError>;
-    /// Stores one packet and returns its arrival index; durable on `Ok`. May
-    /// evict the oldest segment, reported by `drain_evictions`. On `Err` the
+    /// Stores one packet, its content hash and canonical payload, and
+    /// returns its arrival index; durable on `Ok`. May evict the oldest segment, reported by `drain_evictions`. On `Err` the
     /// packet is not held.
     fn append(
         &mut self,
@@ -164,8 +172,8 @@ pub trait Store {
         path: &Path,
         now: Millis,
     ) -> Result<u32, StoreError>;
-    /// Copies the payload of the first held packet (arrival order) whose hash
-    /// starts with `prefix` into `buf` and returns its length. `Ok(None)` is
+    /// Copies the canonical payload of the first held packet (arrival order)
+    /// whose content hash starts with `prefix` into `buf` and returns its length. `Ok(None)` is
     /// "not held". A `buf` that is too small is `TooLong`.
     fn get_by_prefix(
         &mut self,
@@ -188,8 +196,8 @@ pub trait Store {
     fn held(&self, slot: Slot) -> u32;
     /// Arrival time of the channel's oldest held packet.
     fn oldest_arrival(&self, slot: Slot) -> Option<Millis>;
-    /// XOR of the first four hash bytes (little-endian) of every packet the
-    /// channel holds.
+    /// XOR of the first four content hash bytes (little-endian) of every
+    /// packet the channel holds.
     fn fingerprint(&self, slot: Slot) -> u32;
     /// True from the first eviction in the channel's epoch.
     fn is_full(&self, slot: Slot) -> bool;

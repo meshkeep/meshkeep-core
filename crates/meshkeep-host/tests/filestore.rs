@@ -1258,3 +1258,46 @@ fn a_new_log_resumes_from_the_highest_time_ceiling_found() {
     assert_eq!(rec, Recovery::Intact);
     assert_eq!(r.restart_point(), c + START_SKIP_S);
 }
+
+// -- content hash (ADR 0032) --------------------------------------------------
+
+/// The depot passes the content hash and the canonical form; a reopened log
+/// keeps both, and a copy of the packet with any MAC bytes names the same
+/// record.
+#[test]
+fn records_keep_the_content_hash_and_canonical_payload_across_a_reopen() {
+    use meshkeep_core::{ChannelSecret, MemberKeys, canonicalize, channel, content_hash};
+    let keys = MemberKeys::derive(&ChannelSecret([7; 16]));
+    let genuine = channel::seal(&keys, &[1; 40]).unwrap();
+    let mut canonical = genuine.clone();
+    canonicalize(&mut canonical);
+    let hash = content_hash(&genuine);
+
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.append(A, hash, &canonical, &p(), 1000).unwrap();
+    let (mut s, rec) = reopen(s);
+    assert_eq!(rec, Recovery::Intact);
+
+    let mut variant = genuine.clone();
+    variant[1] ^= 0x5a;
+    assert!(s.contains(A, &content_hash(&variant)).unwrap());
+    assert_eq!(
+        s.append(A, content_hash(&variant), &variant, &p(), 2000),
+        Err(StoreError::Duplicate)
+    );
+    assert_eq!(s.held(A), 1);
+    assert_eq!(
+        s.fingerprint(A),
+        u32::from_le_bytes(hash.0[..4].try_into().unwrap())
+    );
+
+    let mut buf = [0u8; 184];
+    let n = s
+        .get_by_prefix(A, &hash.prefix(), &mut buf)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], &canonical[..]);
+    assert_eq!(&channel::open(&keys, &buf[..n]).unwrap()[..], &[1u8; 40]);
+    assert_eq!(channel::restore_mac(&keys, &buf[..n]).unwrap(), genuine);
+}

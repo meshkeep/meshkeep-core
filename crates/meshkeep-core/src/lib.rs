@@ -33,7 +33,9 @@ pub mod types;
 pub mod view;
 
 pub use error::Error;
-pub use identity::{packet_hash, region_key, transport_code};
+pub use identity::{
+    canonicalize, content_hash, is_canonical, packet_hash, region_key, transport_code,
+};
 #[cfg(feature = "alloc")]
 pub use invite::{Invite, InviteUpdate, generate_region, validate_region};
 pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};

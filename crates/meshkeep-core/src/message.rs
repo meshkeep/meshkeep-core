@@ -14,9 +14,8 @@ use rand_core::RngCore;
 
 use crate::channel;
 use crate::error::Error;
-use crate::identity::packet_hash;
+use crate::identity::content_hash;
 use crate::keys::MemberKeys;
-use crate::raw::PT_GRP_DATA;
 use crate::record::{RecordHeader, set_attempt};
 use crate::types::{PacketHash, Prefix};
 
@@ -91,10 +90,12 @@ impl SenderStream {
     }
 }
 
-/// The `GRP_DATA` payload and packet hash of one attempt value of a record.
+/// The `GRP_DATA` payload and content hash of one attempt value of a record.
 ///
 /// Only the attempt byte differs between attempts, so the tag and body are
-/// the same and the hash is new.
+/// the same and the hash is new. The payload carries the real outer MAC; the
+/// hash is the [content hash](crate::identity::content_hash), which ignores
+/// it (wire format section 4).
 ///
 /// Errors: `BadLength` for a record under 24 bytes, `TooLong` over 125, and
 /// `Invalid` for an attempt over 15.
@@ -113,11 +114,11 @@ pub fn attempt(
     copy.extend_from_slice(record).map_err(|_| Error::TooLong)?;
     set_attempt(&mut copy, attempt);
     let payload = channel::seal(keys, &copy)?;
-    let hash = packet_hash(PT_GRP_DATA, &payload);
+    let hash = content_hash(&payload);
     Ok((payload, hash))
 }
 
-/// The packet hash prefixes of attempts 0 to 15, in attempt order. A member
+/// The content hash prefixes of attempts 0 to 15, in attempt order. A member
 /// holding a record ignores these in announcements.
 ///
 /// Errors as [`attempt`] for the record.
@@ -323,15 +324,15 @@ mod tests {
     const TAG: &str = "53c9644662cfb265";
     const ATTEMPT_0: (&str, &str) = (
         "be2a52a825952abc5abf6cd053817044af71bac8007652d88afcf699b2eba77e655576b7b012083afd1154b46650c3a0d9f9f172cd34f698b525189d33ed1f57821403",
-        "1a11afa072d94c7b",
+        "9afae5a424c4b055",
     );
     const ATTEMPT_1: (&str, &str) = (
         "be47e3a772fa056a78b3c9a96b9d92b963ede7c8007652d88afcf699b2eba77e655576b7b012083afd1154b46650c3a0d9f9f1f5c978179906089d29e1674c75dc79e3",
-        "2de31683f327ca48",
+        "c35f52c659eef250",
     );
     const ATTEMPT_15: (&str, &str) = (
         "be99b77c0f8b685a1d819f77d5ebfe8e67f141c8007652d88afcf699b2eba77e655576b7b012083afd1154b46650c3a0d9f9f123fbb23d6008bf7270ff5954a58101d3",
-        "64796f7c4d4ce66a",
+        "d4b4a8a2156beca2",
     );
 
     #[test]

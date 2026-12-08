@@ -99,8 +99,8 @@ impl LinkKind {
     }
 
     /// True for kinds that carry a MAC. Replays and push symbols carry none:
-    /// their content is checked by the packet hash it must match, then by the
-    /// outer MAC and inner tag.
+    /// their content is checked by the content hash it must match, then by
+    /// the trailer and inner tag.
     pub fn has_mac(self) -> bool {
         !matches!(self, Self::Replay | Self::PushSymbol)
     }
@@ -469,7 +469,7 @@ mod tests {
         let keys = link_keys();
         let payload: heapless::Vec<u8, 147> = (0..147u16).map(|i| i as u8).collect();
         let sealed = seal(&keys, &header(LinkKind::Replay), 5, &payload, false, 0).unwrap();
-        // Body is the stored payload, exactly as heard.
+        // Body is the stored payload; no link MAC follows it.
         assert_eq!(sealed.len(), HEADER_LEN + 147);
         assert_eq!(&sealed[..12], &hex::<12>("6b1501020304341207000000"));
 

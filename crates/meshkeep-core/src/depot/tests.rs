@@ -9,6 +9,7 @@ use rand_core::RngCore;
 
 use super::store::{Dropped, Fault, MemStore, Raised, Recovery, START_SKIP_S, Store, StoreError};
 use super::*;
+use crate::identity::canonicalize;
 use crate::invite::{Invite, InviteUpdate};
 use crate::keys::{ChannelSecret, MemberKeys};
 use crate::link::{open_replay, peek};
@@ -95,7 +96,22 @@ fn grp_with(m: &MemberKeys, n: u8, arrival: &Path) -> RawPacket {
 }
 
 fn hash_of(raw: &RawPacket) -> PacketHash {
-    packet_hash(PT_GRP_DATA, &raw.payload)
+    content_hash(&raw.payload)
+}
+
+/// The canonical form of a packet's payload: what a depot stores.
+fn canonical_of(raw: &RawPacket) -> heapless::Vec<u8, 184> {
+    let mut c = raw.payload.clone();
+    canonicalize(&mut c);
+    c
+}
+
+/// A copy of `raw` with other outer MAC bytes, heard along `arrival`.
+fn with_mac(raw: &RawPacket, mac: [u8; 2], arrival: &Path) -> RawPacket {
+    let mut copy = raw.clone();
+    copy.payload[1..3].copy_from_slice(&mac);
+    copy.path = arrival.clone();
+    copy
 }
 
 /// Running time in seconds at local `now` for a depot started at local 0
@@ -359,6 +375,158 @@ fn bad_trailer_wrong_channel_and_held_hash_are_ignored() {
     assert_eq!(d.store().newest_index(0), 1);
 }
 
+// ----- content hash (ADR 0032, the attack in meshkeep-core PR 25) -----
+
+/// Every transmission a depot makes over two hours: (priority, via, payload
+/// kind and the prefixes of an announcement).
+fn announcements_over<S: Store>(
+    d: &mut Depot<S>,
+    rng: &mut Xorshift,
+    from: Millis,
+) -> Vec<(Vec<u8>, Vec<Prefix>)> {
+    txs(&advance(d, rng, from, from + 2 * HOUR))
+        .into_iter()
+        .map(|(p, raw)| {
+            assert_eq!(p, Priority::Announce);
+            let (_, a) = open_announce(&raw);
+            (raw.path.bytes().to_vec(), a.prefixes.to_vec())
+        })
+        .collect()
+}
+
+/// 50 MAC values other than the genuine one, the canonical zero among them.
+fn junk_macs(genuine: [u8; 2]) -> Vec<[u8; 2]> {
+    (0u16..)
+        .map(|i| (i.wrapping_mul(0x9e37)).to_le_bytes())
+        .filter(|m| *m != genuine)
+        .take(50)
+        .collect()
+}
+
+#[test]
+fn a_forged_mac_first_then_the_genuine_then_junk_is_one_record() {
+    let mut rng = rng();
+    let genuine = grp(1, &path(&[0x01, 0x01]));
+    let real_mac = [genuine.payload[1], genuine.payload[2]];
+    let forged_path = path(&[0xee, 0xe1, 0xee, 0xe2]);
+    let forged_mac = [real_mac[0] ^ 0x5a, real_mac[1]];
+
+    // Control: only the genuine packet, heard first along the forged path.
+    let mut control = running(mem(), &mut rng);
+    control.on_raw(S, &with_mac(&genuine, real_mac, &forged_path), &mut rng);
+    let want = announcements_over(&mut control, &mut rng, S);
+
+    // Attack: a forged copy first, then the genuine one, then 50 junk
+    // copies with forged two-hop paths.
+    let mut d = running(mem(), &mut rng);
+    let first = with_mac(&genuine, forged_mac, &forged_path);
+    // Members accept it too: its trailer verifies and it is the same content.
+    assert_eq!(
+        &channel::open(&member(), &first.payload).unwrap()[..],
+        &[1u8; 20]
+    );
+    d.on_raw(S, &first, &mut rng);
+    d.on_raw(S, &genuine, &mut rng);
+    for (i, mac) in junk_macs(real_mac).into_iter().enumerate() {
+        let p = path(&[0xd0, i as u8, 0xd1, i as u8]);
+        d.on_raw(S + i as Millis, &with_mac(&genuine, mac, &p), &mut rng);
+    }
+
+    // One record, under the genuine packet's content hash, in canonical
+    // form: the same record the genuine packet alone leaves.
+    assert_eq!(d.store().held(0), 1);
+    assert_eq!(d.store().newest_index(0), 1);
+    assert_eq!(d.store().fingerprint(0), control.store().fingerprint(0));
+    let attempt_hash = content_hash(&genuine.payload);
+    let mut buf = [0u8; 184];
+    let n = d
+        .store_mut()
+        .get_by_prefix(0, &attempt_hash.prefix(), &mut buf)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], &canonical_of(&genuine)[..]);
+
+    // Announcements are exactly those the genuine packet alone causes, and
+    // name the prefix the sender computed: its Stored mark is true.
+    let got = announcements_over(&mut d, &mut rng, S + 50);
+    assert_eq!(got, want);
+    assert!(
+        got.iter()
+            .any(|(_, prefixes)| prefixes == &[attempt_hash.prefix()])
+    );
+
+    // A member fetching it gets the content back, decrypts it, and can
+    // rebuild the genuine MeshCore packet.
+    let epoch = d.epoch().unwrap();
+    let prefixes = heapless::Vec::from_slice(&[attempt_hash.prefix()]).unwrap();
+    let now = S + 2 * HOUR + MIN;
+    let r = request(9, stamp(now), epoch, Op::Get { prefixes }, &path(&[1, 2]));
+    let t = txs(&d.on_raw(now, &r, &mut rng));
+    let replay = t
+        .iter()
+        .find(|(_, raw)| kind(raw) == LinkKind::Replay)
+        .unwrap();
+    let body = open_replay(&keys().link, &replay.1.payload, &[attempt_hash.prefix()]).unwrap();
+    assert_eq!(&channel::open(&member(), &body).unwrap()[..], &[1u8; 20]);
+    assert_eq!(
+        channel::restore_mac(&member(), &body).unwrap(),
+        genuine.payload
+    );
+}
+
+#[test]
+fn junk_copies_of_a_held_packet_add_nothing_and_announce_nothing() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let genuine = grp(1, &Path::empty(2));
+    d.on_raw(S, &genuine, &mut rng);
+    // Past both rounds of the genuine packet's announcements.
+    advance(&mut d, &mut rng, S, 5 * MIN);
+    let send = d.send_counter();
+    let real_mac = [genuine.payload[1], genuine.payload[2]];
+    for (i, mac) in junk_macs(real_mac).into_iter().enumerate() {
+        let p = path(&[0xd0, i as u8, 0xd1, i as u8]);
+        let out = d.on_raw(
+            5 * MIN + i as Millis,
+            &with_mac(&genuine, mac, &p),
+            &mut rng,
+        );
+        assert!(out.is_empty());
+    }
+    assert_eq!(d.store().held(0), 1);
+    // Nothing new until the idle announcement, 30 minutes after the last.
+    assert!(txs(&advance(&mut d, &mut rng, 5 * MIN, 20 * MIN)).is_empty());
+    assert_eq!(d.send_counter(), send);
+}
+
+#[test]
+fn a_pending_epoch_saved_during_a_fault_is_applied_after_a_new_log() {
+    let mut rng = rng();
+    let mut store = mem();
+    // A write fault before start: the new epoch cannot reach the log once
+    // its record is durable.
+    store.set_fail_writes(true);
+    assert!(store.raise_ceilings(true, None).is_err());
+    assert!(store.fault().is_some());
+    let mut d = Depot::with_slot(keys(), vec![], store, 0);
+    assert!(d.on_tick(0, &mut rng).contains(&DepotOutput::Persist));
+    d.persist_done(0, true, &mut rng);
+    assert_eq!(d.epoch(), None);
+    assert_eq!(d.state(), DepotState::Stuck);
+    // Recovery then finds the log lost and makes a new one.
+    d.store_mut().set_fail_writes(false);
+    d.store_mut().lose_log();
+    advance(&mut d, &mut rng, S, 2 * HOUR);
+    assert!(
+        d.epoch().is_some(),
+        "still without an epoch after a new log"
+    );
+    assert_eq!(d.state(), DepotState::Running);
+    assert!(d.next_deadline().is_some());
+    d.on_raw(2 * HOUR, &grp(1, &Path::empty(2)), &mut rng);
+    assert_eq!(d.store().held(0), 1);
+}
+
 #[test]
 fn full_evicts_and_a_write_failure_is_stuck_answering_checks_with_code_3() {
     let mut rng = rng();
@@ -475,7 +643,7 @@ fn list_get_and_check_along_the_reverse_path() {
     assert_eq!(kind(&t[1].1), LinkKind::Replay);
     assert_eq!(t[1].1.path.bytes(), &back);
     let payload = open_replay(&keys().link, &t[1].1.payload, &[want[1]]).unwrap();
-    assert_eq!(&payload[..], &pkts[1].payload[..]);
+    assert_eq!(payload, canonical_of(&pkts[1]));
 
     // Check: bitmap of the hashes held.
     let hashes =
@@ -1025,7 +1193,7 @@ fn a_replay_that_cannot_fit_is_reported_held_in_the_status() {
     let (_, s) = open_status(&t[0].1);
     assert_eq!((s.code, s.n, s.bitmap), (StatusCode::Done, 2, 0b11));
     let p = open_replay(&keys().link, &t[1].1.payload, &[hash_of(&small).prefix()]).unwrap();
-    assert_eq!(&p[..], &small.payload[..]);
+    assert_eq!(p, canonical_of(&small));
 }
 
 #[cfg(feature = "raptorq")]
@@ -1239,7 +1407,7 @@ fn push_sends_a_batch_then_symbols_and_needs_get_at_most_3_rounds() {
         dec.add_symbol(sym.esi, &sym.symbol);
     }
     let out = dec.decode().unwrap();
-    assert!(out.iter().any(|p| p[..] == pkts[1].payload[..]));
+    assert!(out.iter().any(|p| p[..] == canonical_of(&pkts[1])[..]));
 
     // A need with a missing bitmap gets exactly those source symbols.
     let need = |tag, missing| {

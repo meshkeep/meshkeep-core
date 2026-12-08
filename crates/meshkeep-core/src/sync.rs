@@ -51,7 +51,7 @@ use rand_core::RngCore;
 
 use crate::channel;
 use crate::error::Error;
-use crate::identity::packet_hash;
+use crate::identity::{canonicalize, content_hash};
 use crate::keys::{LinkKeys, MemberKeys};
 use crate::link::request::{MAX_GET_PREFIXES, MAX_LIST_ENTRIES, MAX_REPLY_PATH, SINCE_ALIGN};
 use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};
@@ -200,7 +200,8 @@ pub enum SyncInput<'a> {
     RawHeard { raw: &'a RawPacket },
     /// The companion connected or rebooted.
     CompanionConnected,
-    /// The member holds this packet (from anywhere the host knows of).
+    /// The member holds this packet (from anywhere the host knows of),
+    /// named by its content hash.
     PacketHeld { hash: PacketHash },
     /// A sequence gap within 32 in a stream.
     SequenceGap { stream: ([u8; 4], u16) },
@@ -1145,15 +1146,15 @@ impl MemberSync {
         true
     }
 
-    /// Opens a channel packet payload: outer MAC, trailer, then inner tag (a
-    /// record of an unknown version, whose tag cannot be checked, still
-    /// passes on its outer MAC and trailer). Returns its packet hash and the
+    /// Opens a channel packet payload: trailer, then inner tag (a record of
+    /// an unknown version, whose tag cannot be checked, still passes on its
+    /// trailer). The outer MAC is not a test: any copy is the same packet. Returns its content hash prefix and the content hash
     /// prefixes of all 16 attempts, or `None` if it is not ours.
     fn verify_payload(&self, payload: &[u8]) -> Option<(Prefix, [Prefix; 16])> {
         let rec = channel::open(&self.keys, payload).ok()?;
         record::open(&self.keys, &rec).ok()?;
         let attempts = attempt_prefixes(&self.keys, &rec).ok()?;
-        Some((packet_hash(PT_GRP_DATA, payload).prefix(), attempts))
+        Some((content_hash(payload).prefix(), attempts))
     }
 
     /// A verified payload is held: note it and every attempt of it.
@@ -1170,7 +1171,11 @@ impl MemberSync {
             if self.cache.len() >= PAYLOAD_CACHE {
                 self.cache.pop_front();
             }
-            self.cache.push_back(payload.iter().copied().collect());
+            // Push source symbols are built from the canonical form, so a
+            // copy heard with its MAC feeds the decoder the same bytes.
+            let mut canonical: heapless::Vec<u8, 184> = payload.iter().copied().collect();
+            canonicalize(&mut canonical);
+            self.cache.push_back(canonical);
         }
         #[cfg(not(feature = "raptorq"))]
         let _ = payload;
@@ -1692,7 +1697,7 @@ impl MemberSync {
         let decoder = BatchDecoder::with_batch(batch, |pre| {
             cache
                 .iter()
-                .find(|c| packet_hash(PT_GRP_DATA, c).prefix() == *pre)
+                .find(|c| content_hash(c).prefix() == *pre)
                 .map(|c| c.to_vec())
         });
         self.phase = Phase::Pushing;
