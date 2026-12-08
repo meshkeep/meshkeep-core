@@ -4,7 +4,7 @@
 //! some prefixes, whether it holds some packet hashes, more symbols of a push
 //! batch, or an area push. The clear header carries the depot, the epoch the
 //! member believes current and a fresh random tag; the body carries the
-//! highest send counter the member has seen, the reply path, and the op.
+//! largest depot time the member has learned, the reply path, and the op.
 //!
 //! The reply path is the path this request is sent along, member to depot;
 //! the depot reverses it to answer. Its byte length is the path length
@@ -40,13 +40,13 @@ const OP_CHECK: u8 = 3;
 const OP_NEED: u8 = 4;
 const OP_PUSH: u8 = 5;
 
-/// Seen counter bytes, before the reply path length byte.
-const SEEN: usize = 4;
+/// Depot time bytes, before the reply path length byte.
+const TIME: usize = 4;
 
-/// Longest request body: seen counter, path_len, a 32-byte path, the op and
+/// Longest request body: depot time, path_len, a 32-byte path, the op and
 /// the largest arguments (a get with 16 prefixes or a check with eight
 /// hashes), 103 bytes.
-pub const MAX_BODY: usize = SEEN + 1 + MAX_REPLY_PATH + 1 + 1 + 8 * MAX_CHECK_HASHES;
+pub const MAX_BODY: usize = TIME + 1 + MAX_REPLY_PATH + 1 + 1 + 8 * MAX_CHECK_HASHES;
 
 /// A request travels along its reply path, member to depot, so along 32 bytes
 /// it must fit 172 - 32: header (12), body and MAC (8) come to at most 140.
@@ -223,8 +223,9 @@ impl Op {
 pub struct Request {
     /// The request tag: fresh random bytes, carried as N. Replies name it.
     pub tag: [u8; 4],
-    /// The highest send counter the member has seen from (depot, epoch).
-    pub seen_counter: u32,
+    /// The largest depot time, in seconds, the member has learned from the
+    /// depot; 0 if none (wire format, Request freshness).
+    pub depot_time: u32,
     /// The path this request is sent along, member to depot. The depot
     /// reverses it to answer.
     pub reply_path: Path,
@@ -232,7 +233,7 @@ pub struct Request {
 }
 
 impl Request {
-    /// `seen_counter (4) || reply path_len (1) || reply path (R) || op (1) ||
+    /// `depot_time (4) || reply path_len (1) || reply path (R) || op (1) ||
     /// arguments`, little-endian except the path bytes.
     ///
     /// A reply path over 32 bytes is [`Error::TooLong`].
@@ -242,7 +243,7 @@ impl Request {
         }
         let op = self.op.encode_body()?;
         let mut out = Vec::new();
-        out.extend_from_slice(&self.seen_counter.to_le_bytes())
+        out.extend_from_slice(&self.depot_time.to_le_bytes())
             .unwrap();
         out.push(self.reply_path.path_len_byte()).unwrap();
         out.extend_from_slice(self.reply_path.bytes()).unwrap();
@@ -256,18 +257,18 @@ impl Request {
     /// A reply path over 32 bytes, a malformed path and any length that does
     /// not match the op and its count are errors.
     pub fn decode_body(tag: [u8; 4], body: &[u8]) -> Result<Self, Error> {
-        if body.len() < SEEN + 1 {
+        if body.len() < TIME + 1 {
             return Err(Error::Truncated);
         }
-        let seen_counter = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let depot_time = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
 
-        let path_len = body[SEEN];
+        let path_len = body[TIME];
         let hash_size = ((path_len >> 6) + 1) as usize;
         if hash_size == 4 {
             return Err(Error::Invalid("path hash size 4"));
         }
         let path_bytes = (path_len & 0x3f) as usize * hash_size;
-        let path_at = SEEN + 1;
+        let path_at = TIME + 1;
         if body.len() < path_at + path_bytes + 1 {
             return Err(Error::Truncated);
         }
@@ -279,7 +280,7 @@ impl Request {
         let op = Op::decode_body(&body[path_at + path_bytes..])?;
         Ok(Self {
             tag,
-            seen_counter,
+            depot_time,
             reply_path,
             op,
         })
@@ -359,10 +360,10 @@ mod tests {
         crate::keys::MemberKeys::derive(&ChannelSecret(TEST_SECRET)).link(TEST_DEPOT)
     }
 
-    fn make_request(seen_counter: u32, path_len: u8, path: &[u8], op: Op) -> Request {
+    fn make_request(depot_time: u32, path_len: u8, path: &[u8], op: Op) -> Request {
         Request {
             tag: TEST_TAG,
-            seen_counter,
+            depot_time,
             reply_path: Path::from_wire(path_len, path).unwrap(),
             op,
         }
@@ -531,7 +532,7 @@ mod tests {
         // R is the reply path length in bytes.
         for (path_len, path_bytes) in [(0x40u8, 0usize), (0x42, 4), (0x50, 32)] {
             let path: heapless::Vec<u8, 64> = (0..path_bytes).map(|i| i as u8).collect();
-            let seen = 0u32;
+            let time = 0u32;
             let cases = [
                 (
                     Op::List {
@@ -576,7 +577,7 @@ mod tests {
                 ),
             ];
             for (op, expected) in cases {
-                let request = make_request(seen, path_len, &path, op.clone());
+                let request = make_request(time, path_len, &path, op.clone());
                 let sealed = request.seal(&keys(), TEST_DEPOT, TEST_EPOCH).unwrap();
                 assert_eq!(sealed.len(), expected, "{op:?}");
             }
@@ -778,7 +779,7 @@ mod tests {
             },
         );
         let mut body = request.encode_body().unwrap();
-        // The since field follows seen (4), path_len (1) and op (1).
+        // The since field follows depot time (4), path_len (1) and op (1).
         body[6] = 0x21;
         assert_eq!(
             Request::decode_body(TEST_TAG, &body),
@@ -903,7 +904,7 @@ mod tests {
     fn open_refuses_other_link_kinds() {
         let keys = keys();
         let status = Status {
-            send_counter: 1,
+            depot_time: 1,
             code: StatusCode::Done,
             n: 0,
             bitmap: 0,

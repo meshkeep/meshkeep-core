@@ -76,6 +76,9 @@ const RECORD_VERSION: u8 = 1;
 const SNAPSHOT_VERSION: u8 = 1;
 /// Oldest held age is in 10-minute units.
 const AGE_UNIT_S: u64 = 600;
+/// A depot time learned longer ago than this, by the local clock, is not
+/// used: requests are stamped 0 (wire format, Request freshness).
+const DEPOT_TIME_TTL: Millis = 2 * 3_600_000;
 /// Inner record version and kinds (wire format section 3).
 const INNER_VERSION: u8 = 1;
 const KIND_TEXT: u8 = 1;
@@ -403,8 +406,12 @@ struct DepotState {
     id: DepotId,
     /// Confirmed epochs, current last.
     epochs: heapless::Vec<StoreEpoch, MAX_EPOCHS>,
-    /// Highest send counter seen from (depot, current epoch).
+    /// Send counter of the last announcement accepted from (depot, current
+    /// epoch).
     seen: Option<u32>,
+    /// The largest depot time learned from (depot, current epoch), and when
+    /// it was learned, by the local clock. RAM only.
+    time: Option<(u32, Millis)>,
     faulty: bool,
     release_at: Option<Millis>,
 }
@@ -415,6 +422,7 @@ impl DepotState {
             id,
             epochs: heapless::Vec::new(),
             seen: None,
+            time: None,
             faulty: false,
             release_at: None,
         }
@@ -422,6 +430,26 @@ impl DepotState {
 
     fn current(&self) -> Option<StoreEpoch> {
         self.epochs.last().copied()
+    }
+
+    /// Keeps the larger of the value held and `t`. `refresh` also restarts
+    /// the value's age when `t` equals it: a status answering our own fresh
+    /// tag is current, a replayed announcement may not be.
+    fn learn_time(&mut self, now: Millis, t: u32, refresh: bool) {
+        match self.time {
+            Some((v, _)) if t < v || (t == v && !refresh) => {}
+            _ => self.time = Some((t, now)),
+        }
+    }
+
+    /// What to stamp a request with: exactly the value held, never
+    /// extrapolated, or 0 if there is none or it was learned over 2 hours
+    /// ago.
+    fn stamp(&self, now: Millis) -> u32 {
+        match self.time {
+            Some((v, at)) if now.saturating_sub(at) <= DEPOT_TIME_TTL => v,
+            _ => 0,
+        }
     }
 }
 
@@ -961,7 +989,14 @@ impl Outbox {
             return;
         };
         let ds = &mut self.depots[di];
-        if ds.current() != Some(epoch) || ds.seen.is_some_and(|s| counter <= s) {
+        if ds.current() != Some(epoch) {
+            return;
+        }
+        // Depot time counts from any announcement in the current confirmed
+        // epoch whose MAC verifies, replayed or not: only the larger value
+        // is kept.
+        ds.learn_time(now, ann.depot_time, false);
+        if ds.seen.is_some_and(|s| counter <= s) {
             return;
         }
         ds.seen = Some(counter);
@@ -1091,11 +1126,7 @@ impl Outbox {
             return;
         };
         if self.depots[di].current() == Some(hdr.epoch) {
-            let ds = &mut self.depots[di];
-            ds.seen = Some(
-                ds.seen
-                    .map_or(status.send_counter, |s| s.max(status.send_counter)),
-            );
+            self.depots[di].learn_time(now, status.depot_time, true);
         }
 
         match status.code {
@@ -1108,7 +1139,8 @@ impl Outbox {
                     }
                     // A MACed answer to a fresh tag names a new epoch.
                     self.apply_epoch(now, depot, hdr.epoch, out);
-                    self.depots[di].seen = Some(status.send_counter);
+                    // A new log may restart lower: take the reply's time.
+                    self.depots[di].time = Some((status.depot_time, now));
                     if let Purpose::Custody(id) = check.purpose
                         && let Some(i) = self.index(&id)
                         && self.messages[i].phase == Phase::Checking
@@ -1117,7 +1149,6 @@ impl Outbox {
                     }
                     return;
                 }
-                self.depots[di].seen = Some(status.send_counter);
                 if check.refreshed {
                     self.custody_backoff(now, &check, rng);
                 } else {
@@ -1716,13 +1747,12 @@ impl Outbox {
         }
         let mut tag = [0u8; 4];
         rng.fill_bytes(&mut tag);
-        let seen = self
+        let stamp = self
             .depot_index(depot)
-            .and_then(|di| self.depots[di].seen)
-            .unwrap_or(0);
+            .map_or(0, |di| self.depots[di].stamp(now));
         let req = Request {
             tag,
-            seen_counter: seen,
+            depot_time: stamp,
             reply_path: path.clone(),
             op: Op::Check { hashes },
         };
@@ -1810,6 +1840,7 @@ impl Outbox {
         }
         let _ = ds.epochs.push(epoch);
         ds.seen = None;
+        ds.time = None;
         ds.faulty = false;
         ds.release_at = None;
         self.drop_checks_to(now, depot);
@@ -2094,6 +2125,8 @@ impl Outbox {
                 put_u16(&mut w, e.0);
             }
             put_opt_u32(&mut w, d.seen);
+            put_opt_u32(&mut w, d.time.map(|t| t.0));
+            put_opt_u64(&mut w, d.time.map(|t| t.1));
             w.push(u8::from(d.faulty));
             put_opt_u64(&mut w, d.release_at);
         }
@@ -2170,6 +2203,9 @@ impl Outbox {
                     .map_err(|_| Error::Invalid("epochs"))?;
             }
             d.seen = r.opt_u32()?;
+            let value = r.opt_u32()?;
+            let at = r.opt_u64()?;
+            d.time = value.zip(at);
             d.faulty = r.u8()? != 0;
             d.release_at = r.opt_u64()?;
             ob.depots.push(d).map_err(|_| Error::Invalid("depots"))?;

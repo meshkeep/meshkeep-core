@@ -107,9 +107,9 @@ def seal(
     return packet
 
 
-def request_body(seen: int, path_len: int, path: bytes, op: int, args: bytes) -> bytes:
-    """Seen counter, reply path_len, reply path, op and arguments."""
-    return seen.to_bytes(4, "little") + bytes([path_len]) + path + bytes([op]) + args
+def request_body(depot_time: int, path_len: int, path: bytes, op: int, args: bytes) -> bytes:
+    """Depot time, reply path_len, reply path, op and arguments."""
+    return depot_time.to_bytes(4, "little") + bytes([path_len]) + path + bytes([op]) + args
 
 
 def check(name: str, got, expected) -> None:
@@ -166,8 +166,8 @@ if __name__ == "__main__":
     }
 
     # Bodies and packets as the Rust tests assert them.
-    for name, (seen, path_len, path, op, args) in bodies.items():
-        body = request_body(seen, path_len, path, op, args)
+    for name, (depot_time, path_len, path, op, args) in bodies.items():
+        body = request_body(depot_time, path_len, path, op, args)
         packet = seal(secret, depot, epoch, 2, tag, 0, body)
         check(f"{name}_body", body.hex(), EXPECTED_BODY[name])
         check(f"{name}_packet", packet.hex(), EXPECTED_PACKET[name])

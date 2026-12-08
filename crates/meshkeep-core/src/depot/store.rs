@@ -8,9 +8,17 @@
 //! `drain_evictions`, so announcements, fingerprints and the `FULL` state stay
 //! correct. A flash or file backend implements the same trait.
 //!
-//! Durability: `append` and `raise_send_ceiling` return `Ok` only once the
+//! Durability: `append` and the ceiling raises return `Ok` only once the
 //! record is durable, so a prefix is never queued for an append that may be
 //! lost. There is no separate flush.
+//!
+//! Running time: the store keeps one durable time ceiling per depot, raised
+//! by `TIME_RESERVE_S` as two checkpoints (shared with a send ceiling raise
+//! due at the same time). A start resumes at the restart point, the highest
+//! ceiling found plus `START_SKIP_S`; until the start's raise is durable the
+//! ceiling is below it and no time may be reported. `append` raises the time
+//! ceiling itself when its `now` has reached it, so the start's raise is the
+//! first write of a start whichever comes first. See `depot::clock`.
 //!
 //! Reads return `Result<Option<_>, StoreError>`: `Ok(None)` is "not held",
 //! `Err` is a failed read and must never be answered as "not held". A read
@@ -21,14 +29,17 @@
 //!
 //! Arrival indices start at 1 per channel and epoch, are assigned by `append`
 //! and are never lowered by eviction, so a channel's held indices are one
-//! contiguous run. Times are the depot's running time in milliseconds, not
-//! wall clock.
+//! contiguous run. `append` times are the depot's running time in
+//! milliseconds, not wall clock; ceilings and the restart point are in
+//! seconds.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::time::Millis;
 use crate::types::{PacketHash, Path, Prefix, StoreEpoch};
+
+pub use super::clock::{START_SKIP_S, TIME_RESERVE_S};
 
 /// Most entries one `list_since` call returns (wire format, list).
 pub const MAX_LIST: u8 = 32;
@@ -40,7 +51,8 @@ pub const RECORD_OVERHEAD: u32 = 27;
 /// (the 147 bytes of version 1 plus headroom for later growth).
 pub const MAX_PAYLOAD: usize = crate::raw::MAX_APP_RX_LOG;
 
-/// Channels one depot serves: a checkpoint of nine fits in `MAX_APPEND`.
+/// Channels one depot serves (**Proposed**): a checkpoint of nine is 123
+/// bytes. Provisioning a tenth is refused.
 pub const MAX_CHANNELS: usize = 9;
 
 /// Send counter values reserved by each ceiling raise.
@@ -52,9 +64,10 @@ pub const MIN_SEGMENT_BYTES: u32 = 4096;
 const SEGMENT_HEADER: u32 = 16;
 const MAX_PATH_BYTES: u32 = 64;
 
-/// Checkpoint record size for `n` channels.
-const fn checkpoint_bytes(n: u32) -> u32 {
-    20 + 107 * n
+/// Checkpoint record size for `n` channels: frame, count, running time, time
+/// ceiling, tail sequence and gap from, then 11 bytes per channel.
+pub const fn checkpoint_bytes(n: u32) -> u32 {
+    24 + 11 * n
 }
 
 /// A channel's slot in the log.
@@ -78,7 +91,7 @@ pub enum StoreError {
     TooLong,
     /// Every arrival index of the epoch has been used.
     IndexExhausted,
-    /// The send counter cannot be raised further.
+    /// The send counter or the time ceiling cannot be raised further.
     CounterExhausted,
     /// No such channel.
     UnknownChannel,
@@ -116,6 +129,15 @@ pub enum Recovery {
     /// The log was lost and a new one made. Every channel was removed and
     /// must be provisioned again with a new epoch; these are the slots.
     NewLog(Vec<Slot>),
+}
+
+/// What a ceiling raise left durable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Raised {
+    /// The time ceiling, raised or not.
+    pub time: u32,
+    /// The channel's send ceiling, if one was raised.
+    pub send: Option<u32>,
 }
 
 pub trait Store {
@@ -179,10 +201,33 @@ pub trait Store {
 
     /// The channel's send counter ceiling: no value above it is transmitted.
     fn send_ceiling(&self, slot: Slot) -> u32;
-    /// Raises the ceiling by `SEND_RESERVE` as two durable checkpoints and
-    /// returns the new ceiling. On `Err` the ceiling is unchanged and no
-    /// value above the old one may be sent.
-    fn raise_send_ceiling(&mut self, slot: Slot) -> Result<u32, StoreError>;
+
+    /// This start's restart point R, in seconds of running time: the highest
+    /// time ceiling recovery found plus `START_SKIP_S`. Every time an earlier
+    /// start reported is below it.
+    fn restart_point(&self) -> u32;
+    /// The newest durable time ceiling, in seconds. Below the restart point
+    /// until the start's raise is durable.
+    fn time_ceiling(&self) -> u32;
+    /// Raises ceilings as two durable checkpoints. With `time`, the time
+    /// ceiling moves to `TIME_RESERVE_S` above the larger of itself and the
+    /// restart point; it is raised anyway if the start's raise is not done.
+    /// With `slot`, that channel's send ceiling moves up by `SEND_RESERVE`.
+    /// Needs no append, so a start can raise before it first reports a time.
+    /// On `Err` no ceiling moves and nothing above an old one may be used.
+    fn raise_ceilings(&mut self, time: bool, slot: Option<Slot>) -> Result<Raised, StoreError>;
+    /// Raises the time ceiling and returns it.
+    fn raise_time_ceiling(&mut self) -> Result<u32, StoreError> {
+        self.raise_ceilings(true, None).map(|r| r.time)
+    }
+    /// Raises the send ceiling by `SEND_RESERVE` and returns the new
+    /// ceiling. Shares its checkpoints with the start's time raise if that
+    /// is not done.
+    fn raise_send_ceiling(&mut self, slot: Slot) -> Result<u32, StoreError> {
+        self.raise_ceilings(false, Some(slot))?
+            .send
+            .ok_or(StoreError::UnknownChannel)
+    }
 
     /// Why the store is faulted, if it is.
     fn fault(&self) -> Option<Fault>;
@@ -204,6 +249,8 @@ struct Segment {
     used: u32,
     retired: bool,
     recs: Vec<Rec>,
+    /// Highest time ceiling any checkpoint in the segment carries.
+    time_ceiling: u32,
 }
 
 struct Chan {
@@ -233,6 +280,9 @@ pub struct MemStore {
     dropped: Vec<Dropped>,
     fault: Option<Fault>,
     log_lost: bool,
+    head_lost: bool,
+    time_ceiling: u32,
+    restart: u32,
     fail_writes_all: bool,
     fail_writes_next: u32,
     fail_reads_all: bool,
@@ -257,6 +307,9 @@ impl MemStore {
             dropped: Vec::new(),
             fault: None,
             log_lost: false,
+            head_lost: false,
+            time_ceiling: 0,
+            restart: START_SKIP_S,
             fail_writes_all: false,
             fail_writes_next: 0,
             fail_reads_all: false,
@@ -297,6 +350,58 @@ impl MemStore {
     pub fn lose_log(&mut self) {
         self.log_lost = true;
         self.fault = Some(Fault::Corrupt);
+    }
+
+    /// Models losing the head segment (erased, unreadable or failing its
+    /// header): its predecessor's successor mark shows it was opened, so the
+    /// log is unrecoverable (depot-store.md, Losing the head). The store
+    /// faults as `Corrupt`; `recover` or `restart` makes a new log, and at a
+    /// restart running time resumes from the highest ceiling the remaining
+    /// segments carry.
+    pub fn lose_head(&mut self) {
+        if let Some(seg) = self.live.pop_back()
+            && seg.retired
+        {
+            self.lost += 1;
+        }
+        self.head_lost = true;
+        self.fault = Some(Fault::Corrupt);
+    }
+
+    /// Models a power cycle: everything in RAM is lost and recovery runs as
+    /// at a start. Running time resumes at the restart point, the highest
+    /// time ceiling the log carries plus `START_SKIP_S`, and the start's
+    /// raise is due again.
+    pub fn restart(&mut self) -> Recovery {
+        let found = if self.log_lost {
+            0
+        } else {
+            self.live.iter().map(|s| s.time_ceiling).max().unwrap_or(0)
+        };
+        self.time_ceiling = found;
+        self.restart = found.saturating_add(START_SKIP_S);
+        self.dropped.clear();
+        if self.log_lost || self.head_lost {
+            return self.new_log();
+        }
+        self.lost = 0;
+        for s in &mut self.live {
+            s.retired = false;
+        }
+        self.fault = None;
+        Recovery::Intact
+    }
+
+    fn new_log(&mut self) -> Recovery {
+        let slots: Vec<Slot> = self.chans.iter().map(|c| c.slot).collect();
+        self.chans.clear();
+        self.live.clear();
+        self.lost = 0;
+        self.dropped.clear();
+        self.log_lost = false;
+        self.head_lost = false;
+        self.fault = None;
+        Recovery::NewLog(slots)
     }
 
     /// Starts the index run of an empty channel at `newest`, to reach the end
@@ -422,14 +527,16 @@ impl MemStore {
             used,
             retired: false,
             recs: Vec::new(),
+            time_ceiling: self.time_ceiling,
         });
         Ok(())
     }
 
     /// Places `cost` bytes, with the packet record if any, in the head or a
-    /// fresh segment. A failed write retires the head and is repeated once in
-    /// a fresh segment; a second failure faults the store.
-    fn place(&mut self, cost: u32, rec: Option<Rec>) -> Result<(), StoreError> {
+    /// fresh segment. `cp` is the time ceiling a checkpoint carries. A failed
+    /// write retires the head and is repeated once in a fresh segment; a
+    /// second failure faults the store.
+    fn place(&mut self, cost: u32, rec: Option<Rec>, cp: Option<u32>) -> Result<(), StoreError> {
         let mut rec = rec;
         for attempt in 0..2 {
             let fits = self
@@ -457,6 +564,9 @@ impl MemStore {
                     head.used += cost;
                     if let Some(r) = rec.take() {
                         head.recs.push(r);
+                    }
+                    if let Some(c) = cp {
+                        head.time_ceiling = head.time_ceiling.max(c);
                     }
                 }
                 return Ok(());
@@ -564,6 +674,11 @@ impl Store for MemStore {
             .ok_or(StoreError::IndexExhausted)?;
         let cost = RECORD_OVERHEAD + path.bytes().len() as u32 + payload.len() as u32;
         debug_assert!(path.bytes().len() as u32 <= MAX_PATH_BYTES);
+        let now_s = u32::try_from(now / 1000).unwrap_or(u32::MAX);
+        if self.time_ceiling < self.restart || now_s >= self.time_ceiling {
+            self.raise_ceilings(true, None)?;
+        }
+        let arrival = now.min(Millis::from(self.time_ceiling) * 1000);
         self.place(
             cost,
             Some(Rec {
@@ -571,9 +686,10 @@ impl Store for MemStore {
                 epoch,
                 index,
                 hash,
-                arrival: now,
+                arrival,
                 payload: payload.to_vec(),
             }),
+            None,
         )?;
         self.chan_mut(slot)?.newest = index;
         Ok(index)
@@ -658,20 +774,53 @@ impl Store for MemStore {
         self.chan(slot).map_or(0, |c| c.ceiling)
     }
 
-    fn raise_send_ceiling(&mut self, slot: Slot) -> Result<u32, StoreError> {
+    fn restart_point(&self) -> u32 {
+        self.restart
+    }
+
+    fn time_ceiling(&self) -> u32 {
+        self.time_ceiling
+    }
+
+    fn raise_ceilings(&mut self, time: bool, slot: Option<Slot>) -> Result<Raised, StoreError> {
         self.check_ready()?;
-        let new = self
-            .chan_mut(slot)?
-            .ceiling
-            .checked_add(SEND_RESERVE)
-            .ok_or(StoreError::CounterExhausted)?;
-        // Two checkpoints, one after the other; the ceiling moves only once
-        // both are durable.
+        let send = match slot {
+            Some(slot) => Some(
+                self.chan_mut(slot)?
+                    .ceiling
+                    .checked_add(SEND_RESERVE)
+                    .ok_or(StoreError::CounterExhausted)?,
+            ),
+            None => None,
+        };
+        let time = time || self.time_ceiling < self.restart;
+        let new_time = if time {
+            self.time_ceiling
+                .max(self.restart)
+                .checked_add(TIME_RESERVE_S)
+                .ok_or(StoreError::CounterExhausted)?
+        } else {
+            self.time_ceiling
+        };
+        if !time && send.is_none() {
+            return Ok(Raised {
+                time: new_time,
+                send: None,
+            });
+        }
+        // Two checkpoints, one after the other; ceilings move only once both
+        // are durable.
         let cost = checkpoint_bytes(self.chans.len() as u32);
-        self.place(cost, None)?;
-        self.place(cost, None)?;
-        self.chan_mut(slot)?.ceiling = new;
-        Ok(new)
+        self.place(cost, None, Some(new_time))?;
+        self.place(cost, None, Some(new_time))?;
+        self.time_ceiling = new_time;
+        if let (Some(slot), Some(v)) = (slot, send) {
+            self.chan_mut(slot)?.ceiling = v;
+        }
+        Ok(Raised {
+            time: new_time,
+            send,
+        })
     }
 
     fn fault(&self) -> Option<Fault> {
@@ -682,15 +831,9 @@ impl Store for MemStore {
         if self.fault.is_none() {
             return Ok(Recovery::Intact);
         }
-        if self.log_lost {
-            let slots: Vec<Slot> = self.chans.iter().map(|c| c.slot).collect();
-            self.chans.clear();
-            self.live.clear();
-            self.lost = 0;
-            self.dropped.clear();
-            self.log_lost = false;
-            self.fault = None;
-            return Ok(Recovery::NewLog(slots));
+        // A retry carries running time on unchanged.
+        if self.log_lost || self.head_lost {
+            return Ok(self.new_log());
         }
         // Retired blocks are tried again at a start.
         if self.fail_writes_all || self.fail_writes_next > 0 || self.fail_reads_all {
@@ -902,9 +1045,11 @@ mod tests {
     fn append_takes_the_path_into_the_cost() {
         let mut s = store();
         let long = Path::from_wire(0x40 | 3, &[1, 2, 3, 4, 5, 6]).unwrap();
-        // 4096 - 16 - 20 - 107 = 3953 usable per segment.
-        let per_short = 3953 / (RECORD_OVERHEAD + 100);
-        let per_long = 3953 / (RECORD_OVERHEAD + 6 + 100);
+        // 4096 - 16 - 35 = 4045 usable per segment, less the start's time
+        // raise (two 35-byte checkpoints) in the first.
+        assert_eq!(checkpoint_bytes(1), 35);
+        let per_short = (4045 - 70) / (RECORD_OVERHEAD + 100);
+        let per_long = (4045 - 70) / (RECORD_OVERHEAD + 6 + 100);
         assert!(per_long < per_short);
         let mut k = 0u16;
         while s.live_segments() < 2 {
@@ -1014,6 +1159,126 @@ mod tests {
         // The ceiling survives an intact recovery.
         assert_eq!(s.send_ceiling(A), 768);
         assert_eq!(s.raise_send_ceiling(A), Ok(1024));
+    }
+
+    #[test]
+    fn checkpoint_size_is_24_plus_11n() {
+        assert_eq!(checkpoint_bytes(0), 24);
+        assert_eq!(checkpoint_bytes(MAX_CHANNELS as u32), 123);
+    }
+
+    #[test]
+    fn time_ceiling_is_raised_ahead_of_use_and_shared_with_the_counter() {
+        let mut s = store();
+        // A new log: nothing found, so R is START_SKIP and the start's raise
+        // is due before any time is reported.
+        assert_eq!(s.restart_point(), START_SKIP_S);
+        assert!(s.time_ceiling() < s.restart_point());
+        assert_eq!(s.raise_time_ceiling(), Ok(START_SKIP_S + TIME_RESERVE_S));
+        assert_eq!(s.time_ceiling(), START_SKIP_S + TIME_RESERVE_S);
+        assert_eq!(
+            s.raise_time_ceiling(),
+            Ok(START_SKIP_S + 2 * TIME_RESERVE_S)
+        );
+        // A shared raise moves both in one pair of checkpoints.
+        let r = s.raise_ceilings(true, Some(A)).unwrap();
+        assert_eq!(r.time, START_SKIP_S + 3 * TIME_RESERVE_S);
+        assert_eq!(r.send, Some(SEND_RESERVE));
+        // A counter raise alone leaves the time ceiling.
+        assert_eq!(s.raise_send_ceiling(A), Ok(2 * SEND_RESERVE));
+        assert_eq!(s.time_ceiling(), START_SKIP_S + 3 * TIME_RESERVE_S);
+        // A failed raise moves nothing.
+        s.fail_next_writes(2);
+        assert_eq!(s.raise_ceilings(true, Some(A)), Err(StoreError::Write));
+        assert_eq!(s.time_ceiling(), START_SKIP_S + 3 * TIME_RESERVE_S);
+        assert_eq!(s.send_ceiling(A), 2 * SEND_RESERVE);
+    }
+
+    #[test]
+    fn the_start_raise_comes_with_the_first_counter_raise_or_append() {
+        let mut s = store();
+        assert_eq!(s.raise_send_ceiling(A), Ok(SEND_RESERVE));
+        assert_eq!(s.time_ceiling(), START_SKIP_S + TIME_RESERVE_S);
+        let c = s.time_ceiling();
+        s.restart();
+        assert_eq!(s.restart_point(), c + START_SKIP_S);
+        assert_eq!(s.time_ceiling(), c);
+        // An append at a start raises first; its arrival time is under the
+        // new ceiling.
+        put(&mut s, A, 1).unwrap();
+        assert_eq!(s.time_ceiling(), c + START_SKIP_S + TIME_RESERVE_S);
+        // An append whose time reaches the ceiling raises again.
+        let ceiling = s.time_ceiling();
+        s.append(A, h(2), &[0; 10], &p(), Millis::from(ceiling) * 1000)
+            .unwrap();
+        assert_eq!(s.time_ceiling(), ceiling + TIME_RESERVE_S);
+    }
+
+    #[test]
+    fn restart_point_is_above_every_durable_ceiling() {
+        let mut s = store();
+        let mut highest = 0;
+        for round in 0..20u32 {
+            assert!(s.restart_point() > highest, "round {round}");
+            for _ in 0..(round % 3) {
+                highest = s.raise_time_ceiling().unwrap();
+            }
+            assert_eq!(s.restart(), Recovery::Intact);
+        }
+        // A start that raised nothing leaves R where it was.
+        let r = s.restart_point();
+        s.restart();
+        assert_eq!(s.restart_point(), r);
+    }
+
+    #[test]
+    fn retry_carries_running_time_on() {
+        let mut s = store();
+        let c = s.raise_time_ceiling().unwrap();
+        let r = s.restart_point();
+        s.fail_next_writes(2);
+        assert!(put(&mut s, A, 1).is_err());
+        assert_eq!(s.recover(), Ok(Recovery::Intact));
+        assert_eq!((s.restart_point(), s.time_ceiling()), (r, c));
+    }
+
+    #[test]
+    fn attack_lost_head_is_a_new_log_resuming_from_what_remains() {
+        // #121: the head segment, holding the newest packets and both copies
+        // of the newest ceilings, is lost. The log is unrecoverable: every
+        // channel needs a new epoch, so no lost packet is reported held and
+        // no counter repeats under an epoch.
+        let mut s = store();
+        s.add_channel(B, StoreEpoch(2)).unwrap();
+        let mut n = 1;
+        while s.live_segments() < 3 {
+            put(&mut s, A, n).unwrap();
+            n += 1;
+        }
+        let before_head = s.live.iter().rev().nth(1).unwrap().time_ceiling;
+        s.raise_ceilings(true, Some(A)).unwrap();
+        s.lose_head();
+        assert_eq!(s.fault(), Some(Fault::Corrupt));
+        assert_eq!(put(&mut s, A, 999), Err(StoreError::Stuck));
+        assert_eq!(s.restart(), Recovery::NewLog(alloc::vec![A, B]));
+        assert_eq!(s.epoch(A), None);
+        assert_eq!(s.held(A), 0);
+        // Running time resumes from the highest ceiling left; every epoch
+        // is new, so requests recorded before name an old one.
+        assert_eq!(s.restart_point(), before_head + START_SKIP_S);
+        s.add_channel(A, StoreEpoch(3)).unwrap();
+        assert_eq!(s.send_ceiling(A), 0);
+        assert_eq!(put(&mut s, A, 1), Ok(1));
+    }
+
+    #[test]
+    fn lost_head_found_by_a_retry_is_a_new_log_too() {
+        let mut s = store();
+        put(&mut s, A, 1).unwrap();
+        let c = s.time_ceiling();
+        s.lose_head();
+        assert_eq!(s.recover(), Ok(Recovery::NewLog(alloc::vec![A])));
+        assert_eq!(s.time_ceiling(), c);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use heapless::Vec;
 use super::MAX_BODY as LINK_BODY_LIMIT;
 use crate::error::Error;
 
-/// Status body length: send counter (4), code (1), n (1), bitmap (2).
+/// Status body length: depot time (4), code (1), n (1), bitmap (2).
 pub const BODY_LEN: usize = 8;
 /// Bits in the bitmap, the most `n` can usefully name.
 const MAX_ENTRIES: u8 = 16;
@@ -44,8 +44,9 @@ impl StatusCode {
 /// The result of a check, or the tail of a get.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Status {
-    /// The depot's current send counter, so the member can refresh.
-    pub send_counter: u32,
+    /// The depot's running time in seconds, so the member can refresh its
+    /// value (wire format, Request freshness).
+    pub depot_time: u32,
     pub code: StatusCode,
     /// Entries the bitmap covers.
     pub n: u8,
@@ -54,10 +55,10 @@ pub struct Status {
 }
 
 impl Status {
-    /// `send_counter (4) || code (1) || n (1) || bitmap (2)`, little-endian.
+    /// `depot_time (4) || code (1) || n (1) || bitmap (2)`, little-endian.
     pub fn encode_body(&self) -> Vec<u8, LINK_BODY_LIMIT> {
         let mut out = Vec::new();
-        out.extend_from_slice(&self.send_counter.to_le_bytes())
+        out.extend_from_slice(&self.depot_time.to_le_bytes())
             .unwrap();
         out.push(self.code as u8).unwrap();
         out.push(self.n).unwrap();
@@ -74,7 +75,7 @@ impl Status {
         if body.len() > BODY_LEN {
             return Err(Error::BadLength);
         }
-        let send_counter = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let depot_time = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         let code = StatusCode::from_byte(body[4]).ok_or(Error::Invalid("status code"))?;
         let n = body[5];
         if n > MAX_ENTRIES {
@@ -82,7 +83,7 @@ impl Status {
         }
         let bitmap = u16::from_le_bytes([body[6], body[7]]);
         Ok(Self {
-            send_counter,
+            depot_time,
             code,
             n,
             bitmap,
@@ -96,7 +97,7 @@ mod tests {
 
     fn status(code: StatusCode, n: u8, bitmap: u16) -> Status {
         Status {
-            send_counter: 0x0a0b_0c0d,
+            depot_time: 0x0a0b_0c0d,
             code,
             n,
             bitmap,

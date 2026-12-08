@@ -1,11 +1,14 @@
 //! Tests of the file-backed depot store: power loss at every write boundary,
-//! torn tail against earlier damage, restarts, eviction and send counters.
+//! torn tail against earlier damage, restarts, eviction, send counters, the
+//! time ceiling and successor marks.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use meshkeep_core::depot::store::{Fault, Recovery, SEND_RESERVE, Slot, Store, StoreError};
+use meshkeep_core::depot::store::{
+    Fault, Recovery, SEND_RESERVE, START_SKIP_S, Slot, Store, StoreError, TIME_RESERVE_S,
+};
 use meshkeep_core::{PacketHash, Path, Prefix, StoreEpoch};
 use meshkeep_host::filestore::{Config, Device, FileStore, MemDevice};
 
@@ -573,10 +576,11 @@ fn a_restart_loop_costs_two_checkpoints_a_start_and_never_repeats_a_counter() {
         assert!(ceiling > sent_up_to);
         sent_up_to = ceiling;
         assert_eq!(s.send_ceiling(A), (start + 1) * SEND_RESERVE);
-        // Two records, two writes; plus a header when a segment opens.
+        // Two records, two writes; plus a header, its checkpoint and the old
+        // head's successor mark when a segment opens.
         let w = &s.device().writes;
         let headers = w.iter().filter(|(_, d)| d.starts_with(b"MKST")).count();
-        assert_eq!(w.len(), 2 + 2 * headers, "start {start}");
+        assert_eq!(w.len(), 2 + 3 * headers, "start {start}");
         segments += headers;
         evicted += s.drain_evictions().len();
         let mut dev = s.into_device();
@@ -606,10 +610,12 @@ fn restarts_after_a_torn_append_do_not_eat_the_log() {
             FileStore::open_device(MemDevice::from_image(image), CFG, ids()).unwrap();
         assert_eq!(rec, Recovery::Intact);
         assert_eq!(s.held(A), 1 + round as u32);
-        // Each start costs a resume checkpoint and the packet, 512 bytes; the
-        // torn fragments cost nothing.
+        // Each start costs the start's time raise (two checkpoints, the
+        // first being the resume checkpoint) and the packet, 768 bytes, of
+        // the 3328 a segment holds after its header, checkpoint and mark
+        // slot; the torn fragments cost nothing.
         assert!(
-            s.live_segments() <= 2 + round as u32 * 512 / 3584,
+            s.live_segments() <= 2 + round as u32 * 768 / 3328,
             "round {round}"
         );
         assert_eq!(put(&mut s, A, 2 + round, 100), Ok(2 + round as u32));
@@ -757,8 +763,9 @@ fn a_record_that_fails_its_crc_when_read_is_unrecoverable_unless_it_is_in_the_ta
         put(&mut s, A, n, 100).unwrap();
     }
     let held = s.held(A);
-    // Header, the new log's checkpoint and the channel's, then record 1.
-    let first = s.file_pos(0, 768);
+    // Header, the new log's checkpoint and the channel's, the start's time
+    // raise (two checkpoints), then record 1.
+    let first = s.file_pos(0, 1280);
     corrupt(&mut s, first);
     assert_eq!(s.get_by_prefix(A, &pref(1), &mut buf), Ok(None));
     assert_eq!(s.fault(), None);
@@ -816,7 +823,7 @@ fn another_geometry_is_a_new_log() {
 
 // -- failed syncs and writes, hostile files -------------------------------------
 
-/// Appends 60 packets, with the device failing from the `skip`-th sync (or
+/// Appends 40 packets (few enough that nothing is evicted), with the device failing from the `skip`-th sync (or
 /// write) onwards for `n` operations. Returns the acknowledged packets and
 /// the store.
 fn run_with_failures(syncs: bool, skip: u32, n: u32) -> (MemStore, Vec<u16>) {
@@ -828,7 +835,7 @@ fn run_with_failures(syncs: bool, skip: u32, n: u32) -> (MemStore, Vec<u16>) {
         s.fail_writes_after(skip, n);
     }
     let mut acked = Vec::new();
-    for k in 1..=60u16 {
+    for k in 1..=40u16 {
         match put(&mut s, A, k, 100) {
             Ok(_) => acked.push(k),
             Err(_) => {
@@ -855,7 +862,7 @@ fn check_restart_keeps(s: MemStore, acked: &[u16], at: &str) {
         assert!(held.iter().any(|e| e.1 == *w), "{at}: lost {w:?}");
     }
     assert!(held.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{at}");
-    assert!(held.len() <= 60, "{at}");
+    assert!(held.len() <= 40, "{at}");
 }
 
 #[test]
@@ -986,4 +993,268 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !c
+}
+
+// -- time ceiling and successor marks --------------------------------------------
+
+/// Offset of the mark slot in a segment: the last program unit.
+const MARK_AT: u32 = 4096 - 256;
+
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Block of the segment with sequence `seq`.
+fn block_of(img: &[u8], seq: u32) -> usize {
+    (0..8)
+        .find(|&b| &img[b * 4096..b * 4096 + 4] == b"MKST" && le32(&img[b * 4096 + 12..]) == seq)
+        .unwrap()
+}
+
+#[test]
+fn checkpoint_is_24_plus_11n_and_carries_the_time_ceiling() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.add_channel(B, StoreEpoch(2)).unwrap();
+    let ceiling = s.raise_time_ceiling().unwrap();
+    assert_eq!(ceiling, START_SKIP_S + TIME_RESERVE_S);
+    let (pos, rec) = s.device().writes.last().unwrap().clone();
+    assert_eq!(le16(&rec), 24 + 11 * 2);
+    assert_eq!(rec[2], 2, "kind");
+    assert_eq!(rec[3], 2, "channels");
+    assert_eq!(le32(&rec[8..]), ceiling, "time ceiling at offset 8");
+    // Channel entries: slot, epoch, newest index, send ceiling.
+    assert_eq!(rec[20], A);
+    assert_eq!(le16(&rec[21..]), 1);
+    assert_eq!(rec[31], B);
+    assert_eq!(le16(&rec[32..]), 2);
+    assert!(pos > 0);
+}
+
+#[test]
+fn a_new_segment_marks_the_old_head_after_it_is_opened() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut n = 1;
+    while s.live_segments() < 2 {
+        put(&mut s, A, n, 100).unwrap();
+        n += 1;
+    }
+    let w = &s.device().writes;
+    let hdr = w.iter().rposition(|(_, d)| d.starts_with(b"MKST")).unwrap();
+    // Header, its checkpoint, then the old head's mark, then the packet.
+    let (pos, mark) = &w[hdr + 2];
+    let head = s.head_position().unwrap().0;
+    assert_eq!(*pos, s.file_pos(0, MARK_AT));
+    assert_eq!(le16(mark), 15);
+    assert_eq!(mark[2], 3, "kind");
+    assert_eq!(le32(&mark[3..]), 2, "successor sequence");
+    assert_eq!(le32(&mark[7..]), head, "successor block");
+    assert_eq!(w.len(), hdr + 4);
+    // Records stop before the mark slot.
+    let img = s.device().data.clone();
+    let (r, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::Intact);
+    assert_eq!(r.held(A), u32::from(n) - 1);
+}
+
+#[test]
+fn attack_lost_head_segment_is_a_new_log() {
+    // #121: the head is erased or unreadable. Its predecessor's mark shows
+    // it was opened, so the older segment is not taken for an intact head:
+    // its packets would be silently gone and counters would resume below
+    // values already sent.
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.add_channel(B, StoreEpoch(2)).unwrap();
+    let mut n = 1;
+    while s.live_segments() < 3 {
+        put(&mut s, A, n, 100).unwrap();
+        n += 1;
+    }
+    let sent = s.raise_send_ceiling(A).unwrap();
+    let ceiling = s.time_ceiling();
+    let head = s.head_position().unwrap().0 as usize;
+    let mut img = s.into_device().data;
+    for (what, fill) in [("erased", 0xFFu8), ("zeroed", 0x00)] {
+        let mut lost = img.clone();
+        lost[head * 4096..head * 4096 + 4096].fill(fill);
+        let (mut r, rec) = FileStore::open_device(MemDevice::from_image(lost), CFG, ids()).unwrap();
+        assert_eq!(rec, Recovery::NewLog(vec![A, B]), "{what}");
+        assert_eq!(r.epoch(A), None);
+        // Running time resumes from the highest ceiling left, never above
+        // what was durable.
+        assert!(r.restart_point() <= ceiling + START_SKIP_S, "{what}");
+        r.add_channel(A, StoreEpoch(3)).unwrap();
+        assert_eq!(r.send_ceiling(A), 0);
+        assert!(sent > 0);
+    }
+    // Only the header lost: the same.
+    img[head * 4096 + 9] ^= 1;
+    let (_, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::NewLog(vec![A, B]));
+}
+
+#[test]
+fn a_cut_before_the_mark_loses_nothing_and_the_next_start_marks() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut n = 1;
+    while s.live_segments() < 2 {
+        put(&mut s, A, n, 100).unwrap();
+        n += 1;
+    }
+    let held = s.held(A);
+    // Undo the mark and the packet after it: power was cut between opening
+    // the new segment and marking the old head.
+    let w = s.device().writes.clone();
+    let hdr = w.iter().rposition(|(_, d)| d.starts_with(b"MKST")).unwrap();
+    let mut img = s.into_device().data;
+    for (pos, d) in &w[hdr + 2..] {
+        img[*pos as usize..*pos as usize + d.len()].fill(0);
+    }
+    let (mut r, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::Intact);
+    assert_eq!(r.held(A), held - 1);
+    assert_eq!(r.epoch(A), Some(StoreEpoch(1)));
+    // The first write of the start marks the predecessor.
+    put(&mut r, A, 500, 100).unwrap();
+    let (pos, mark) = r.device().writes[0].clone();
+    assert_eq!(pos, r.file_pos(0, MARK_AT));
+    assert_eq!(mark[2], 3);
+    // And a later loss of the head is then seen.
+    let head = r.head_position().unwrap().0 as usize;
+    let mut img = r.into_device().data;
+    img[head * 4096..head * 4096 + 4096].fill(0);
+    let (_, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::NewLog(vec![A]));
+}
+
+#[test]
+fn a_failed_mark_opens_one_more_segment() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut n = 1;
+    // Fill the first segment, then fail the write after the next header and
+    // its checkpoint: the mark.
+    while s.head_position().unwrap().1 + 256 <= MARK_AT {
+        put(&mut s, A, n, 100).unwrap();
+        n += 1;
+    }
+    s.fail_writes_after(2, 1);
+    put(&mut s, A, n, 100).unwrap();
+    // Seq 2 was opened but not marked; seq 3 was opened and seq 2 marked.
+    let img = s.device().data.clone();
+    let b2 = block_of(&img, 2);
+    let mark = &img[b2 * 4096 + MARK_AT as usize..];
+    assert_eq!(mark[2], 3);
+    assert_eq!(le32(&mark[3..]), 3);
+    let (r, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::Intact);
+    assert_eq!(r.held(A), u32::from(n));
+}
+
+#[test]
+fn attack_lost_trailing_checkpoint_never_lowers_the_restart_point() {
+    // B2: a time raise is two checkpoints. Losing the newest one (as a
+    // microSD card may) leaves the other, so the restart point is still
+    // above every time the depot reported under that ceiling.
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    put(&mut s, A, 1, 100).unwrap();
+    let c = s.raise_time_ceiling().unwrap();
+    let w = s.device().writes.clone();
+    let mut img = s.into_device().data;
+    let (pos, d) = &w[w.len() - 1];
+    img[*pos as usize..*pos as usize + d.len()].fill(0);
+    let (r, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::Intact);
+    assert_eq!(r.restart_point(), c + START_SKIP_S);
+    assert!(r.time_ceiling() < r.restart_point());
+}
+
+#[test]
+fn every_start_resumes_above_every_ceiling_before_it() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut image = s.into_device().data;
+    let mut highest = 0;
+    for start in 0..40u32 {
+        let (mut s, rec) =
+            FileStore::open_device(MemDevice::from_image(image), CFG, ids()).unwrap();
+        assert_eq!(rec, Recovery::Intact);
+        assert!(s.restart_point() > highest, "start {start}");
+        assert!(s.time_ceiling() < s.restart_point());
+        // Some starts report time and run on, some report nothing.
+        for _ in 0..(start % 3) {
+            highest = s.raise_time_ceiling().unwrap();
+        }
+        if start % 5 == 0 {
+            // A start that appends raises before using any time.
+            let r = s.restart_point();
+            put(&mut s, A, start as u16 + 1, 20).unwrap();
+            assert!(s.time_ceiling() >= r + TIME_RESERVE_S);
+            highest = s.time_ceiling();
+        }
+        image = s.into_device().data;
+    }
+}
+
+#[test]
+fn appends_raise_the_time_ceiling_when_their_time_reaches_it() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.append(A, h(1), &[1; 20], &p(), 1000).unwrap();
+    let c = s.time_ceiling();
+    assert_eq!(c, START_SKIP_S + TIME_RESERVE_S);
+    let before = s.device().writes.len();
+    // Below the ceiling: one write, the packet.
+    s.append(A, h(2), &[2; 20], &p(), u64::from(c - 1) * 1000)
+        .unwrap();
+    assert_eq!(s.device().writes.len(), before + 1);
+    // At it: two checkpoints, then the packet.
+    s.append(A, h(3), &[3; 20], &p(), u64::from(c) * 1000)
+        .unwrap();
+    assert_eq!(s.device().writes.len(), before + 4);
+    assert_eq!(s.time_ceiling(), c + TIME_RESERVE_S);
+    // A stuck store raises nothing and stores nothing.
+    s.fail_next_writes(2);
+    let c2 = s.time_ceiling();
+    assert!(
+        s.append(A, h(4), &[4; 20], &p(), u64::from(c2) * 1000)
+            .is_err()
+    );
+    assert_eq!(s.time_ceiling(), c2);
+    // A retry carries running time on: no new restart point.
+    let r = s.restart_point();
+    assert_eq!(s.recover(), Ok(Recovery::Intact));
+    assert_eq!((s.restart_point(), s.time_ceiling()), (r, c2));
+}
+
+#[test]
+fn a_new_log_resumes_from_the_highest_time_ceiling_found() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut at = Vec::new();
+    for n in 1..=30u16 {
+        put(&mut s, A, n, 100).unwrap();
+        at.push(last_rec(&s, 100));
+    }
+    for _ in 0..3 {
+        s.raise_time_ceiling().unwrap();
+    }
+    let c = s.time_ceiling();
+    let mut img = s.into_device().data;
+    img[at[5] as usize + 40] ^= 0x10;
+    let (r, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::NewLog(vec![A]));
+    assert_eq!(r.restart_point(), c + START_SKIP_S);
+    // The new log's own checkpoint carries it on.
+    let (r, rec) = reopen(r);
+    assert_eq!(rec, Recovery::Intact);
+    assert_eq!(r.restart_point(), c + START_SKIP_S);
 }

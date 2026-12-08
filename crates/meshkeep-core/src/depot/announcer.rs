@@ -8,6 +8,11 @@
 //!
 //! Encoding the announcement and its send counter belong to the depot machine,
 //! not here.
+//!
+//! Every `now` is the depot's running time in milliseconds from
+//! [`crate::depot::clock::DepotClock`], so never beyond its durable time
+//! ceiling. Each plan carries it in whole seconds as the announcement's depot
+//! time.
 
 use alloc::vec::Vec;
 
@@ -58,6 +63,9 @@ impl Default for AnnounceTimers {
 /// One announcement to send: along `via`, listing `prefixes` in arrival order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnouncePlan {
+    /// The depot's running time in seconds when the plan was made: the
+    /// announcement's depot time field.
+    pub depot_time: u32,
     /// Empty (no hops) means zero-hop.
     pub via: Path,
     pub prefixes: heapless::Vec<Prefix, MAX_PREFIXES>,
@@ -305,10 +313,10 @@ impl Announcer {
             self.idle_at = Some(now.saturating_add(self.timers.idle_ann));
             let mut plans = Vec::new();
             if !self.suppressed(now, &prefixes) {
-                plans.push(self.plan(None, &prefixes));
+                plans.push(self.plan(now, None, &prefixes));
             }
             for a in merge(areas) {
-                plans.push(self.plan(Some(a), &prefixes));
+                plans.push(self.plan(now, Some(a), &prefixes));
             }
             return plans;
         }
@@ -330,9 +338,9 @@ impl Announcer {
                 .map(|a| a.path.clone())
                 .collect();
             let mut plans = Vec::new();
-            plans.push(self.plan(None, &prefixes));
+            plans.push(self.plan(now, None, &prefixes));
             for a in merge(areas) {
-                plans.push(self.plan(Some(a), &prefixes));
+                plans.push(self.plan(now, Some(a), &prefixes));
             }
             return plans;
         }
@@ -406,11 +414,13 @@ impl Announcer {
 
     fn plan(
         &self,
+        now: Millis,
         via: Option<Path>,
         prefixes: &heapless::Vec<Prefix, MAX_PREFIXES>,
     ) -> AnnouncePlan {
         let via = via.unwrap_or_else(|| Path::empty(1));
         AnnouncePlan {
+            depot_time: u32::try_from(now / 1000).unwrap_or(u32::MAX),
             via,
             prefixes: prefixes.clone(),
         }
@@ -465,6 +475,19 @@ mod tests {
                 .all(|x| x.prefixes.is_empty())
         );
         assert!(a.queue.is_empty());
+    }
+
+    #[test]
+    fn every_plan_carries_the_depot_time_in_seconds() {
+        let mut a = ann(vec![]);
+        a.on_stored(7_200_000, p(1), &path(&[1, 2]));
+        let plans = a.poll(7_220_999, none);
+        assert_eq!(plans.len(), 2);
+        assert!(plans.iter().all(|x| x.depot_time == 7_220));
+        // An idle announcement too.
+        let idle = a.poll(7_220_999 + 31 * 60_000, |_| vec![p(1)]);
+        assert!(!idle.is_empty());
+        assert!(idle.iter().all(|x| x.depot_time == 7_220 + 31 * 60));
     }
 
     #[test]
