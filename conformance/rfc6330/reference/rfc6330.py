@@ -44,8 +44,14 @@ def load_rfc(path):
     return v, table
 
 
-V, TABLE = load_rfc(sys.argv[1])
-KPRIMES = sorted(TABLE)
+V = TABLE = KPRIMES = None
+
+
+def init(path):
+    """Loads the tables; importers call this before using Block."""
+    global V, TABLE, KPRIMES
+    V, TABLE = load_rfc(path)
+    KPRIMES = sorted(TABLE)
 
 EXP = [0] * 510
 LOG = [0] * 256
@@ -199,4 +205,6 @@ def main():
     sys.exit(1 if bad else 0)
 
 
-main()
+if __name__ == "__main__":
+    init(sys.argv[1])
+    main()

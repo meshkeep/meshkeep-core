@@ -27,6 +27,15 @@ const TAG_LEN: usize = 8;
 const MAX_RECORD: usize = 125;
 /// Longest text body: 125 minus the header and tag.
 const MAX_TEXT: usize = MAX_RECORD - HEADER_LEN - TAG_LEN;
+/// Kind header of a coded symbol: F (2), ESI (1) and digest (8).
+const CODED_HEADER: usize = 11;
+/// Bytes of one coded symbol: T (wire format section 3, "Coded symbol").
+const CODED_SYMBOL: usize = MAX_RECORD - HEADER_LEN - CODED_HEADER - TAG_LEN;
+/// Largest object F of a coded message: 1 content type byte and 359 of text.
+const MAX_CODED_OBJECT: u16 = 360;
+/// Smallest coded object: 102 bytes of text and the content type. Shorter
+/// texts are one packet.
+const MIN_CODED_OBJECT: u16 = 103;
 /// Most depots an invite update names.
 const MAX_DEPOTS: usize = 8;
 /// Invite update bytes before its depot IDs: invite version (2), valid until
@@ -35,6 +44,7 @@ const INVITE_UPDATE_FIXED: usize = 7;
 
 const VERSION: u8 = 1;
 const KIND_TEXT: u8 = 1;
+const KIND_CODED: u8 = 2;
 const KIND_INVITE_UPDATE: u8 = 3;
 
 /// Bytes 0-15 of any record, whatever its version and kind.
@@ -98,6 +108,17 @@ pub enum Content {
     Text(heapless::String<MAX_TEXT>),
     /// An invite update (kind 3).
     InviteUpdate(InviteUpdate),
+    /// One encoding symbol of a short long message (kind 2).
+    Coded {
+        /// Object length in bytes, at most 360.
+        f: u16,
+        /// Encoding symbol ID, the piece index.
+        esi: u8,
+        /// Object digest, the same in every piece.
+        digest: [u8; 8],
+        /// The decrypted symbol.
+        symbol: [u8; CODED_SYMBOL],
+    },
 }
 
 /// The result of opening a record.
@@ -127,8 +148,24 @@ pub fn build(
         return Err(Error::UnknownVersion);
     }
 
+    if let Content::Coded {
+        f,
+        esi,
+        digest,
+        symbol,
+    } = content
+    {
+        if hdr.kind != KIND_CODED {
+            return Err(Error::Invalid(
+                "record header kind does not match the content",
+            ));
+        }
+        return build_coded(keys, hdr, *f, *esi, digest, symbol);
+    }
+
     let mut plaintext = heapless::Vec::<u8, MAX_TEXT>::new();
     match content {
+        Content::Coded { .. } => return Err(Error::UnknownKind),
         Content::Text(text) => {
             if hdr.kind != KIND_TEXT {
                 return Err(Error::Invalid(
@@ -188,12 +225,16 @@ pub fn open(keys: &MemberKeys, record: &[u8]) -> Result<Opened, Error> {
         return Err(Error::BadTag);
     }
 
-    if hdr.kind != KIND_TEXT && hdr.kind != KIND_INVITE_UPDATE {
+    if hdr.kind != KIND_TEXT && hdr.kind != KIND_INVITE_UPDATE && hdr.kind != KIND_CODED {
         // Wire format section 3, Kinds, says an unknown kind cannot have its
         // tag verified. Within version 1 the tag key is the same for every
         // kind, so checking it is possible and rejects corrupted kind bits;
         // an authentic unknown kind is still reported as unreadable.
         return Ok(Opened::Unreadable { hdr });
+    }
+
+    if hdr.kind == KIND_CODED {
+        return open_coded(keys, &hdr, record, expected);
     }
 
     let mut plaintext = heapless::Vec::<u8, MAX_TEXT>::new();
@@ -279,6 +320,94 @@ fn build_body(
     let tag = tag(keys, &record);
     record.extend_from_slice(&tag).map_err(|_| Error::TooLong)?;
     Ok(record)
+}
+
+/// Kind 2: `fixed header || F (2) || ESI (1) || digest (8) || symbol (90) ||
+/// tag`. Only the symbol is encrypted, with sub = ESI.
+fn build_coded(
+    keys: &MemberKeys,
+    hdr: &RecordHeader,
+    f: u16,
+    esi: u8,
+    digest: &[u8; 8],
+    symbol: &[u8; CODED_SYMBOL],
+) -> Result<heapless::Vec<u8, MAX_RECORD>, Error> {
+    check_coded(f, esi)?;
+    let mut record = heapless::Vec::<u8, MAX_RECORD>::new();
+    record
+        .push((hdr.version << 4) | hdr.kind)
+        .map_err(|_| Error::TooLong)?;
+    record.push(hdr.attempt).map_err(|_| Error::TooLong)?;
+    record
+        .extend_from_slice(&hdr.sender_prefix)
+        .map_err(|_| Error::TooLong)?;
+    record
+        .extend_from_slice(&hdr.sender_epoch.to_le_bytes())
+        .map_err(|_| Error::TooLong)?;
+    record
+        .extend_from_slice(&hdr.sequence.to_le_bytes())
+        .map_err(|_| Error::TooLong)?;
+    record
+        .extend_from_slice(&hdr.timestamp.to_le_bytes())
+        .map_err(|_| Error::TooLong)?;
+    record
+        .extend_from_slice(&f.to_le_bytes())
+        .map_err(|_| Error::TooLong)?;
+    record.push(esi).map_err(|_| Error::TooLong)?;
+    record
+        .extend_from_slice(digest)
+        .map_err(|_| Error::TooLong)?;
+    let body_at = record.len();
+    record
+        .extend_from_slice(symbol)
+        .map_err(|_| Error::TooLong)?;
+    apply_ctr(keys, &counter_block(hdr, esi), &mut record[body_at..]);
+    let tag = tag(keys, &record);
+    record.extend_from_slice(&tag).map_err(|_| Error::TooLong)?;
+    Ok(record)
+}
+
+/// F is 103 to 360 and ESI is 0 to K, where K is F divided by T, rounded up
+/// (K source symbols and one repair symbol).
+fn check_coded(f: u16, esi: u8) -> Result<(), Error> {
+    if !(MIN_CODED_OBJECT..=MAX_CODED_OBJECT).contains(&f) {
+        return Err(Error::Invalid("object length"));
+    }
+    if usize::from(esi) > usize::from(f).div_ceil(CODED_SYMBOL) {
+        return Err(Error::Invalid("ESI beyond the repair symbol"));
+    }
+    Ok(())
+}
+
+/// Reads a kind 2 record whose tag has already been checked.
+fn open_coded(
+    keys: &MemberKeys,
+    hdr: &RecordHeader,
+    record: &[u8],
+    tag: [u8; TAG_LEN],
+) -> Result<Opened, Error> {
+    if record.len() != MAX_RECORD {
+        return Err(Error::BadLength);
+    }
+    let kh = &record[HEADER_LEN..HEADER_LEN + CODED_HEADER];
+    let f = u16::from_le_bytes([kh[0], kh[1]]);
+    let esi = kh[2];
+    check_coded(f, esi)?;
+    let mut digest = [0u8; 8];
+    digest.copy_from_slice(&kh[3..11]);
+    let mut symbol = [0u8; CODED_SYMBOL];
+    symbol.copy_from_slice(&record[HEADER_LEN + CODED_HEADER..MAX_RECORD - TAG_LEN]);
+    apply_ctr(keys, &counter_block(hdr, esi), &mut symbol);
+    Ok(Opened::Known {
+        hdr: *hdr,
+        content: Content::Coded {
+            f,
+            esi,
+            digest,
+            symbol,
+        },
+        tag,
+    })
 }
 
 fn apply_ctr(keys: &MemberKeys, block: &[u8; 16], data: &mut [u8]) {
@@ -661,13 +790,11 @@ mod tests {
         assert_eq!(parsed.kind, 5);
         assert_eq!(open(&keys, &kind_5), Ok(Opened::Unreadable { hdr: parsed }));
 
-        // Kind 2 is a known spec kind but belongs to the coded symbol work
-        // that is out of scope here, so this version cannot read it.
+        // Kind 2 is readable now; one that is not a full 125-byte record
+        // with a valid tag is refused, never unreadable and never a panic.
         hdr.kind = 2;
         let kind_2 = build_body(&keys, &hdr, b"Hello").unwrap();
-        let parsed = RecordHeader::parse(&kind_2).unwrap();
-        assert_eq!(parsed.kind, 2);
-        assert_eq!(open(&keys, &kind_2), Ok(Opened::Unreadable { hdr: parsed }));
+        assert_eq!(open(&keys, &kind_2), Err(Error::BadLength));
 
         hdr.version = 2;
         hdr.kind = KIND_TEXT;
