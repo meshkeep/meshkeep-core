@@ -18,7 +18,9 @@
 //! emitted when a message is created, before its first send, before each
 //! new attempt value is sent (checks name only values persisted as sent),
 //! when a resend to a depot is confirmed
-//! (at most twice per depot), when it is Stored or its custody changes while
+//! (at most twice per depot), once when every piece is first confirmed
+//! transmitted (heard repeated, listed by a depot or reported by the radio),
+//! when it is Stored or its custody changes while
 //! Stored, when it leaves Stored, and (with an empty value) when it is
 //! retired or discarded. [`OutboxOutput::PersistStream`] carries the sender
 //! stream before any transmit that uses its next sequence. No `Millis` value
@@ -117,7 +119,11 @@ impl Default for OutboxTimers {
     }
 }
 
-/// A message's state as the user sees it.
+/// A message's state as the user sees it. `Sent`, `Waiting` and `Checking`
+/// are shown only once every piece was heard repeated, listed by a depot or
+/// reported transmitted by Meshkeep firmware; until then the message shows
+/// `Queued`, whatever the internal timers have moved it on to. No timer alone
+/// ever claims a message went out (meshkeep-spec #138).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OutboxState {
     Queued,
@@ -266,7 +272,8 @@ struct Piece {
     custody: heapless::Vec<Custody, MAX_PINNED>,
     /// Marked evicted by a recorded depot: never resent or re-supplied.
     evicted: bool,
-    /// The flood was heard repeated or reported transmitted.
+    /// The flood was heard repeated, listed by a depot or reported
+    /// transmitted.
     echoed: bool,
     flood_handle: Option<u32>,
     /// Attempt values still to reuse when re-supplying, newest first: the
@@ -380,9 +387,17 @@ impl Message {
         }
     }
 
+    /// Every piece heard repeated, listed by a depot or reported
+    /// transmitted. Persisted once true.
+    fn transmitted(&self) -> bool {
+        self.flooded && self.pieces.iter().all(|p| p.echoed)
+    }
+
     fn state(&self) -> OutboxState {
+        let shown_sent = self.transmitted();
         match self.phase {
             Phase::Queued => OutboxState::Queued,
+            Phase::Sent | Phase::Waiting | Phase::Checking if !shown_sent => OutboxState::Queued,
             Phase::Sent => OutboxState::Sent,
             Phase::Waiting => OutboxState::Waiting,
             Phase::Checking => OutboxState::Checking,
@@ -603,6 +618,15 @@ impl Outbox {
             .map(Message::state)
     }
 
+    /// The internal phase, which can be ahead of the state shown.
+    #[cfg(test)]
+    fn phase_of(&self, message: &MessageId) -> Option<Phase> {
+        self.messages
+            .iter()
+            .find(|m| m.id == *message)
+            .map(|m| m.phase)
+    }
+
     /// Feeds one input and runs every timer that is due.
     pub fn handle(
         &mut self,
@@ -765,6 +789,7 @@ impl Outbox {
         for m in &mut self.messages {
             let mut touched = false;
             let mut confirmed = false;
+            let was = m.transmitted();
             if flood && hops >= 1 {
                 for p in &mut m.pieces {
                     if p.hashes.first() == Some(&hash) && !p.echoed {
@@ -794,7 +819,7 @@ impl Outbox {
                 persist(m, out);
             }
             if touched {
-                echo_check(m, now, self.timers.check0, out);
+                echo_check(m, was, now, self.timers.check0, out);
             }
         }
     }
@@ -802,6 +827,7 @@ impl Outbox {
     fn on_transmitted(&mut self, now: Millis, handle: u32, out: &mut Vec<OutboxOutput>) {
         for m in &mut self.messages {
             let mut touched = false;
+            let was = m.transmitted();
             for p in &mut m.pieces {
                 if p.flood_handle == Some(handle) {
                     p.flood_handle = None;
@@ -824,7 +850,7 @@ impl Outbox {
                 }
             }
             if touched {
-                echo_check(m, now, self.timers.check0, out);
+                echo_check(m, was, now, self.timers.check0, out);
             }
         }
     }
@@ -1001,6 +1027,7 @@ impl Outbox {
 
         for i in 0..self.messages.len() {
             let m = &mut self.messages[i];
+            let was = m.transmitted();
             let mut changed = false;
             for p in &mut m.pieces {
                 if p.evicted || p.has_custody_at(depot) {
@@ -1017,6 +1044,8 @@ impl Outbox {
                         attempt: a as u8,
                         evicted: false,
                     });
+                    // A depot listing it means it went out.
+                    p.echoed = true;
                     changed = true;
                 }
             }
@@ -1024,7 +1053,6 @@ impl Outbox {
                 continue;
             }
             if m.phase == Phase::Queued && m.flooded {
-                // A depot listing it means it went out.
                 m.phase = Phase::Sent;
                 emit_state(m, out);
             }
@@ -1033,6 +1061,11 @@ impl Outbox {
                 persist(m, out);
             } else if m.flooded && m.all_held() {
                 self.enter_stored(i, out);
+            } else {
+                emit_state(m, out);
+                if !was && m.transmitted() {
+                    persist(m, out);
+                }
             }
         }
 
@@ -1220,6 +1253,7 @@ impl Outbox {
             return;
         }
         let backoff_before = self.messages[i].backoff;
+        let was = self.messages[i].transmitted();
         {
             let m = &mut self.messages[i];
             m.backoff = self.timers.check0;
@@ -1238,12 +1272,19 @@ impl Outbox {
                         attempt: e.attempt,
                         evicted: false,
                     });
+                    // A depot listing it means it went out.
+                    p.echoed = true;
                 }
             }
         }
         if self.messages[i].all_held() {
             self.enter_stored(i, out);
             return;
+        }
+        if !was && self.messages[i].transmitted() {
+            let m = &mut self.messages[i];
+            emit_state(m, out);
+            persist(m, out);
         }
         let faulty = self.messages[i]
             .pieces
@@ -2269,13 +2310,28 @@ impl Outbox {
     }
 }
 
-/// Queued and every flood heard repeated or reported sent: `Sent`, and
-/// `CHECK0` starts again.
-fn echo_check(m: &mut Message, now: Millis, check0: Millis, out: &mut Vec<OutboxOutput>) {
-    if m.phase == Phase::Queued && m.flooded && m.pieces.iter().all(|p| p.echoed) {
+/// Called after a piece was marked echoed, with `was` the message's
+/// `transmitted()` before. Queued and every flood heard repeated or reported
+/// sent: `Sent`, and `CHECK0` starts again. Whatever the phase, the first
+/// time every piece is confirmed the record is persisted and the shown state
+/// moves on from Queued.
+fn echo_check(
+    m: &mut Message,
+    was: bool,
+    now: Millis,
+    check0: Millis,
+    out: &mut Vec<OutboxOutput>,
+) {
+    if !m.transmitted() {
+        return;
+    }
+    if m.phase == Phase::Queued {
         m.phase = Phase::Sent;
         m.timer = Some(now.saturating_add(check0));
-        emit_state(m, out);
+    }
+    emit_state(m, out);
+    if !was {
+        persist(m, out);
     }
 }
 
@@ -2299,7 +2355,8 @@ fn persist(m: &Message, out: &mut Vec<OutboxOutput>) {
 
 // ---- codec ----
 //
-// Record: version (1) || flags (1: bit 0 flooded, bit 1 stored) ||
+// Record: version (1) || flags (1: bit 0 flooded, bit 1 stored, bit 2
+// transmitted) ||
 // message ID (18) || timestamp (4) || text length (2) || text ||
 // pieces (1) || per piece: attempts sent (1) || evicted (1) || custody
 // count (1) || per record: depot (4) || epoch (2) || attempt (1) ||
@@ -2424,7 +2481,9 @@ fn read_path(r: &mut Reader) -> Result<Path, Error> {
 fn encode_record(m: &Message) -> Vec<u8> {
     let mut w = Vec::new();
     w.push(RECORD_VERSION);
-    let flags = u8::from(m.flooded) | (u8::from(m.phase == Phase::Stored) << 1);
+    let flags = u8::from(m.flooded)
+        | (u8::from(m.phase == Phase::Stored) << 1)
+        | (u8::from(m.transmitted()) << 2);
     w.push(flags);
     put_id(&mut w, &m.id);
     put_u32(&mut w, m.timestamp);
@@ -2459,7 +2518,7 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         return Err(Error::UnknownVersion);
     }
     let flags = r.u8()?;
-    if flags & !3 != 0 {
+    if flags & !7 != 0 || (flags & 4 != 0 && flags & 1 == 0) {
         return Err(Error::Invalid("record flags"));
     }
     let id = get_id(r)?;
@@ -2526,6 +2585,7 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
     }
     let flooded = flags & 1 != 0;
     let stored = flags & 2 != 0;
+    let transmitted = flags & 4 != 0;
     let mut m = Message {
         id,
         timestamp,
@@ -2552,7 +2612,9 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
             if p.hashes.is_empty() {
                 return Err(Error::Invalid("flooded without attempt 0"));
             }
-            p.echoed = true;
+            // Only a persisted confirmation counts: a message flooded but
+            // never confirmed shows Queued again after a restart.
+            p.echoed = transmitted || !p.custody.is_empty();
         }
         m.phase = if stored && m.all_held() {
             Phase::Stored

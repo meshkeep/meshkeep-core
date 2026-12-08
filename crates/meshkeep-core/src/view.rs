@@ -9,7 +9,9 @@
 //! two digests is a conflict. Own messages enter with
 //! [`ChannelView::insert_own`] when queued, and their state follows the
 //! [`Outbox`] outputs fed to [`ChannelView::apply`], so Discarded and
-//! Retired are shown.
+//! Retired are shown. An own message shows Queued until it is heard
+//! repeated, listed by a depot or reported transmitted by Meshkeep firmware;
+//! the outbox's timers never move what is shown on their own.
 //!
 //! Memory. The view keeps at most [`MAX_SLOTS`] sequences. Past that it drops
 //! the oldest by first receipt, never a message still live in the outbox,
