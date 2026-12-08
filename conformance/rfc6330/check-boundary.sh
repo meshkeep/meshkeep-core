@@ -17,7 +17,10 @@ while IFS= read -r f; do
     case "$f" in
         crates/meshkeep-core/src/fec/*|crates/meshkeep-core/Cargo.toml) continue ;;
     esac
-    if sed -E 's/feature[[:space:]]*=[[:space:]]*"raptorq"//g' "$f" | grep -Iqi raptorq; then
+    # Also allowed: another crate's Cargo.toml enabling meshkeep-core's own
+    # raptorq feature, on the meshkeep-core dependency line only.
+    if sed -E -e 's/feature[[:space:]]*=[[:space:]]*"raptorq"//g' \
+              -e '/^[[:space:]]*meshkeep-core[[:space:]]*=.*features[[:space:]]*=/ s/"raptorq"//g' "$f" | grep -Iqi raptorq; then
         bad "$f names raptorq outside crates/meshkeep-core/src/fec/"
     fi
 done < <(grep -rIil raptorq crates || true)
