@@ -24,10 +24,14 @@ use crate::types::{DepotId, StoreEpoch};
 
 pub mod announce;
 pub mod list;
+pub mod replay;
+pub mod request;
 pub mod status;
 
 pub use announce::Announce;
 pub use list::List;
+pub use replay::{open_replay, seal_replay};
+pub use request::{Op, Request};
 pub use status::{Status, StatusCode};
 
 type HmacSha256 = Hmac<Sha256>;
