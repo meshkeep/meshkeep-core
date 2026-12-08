@@ -233,6 +233,29 @@ impl MemberConfig {
     }
 }
 
+/// Where a message reached the member from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReceiveSource {
+    /// The flood itself, heard on air by the radio.
+    Live,
+    /// A depot gave it back: a reply to a request, or recovered from a push.
+    Depot,
+    /// A stock companion decrypted it and handed it over as channel data,
+    /// which it also does from its offline queue for the time the app was
+    /// away.
+    CompanionQueue,
+}
+
+/// What the radio reported about the exact packet the host passes in with
+/// [`Member::on_rx_with`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RxMeta {
+    /// Signal-to-noise ratio in quarter dB, as the companion reports it.
+    pub snr_x4: i8,
+    /// RSSI in dBm.
+    pub rssi: i8,
+}
+
 /// What the user interface is told, in order.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -262,10 +285,16 @@ pub enum MemberEvent {
     },
     /// A new readable message from another member: a text, or a long
     /// message just decoded.
+    ///
+    /// `source` is how this copy reached the member. `rx` is what the radio
+    /// reported for that exact packet, and only when `source` is
+    /// [`ReceiveSource::Live`] and the host passed it in.
     Message {
         id: MessageId,
         sender_ts: u32,
         text: String,
+        source: ReceiveSource,
+        rx: Option<RxMeta>,
     },
     /// A sequence of a stream is missing.
     Gap { stream: StreamKey, sequence: u32 },
@@ -632,6 +661,17 @@ impl Member {
     /// malformed or foreign is ignored. Returns true when it decoded as a
     /// raw packet.
     pub fn on_rx(&mut self, now: Now, bytes: &[u8], rng: &mut impl RngCore) -> bool {
+        self.on_rx_with(now, bytes, None, rng)
+    }
+
+    /// [`Member::on_rx`] with what the radio reported for this packet.
+    pub fn on_rx_with(
+        &mut self,
+        now: Now,
+        bytes: &[u8],
+        meta: Option<RxMeta>,
+        rng: &mut impl RngCore,
+    ) -> bool {
         if !self.started {
             return false;
         }
@@ -639,7 +679,7 @@ impl Member {
             return false;
         };
         if raw.payload_type == PT_GRP_DATA {
-            self.on_channel_payload(now, &raw.payload, rng);
+            self.on_channel_payload(now, &raw.payload, ReceiveSource::Live, meta, rng);
         }
         self.feed_outbox(now, OutboxInput::RawHeard { raw: &raw }, rng);
         for i in 0..self.syncs.len() {
@@ -655,7 +695,7 @@ impl Member {
             return;
         }
         if let Ok(payload) = channel::seal(&self.keys, rec) {
-            self.on_channel_payload(now, &payload, rng);
+            self.on_channel_payload(now, &payload, ReceiveSource::CompanionQueue, None, rng);
         }
     }
 
@@ -1010,7 +1050,9 @@ impl Member {
         for o in outs {
             match o {
                 SyncOutput::Transmit { raw } => self.push_tx(Group::Sync(depot), raw, None),
-                SyncOutput::Deliver { payload } => self.on_channel_payload(now, &payload, rng),
+                SyncOutput::Deliver { payload } => {
+                    self.on_channel_payload(now, &payload, ReceiveSource::Depot, None, rng)
+                }
                 SyncOutput::EpochConfirmed { depot, epoch } => {
                     self.feed_outbox(now, OutboxInput::EpochConfirmed { depot, epoch }, rng);
                 }
@@ -1027,7 +1069,14 @@ impl Member {
         }
     }
 
-    fn on_channel_payload(&mut self, now: Now, payload: &[u8], rng: &mut impl RngCore) {
+    fn on_channel_payload(
+        &mut self,
+        now: Now,
+        payload: &[u8],
+        source: ReceiveSource,
+        meta: Option<RxMeta>,
+        rng: &mut impl RngCore,
+    ) {
         let Ok(rec) = channel::open(&self.keys, payload) else {
             return;
         };
@@ -1057,6 +1106,8 @@ impl Member {
                         id: MessageId::from_header(hdr, *tag),
                         sender_ts: hdr.timestamp,
                         text: String::from(t.as_str()),
+                        source,
+                        rx: meta,
                     });
                 }
                 (Heard::Long(t), Content::Coded { digest, .. }) if from_other => {
@@ -1064,6 +1115,8 @@ impl Member {
                         id: MessageId::from_header(hdr, *digest),
                         sender_ts: hdr.timestamp,
                         text: t,
+                        source,
+                        rx: meta,
                     });
                 }
                 (Heard::New, Content::InviteUpdate(u)) => {

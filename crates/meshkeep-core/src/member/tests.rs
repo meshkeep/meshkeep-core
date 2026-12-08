@@ -702,3 +702,85 @@ fn queues_stay_bounded_when_the_host_never_drains() {
     assert!(st.outputs_waiting as usize <= MAX_OUTPUTS);
     assert!(st.events_dropped > 0);
 }
+
+fn first_message(h: &H) -> (ReceiveSource, Option<RxMeta>) {
+    h.events
+        .iter()
+        .find_map(|e| match e {
+            MemberEvent::Message { source, rx, .. } => Some((*source, *rx)),
+            _ => None,
+        })
+        .expect("a message event")
+}
+
+#[test]
+fn a_flood_heard_on_air_is_live_with_the_meta_of_that_packet() {
+    let mut h = H::new(&[D1]);
+    let meta = RxMeta {
+        snr_x4: -22,
+        rssi: -97,
+    };
+    let b = text_from(OTHER, 0, "live").encode().unwrap();
+    let now = h.now();
+    assert!(h.m.on_rx_with(now, &b, Some(meta), &mut h.rng));
+    h.drain_ok();
+    assert_eq!(first_message(&h), (ReceiveSource::Live, Some(meta)));
+}
+
+#[test]
+fn a_flood_heard_without_meta_is_live_with_none() {
+    let mut h = H::new(&[D1]);
+    h.rx(&text_from(OTHER, 0, "live"));
+    h.drain_ok();
+    assert_eq!(first_message(&h), (ReceiveSource::Live, None));
+}
+
+#[test]
+fn a_meta_of_a_later_packet_is_not_attached_to_an_earlier_message() {
+    let mut h = H::new(&[D1]);
+    let first = RxMeta {
+        snr_x4: 8,
+        rssi: -60,
+    };
+    let second = RxMeta {
+        snr_x4: -40,
+        rssi: -110,
+    };
+    let now = h.now();
+    let a = text_from(OTHER, 0, "a").encode().unwrap();
+    let b = text_from(OTHER, 1, "b").encode().unwrap();
+    h.m.on_rx_with(now, &a, Some(first), &mut h.rng);
+    h.m.on_rx_with(now, &b, Some(second), &mut h.rng);
+    h.drain_ok();
+    let got: Vec<Option<RxMeta>> = h
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            MemberEvent::Message { rx, .. } => Some(*rx),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, vec![Some(first), Some(second)]);
+}
+
+#[test]
+fn a_companion_record_is_a_companion_queue_message_with_no_meta() {
+    let mut h = H::new(&[D1]);
+    let pkt = text_from(OTHER, 0, "queued");
+    let rec = channel::open(&keys(), &pkt.payload).unwrap();
+    let now = h.now();
+    h.m.on_channel_record(now, &rec, &mut h.rng);
+    h.drain_ok();
+    assert_eq!(first_message(&h), (ReceiveSource::CompanionQueue, None));
+}
+
+#[test]
+fn a_packet_a_depot_delivered_is_a_depot_message_with_no_meta() {
+    let mut h = H::new(&[D1]);
+    let pkt = text_from(OTHER, 0, "from the depot");
+    let now = h.now();
+    let payload = pkt.payload.iter().copied().collect();
+    h.m.apply_sync(now, D1, vec![SyncOutput::Deliver { payload }], &mut h.rng);
+    h.drain_ok();
+    assert_eq!(first_message(&h), (ReceiveSource::Depot, None));
+}
