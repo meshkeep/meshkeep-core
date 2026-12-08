@@ -26,8 +26,6 @@ pub const MAX_PREFIXES: usize = 16;
 /// only if every entry is unannounced, which needs this many arrivals between two
 /// polls; it is then counted, see [`Announcer::dropped_unannounced`].
 pub const MAX_QUEUED: usize = 256;
-/// Remembered arrival and reply areas; the one expiring soonest is dropped beyond this.
-pub const MAX_DYNAMIC_AREAS: usize = 32;
 /// Provisioned area paths kept.
 pub const MAX_PROVISIONED_AREAS: usize = 16;
 /// Lower-ID peers remembered.
@@ -42,8 +40,6 @@ pub struct AnnounceTimers {
     pub ann_gap: Millis,
     /// `IDLE_ANN`: idle announcement interval.
     pub idle_ann: Millis,
-    /// `AREA_TTL`: how long an arrival or reply path counts as an area.
-    pub area_ttl: Millis,
     /// How recent a lower-ID depot's zero-hop announcement must be to suppress ours.
     pub peer_window: Millis,
 }
@@ -54,7 +50,6 @@ impl Default for AnnounceTimers {
             hold: 20_000,
             ann_gap: 60_000,
             idle_ann: 30 * 60_000,
-            area_ttl: 6 * 3_600_000,
             peer_window: 10 * 60_000,
         }
     }
@@ -83,13 +78,6 @@ struct Queued {
 }
 
 #[derive(Clone, Debug)]
-struct Area {
-    path: Path,
-    /// None for a provisioned area, which never expires.
-    expires: Option<Millis>,
-}
-
-#[derive(Clone, Debug)]
 struct Peer {
     id: DepotId,
     at: Millis,
@@ -101,7 +89,8 @@ struct Peer {
 pub struct Announcer {
     own_id: DepotId,
     timers: AnnounceTimers,
-    areas: Vec<Area>,
+    /// Provisioned area paths; idle announcements go along these.
+    areas: Vec<Path>,
     queue: Vec<Queued>,
     peers: Vec<Peer>,
     hold_deadline: Option<Millis>,
@@ -135,16 +124,12 @@ fn merge(paths: Vec<Path>) -> Vec<Path> {
 }
 
 impl Announcer {
-    /// `area_paths` are the provisioned area paths; they never expire.
+    /// `area_paths` are the provisioned area paths.
     pub fn new(own_id: DepotId, area_paths: Vec<Path>, timers: AnnounceTimers) -> Self {
         let areas = area_paths
             .into_iter()
             .filter(|p| p.hops() > 0)
             .take(MAX_PROVISIONED_AREAS)
-            .map(|path| Area {
-                path,
-                expires: None,
-            })
             .collect();
         Self {
             own_id,
@@ -159,18 +144,16 @@ impl Announcer {
         }
     }
 
-    /// A packet was heard as `GRP_DATA` and is durable: queue its prefix and
-    /// remember its arrival path reversed as an area. Never call this for a
-    /// packet obtained by depot sync.
+    /// A packet was heard as `GRP_DATA` and is durable: queue its prefix, with
+    /// its arrival path reversed for the HOLD announcements. Never call this for
+    /// a packet obtained by depot sync.
     pub fn on_stored(&mut self, now: Millis, prefix: Prefix, arrival_path: &Path) {
         self.arm_idle(now);
         if self.queue.iter().any(|q| q.prefix == prefix) {
             return;
         }
         let area = if arrival_path.hops() > 0 {
-            let a = arrival_path.reversed();
-            self.remember_area(now, a.clone());
-            Some(a)
+            Some(arrival_path.reversed())
         } else {
             None
         };
@@ -200,14 +183,6 @@ impl Announcer {
     /// stopped polling while over [`MAX_QUEUED`] packets arrived.
     pub fn dropped_unannounced(&self) -> u64 {
         self.dropped
-    }
-
-    /// A reply went along `path` (the path the reply took): remember it as an area.
-    pub fn on_reply_path(&mut self, now: Millis, path: &Path) {
-        self.arm_idle(now);
-        if path.hops() > 0 {
-            self.remember_area(now, path.clone());
-        }
     }
 
     /// A depot of the same channel announced. Only zero-hop announcements from
@@ -258,7 +233,6 @@ impl Announcer {
         newest: impl Fn(usize) -> Vec<Prefix>,
     ) -> Vec<AnnouncePlan> {
         self.arm_idle(now);
-        self.areas.retain(|a| a.expires.is_none_or(|e| e > now));
         self.peers
             .retain(|p| now.saturating_sub(p.at) <= self.timers.peer_window);
 
@@ -330,16 +304,9 @@ impl Announcer {
             if self.suppressed(now, &prefixes) {
                 return Vec::new();
             }
-            // Provisioned paths only (spec); remembered areas serve HOLD announcements.
-            let areas: Vec<Path> = self
-                .areas
-                .iter()
-                .filter(|a| a.expires.is_none())
-                .map(|a| a.path.clone())
-                .collect();
             let mut plans = Vec::new();
             plans.push(self.plan(now, None, &prefixes));
-            for a in merge(areas) {
+            for a in merge(self.areas.clone()) {
                 plans.push(self.plan(now, Some(a), &prefixes));
             }
             return plans;
@@ -369,32 +336,6 @@ impl Announcer {
         if self.idle_at.is_none() {
             self.idle_at = Some(now.saturating_add(self.timers.idle_ann));
         }
-    }
-
-    fn remember_area(&mut self, now: Millis, path: Path) {
-        let expires = now.saturating_add(self.timers.area_ttl);
-        if let Some(a) = self.areas.iter_mut().find(|a| a.path == path) {
-            if let Some(e) = a.expires.as_mut() {
-                *e = expires;
-            }
-            return;
-        }
-        let dynamic = self.areas.iter().filter(|a| a.expires.is_some()).count();
-        if dynamic >= MAX_DYNAMIC_AREAS
-            && let Some(i) = self
-                .areas
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.expires.is_some())
-                .min_by_key(|(_, a)| a.expires)
-                .map(|(i, _)| i)
-        {
-            self.areas.remove(i);
-        }
-        self.areas.push(Area {
-            path,
-            expires: Some(expires),
-        });
     }
 
     /// A lower-ID depot announced zero-hop within the window, and it listed
@@ -578,7 +519,6 @@ mod tests {
     fn idle_uses_provisioned_paths_only() {
         let mut a = ann(vec![path(&[7])]);
         a.on_stored(0, p(1), &path(&[1, 2]));
-        a.on_reply_path(0, &path(&[4, 5]));
         a.poll(20_000, none);
         a.poll(80_000, none);
         let plans = a.poll(80_000 + 1_800_000, none);
@@ -586,21 +526,16 @@ mod tests {
     }
 
     #[test]
-    fn arrival_and_reply_areas_expire_provisioned_do_not() {
+    fn hold_goes_along_arrival_path_and_idle_does_not() {
         let mut a = ann(vec![path(&[7])]);
         a.on_stored(0, p(1), &path(&[1, 2]));
-        a.on_reply_path(0, &path(&[4, 5]));
-        let paths = |a: &Announcer| -> Vec<Vec<u8>> {
-            a.areas.iter().map(|x| x.path.bytes().to_vec()).collect()
-        };
-        assert_eq!(paths(&a), vec![vec![7], vec![2, 1], vec![4, 5]]);
-        let ttl = AnnounceTimers::default().area_ttl;
-        a.poll(ttl - 1, none);
-        assert_eq!(paths(&a), vec![vec![7], vec![2, 1], vec![4, 5]]);
-        a.poll(ttl, none);
-        assert_eq!(paths(&a), vec![vec![7]]);
-        a.poll(ttl * 10, none);
-        assert_eq!(paths(&a), vec![vec![7]]);
+        let first = a.poll(20_000, none);
+        assert_eq!(vias(&first), vec![vec![], vec![2, 1]]);
+        let second = a.poll(80_000, none);
+        assert_eq!(vias(&second), vec![vec![], vec![2, 1]]);
+        // Idle uses the provisioned path only.
+        let idle = a.poll(80_000 + 1_800_000, |_| vec![p(1)]);
+        assert_eq!(vias(&idle), vec![vec![], vec![7]]);
     }
 
     #[test]
@@ -609,11 +544,9 @@ mod tests {
         for i in 0..2000u32 {
             let n = i as u8;
             a.on_stored(0, Prefix([n, (i >> 8) as u8, 1, 0]), &path(&[n, 1]));
-            a.on_reply_path(0, &path(&[n, 2]));
             a.on_peer_announce(0, DepotId([n, (i >> 8) as u8, 0, 0]), true, &[]);
         }
         assert!(a.queue.len() <= MAX_QUEUED);
-        assert!(a.areas.len() <= MAX_DYNAMIC_AREAS);
         assert_eq!(a.peers.len(), MAX_PEERS);
     }
 
