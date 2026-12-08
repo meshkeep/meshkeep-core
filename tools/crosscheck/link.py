@@ -22,9 +22,9 @@ MAC_LEN = 8
 EXPECTED_ANNOUNCE_COUNTER_BLOCK = "01020304341207000000110000000000"
 EXPECTED_STATUS_COUNTER_BLOCK = "01020304341207000000130000000000"
 EXPECTED_REPLAY_COUNTER_BLOCK = "01020304341207000000150500000000"
-EXPECTED_ANNOUNCE_BODY = "0300020004030201efbeadde42a1a2b1b2020102030405060708"
+EXPECTED_ANNOUNCE_BODY = "0d0c0b0a0300020004030201efbeadde42a1a2b1b2020102030405060708"
 EXPECTED_ANNOUNCE_PACKET = (
-    "6b11010203043412070000005e702f73bb2c6a68ff7c372225c025e41f2a77e22e48f98d478d1a74ceacaf621b78"
+    "6b1101020304341207000000507c2679bc2f6a6914c198fd88df2a8bef89d4519f4efd89438151f15292f57b6954b735019b"
 )
 EXPECTED_STATUS_PACKET = "6b130102030434120700000063571ff84dfd9098f01b342189a0a255"
 EXPECTED_LIST_PACKET = (
@@ -91,10 +91,11 @@ def seal(
 
 
 def announce_body(path_len: int, path: bytes, prefixes: list) -> bytes:
-    """Oldest age (2), held (2), newest index (4), fingerprint (4), the via
-    path, then the prefix count and prefixes."""
+    """Depot time (4), oldest age (2), held (2), newest index (4),
+    fingerprint (4), the via path, then the prefix count and prefixes."""
     return (
-        (3).to_bytes(2, "little")
+        (0x0A0B0C0D).to_bytes(4, "little")
+        + (3).to_bytes(2, "little")
         + (2).to_bytes(2, "little")
         + (0x01020304).to_bytes(4, "little")
         + (0xDEADBEEF).to_bytes(4, "little")
@@ -156,9 +157,9 @@ if __name__ == "__main__":
     check("status_packet", status_packet.hex(), EXPECTED_STATUS_PACKET)
     check("list_packet", list_packet.hex(), EXPECTED_LIST_PACKET)
 
-    # Sizes on air from the wire format: announce 34 + P + 4n, status 28,
+    # Sizes on air from the wire format: announce 38 + P + 4n, status 28,
     # list 26 + 4n, replay 12 + the stored payload.
-    check("announce_size", len(announce_packet), 34 + 4 + 2 * 4)
+    check("announce_size", len(announce_packet), 38 + 4 + 2 * 4)
     check("status_size", len(status_packet), 28)
     check("list_size", len(list_packet), 26 + 4 * 3)
     check("replay_size", len(replay_packet), 12 + 147)

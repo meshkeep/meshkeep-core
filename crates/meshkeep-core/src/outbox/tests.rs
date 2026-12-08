@@ -268,6 +268,8 @@ struct Depot {
     id: DepotId,
     epoch: StoreEpoch,
     counter: u32,
+    /// Depot time it reports, in seconds.
+    time: u32,
     held: Vec<PacketHash>,
     oldest_age: u16,
 }
@@ -278,6 +280,7 @@ impl Depot {
             id,
             epoch,
             counter: 0,
+            time: 0,
             held: Vec::new(),
             oldest_age: 0,
         }
@@ -307,6 +310,7 @@ impl Depot {
         prefixes: &[Prefix],
     ) -> RawPacket {
         let ann = Announce {
+            depot_time: self.time,
             oldest_age: self.oldest_age,
             held: self.held.len() as u16,
             newest_index: self.held.len() as u32,
@@ -380,7 +384,7 @@ impl Depot {
 
     fn status(&self, tag: [u8; 4], code: StatusCode, n: u8, bitmap: u16) -> RawPacket {
         let st = Status {
-            send_counter: self.counter,
+            depot_time: self.time,
             code,
             n,
             bitmap,
@@ -812,11 +816,11 @@ fn status_3_marks_depot_not_storing() {
 #[test]
 fn stale_status_refreshes_and_resends_once() {
     let (mut h, mut d, _, out) = checking_setup();
-    d.counter = 40;
+    d.time = 40;
     let st = d.answer(&out, StatusCode::Stale).unwrap();
     let out = h.heard(&st);
     let (req, _, _) = d.check_in(&out).expect("check resent at once");
-    assert_eq!(req.seen_counter, 40);
+    assert_eq!(req.depot_time, 40);
     let st = d.answer(&out, StatusCode::Stale).unwrap();
     let out = h.heard(&st);
     assert!(d.check_in(&out).is_none(), "only once");
@@ -832,6 +836,109 @@ fn stale_status_with_new_epoch_confirms_it() {
     let out = h.heard(&st);
     let (_, epoch, _) = d.check_in(&out).expect("checks again at once");
     assert_eq!(epoch, E2);
+}
+
+/// Answers the check in `out` with code 2 and depot time 0, which changes no
+/// depot time held, so the next check goes out after a backoff.
+fn over_limit_at_zero(h: &mut H, out: &[OutboxOutput]) {
+    let zero = Depot::new(D1, E1);
+    let st = zero.answer(out, StatusCode::OverLimit).unwrap();
+    h.heard(&st);
+}
+
+/// A check is pending to D1 in E1, and D1 announced `time`.
+fn timed_setup(time: u32) -> (H, Depot, Vec<OutboxOutput>) {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    d.time = time;
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let (_, out) = h.send("hello");
+    h.heard(&echo(&floods(&out)[0]));
+    let out = h.advance(h.timers.check0);
+    assert!(d.check_in(&out).is_some());
+    (h, d, out)
+}
+
+#[test]
+fn checks_stamp_exactly_the_largest_depot_time_learned() {
+    let (mut h, mut d, out) = timed_setup(5000);
+    // Three minutes on, the stamp is the value learned, not extrapolated.
+    let (req, _, _) = d.check_in(&out).unwrap();
+    assert_eq!(req.depot_time, 5000);
+    over_limit_at_zero(&mut h, &out);
+    // A replayed older announcement, MAC valid, does not lower it.
+    d.time = 1000;
+    h.heard(&d.announce_raw(E1, 1, &two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    assert_eq!(d.check_in(&out).unwrap().0.depot_time, 5000);
+    over_limit_at_zero(&mut h, &out);
+    // An announcement in another epoch counts for nothing.
+    d.time = 9000;
+    h.heard(&d.announce_raw(E2, 99, &two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    assert_eq!(d.check_in(&out).unwrap().0.depot_time, 5000);
+    over_limit_at_zero(&mut h, &out);
+    // A larger one in the current epoch raises it, even replayed.
+    h.heard(&d.announce_raw(E1, 1, &two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    assert_eq!(d.check_in(&out).unwrap().0.depot_time, 9000);
+}
+
+#[test]
+fn a_depot_time_learned_over_two_hours_ago_stamps_zero() {
+    let (mut h, d, mut out) = timed_setup(5000);
+    let learned = h.now - h.timers.check0;
+    let mut stamps = Vec::new();
+    while h.now < learned + 3 * 3_600_000 {
+        stamps.push((h.now - learned, d.check_in(&out).unwrap().0.depot_time));
+        over_limit_at_zero(&mut h, &out);
+        out = next_check(&mut h, &d);
+    }
+    assert!(stamps.iter().any(|&(age, _)| age > 2 * 3_600_000));
+    for (age, stamp) in stamps {
+        let want = if age <= 2 * 3_600_000 { 5000 } else { 0 };
+        assert_eq!(stamp, want, "age {age}");
+    }
+}
+
+#[test]
+fn a_status_answering_our_tag_refreshes_the_time() {
+    let (mut h, mut d, out) = timed_setup(5000);
+    d.time = 5200;
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    let (req, _, _) = d.check_in(&out).expect("resent once with a fresh tag");
+    assert_eq!(req.depot_time, 5200);
+    // A status naming a tag we never sent teaches nothing.
+    d.time = 7777;
+    h.heard(&d.status([9, 9, 9, 9], StatusCode::Done, 0, 0));
+    over_limit_at_zero(&mut h, &out);
+    let out = next_check(&mut h, &d);
+    assert_eq!(d.check_in(&out).unwrap().0.depot_time, 5200);
+}
+
+#[test]
+fn a_new_epoch_replaces_a_larger_time() {
+    // After a new log the depot's clock may restart lower than what the
+    // member holds; the code 1 status confirming the new epoch replaces it.
+    let (mut h, mut d, out) = timed_setup(90_000);
+    d.epoch = E2;
+    d.time = 300;
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    let (req, epoch, _) = d.check_in(&out).expect("checks again at once");
+    assert_eq!(epoch, E2);
+    assert_eq!(req.depot_time, 300);
+}
+
+#[test]
+fn depot_time_survives_a_snapshot() {
+    let (h, d, _) = timed_setup(5000);
+    let snap = h.ob.snapshot();
+    let ob = Outbox::from_snapshot(keys(), h.timers, &snap).unwrap();
+    assert_eq!(ob.snapshot(), snap);
+    let _ = d;
 }
 
 #[test]

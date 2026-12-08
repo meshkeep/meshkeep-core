@@ -324,6 +324,7 @@ mod tests {
         prefixes.push(Prefix([0x01, 0x02, 0x03, 0x04])).unwrap();
         prefixes.push(Prefix([0x05, 0x06, 0x07, 0x08])).unwrap();
         Announce {
+            depot_time: 0x0a0b_0c0d,
             oldest_age: 3,
             held: 2,
             newest_index: 0x0102_0304,
@@ -335,7 +336,7 @@ mod tests {
 
     fn sample_status() -> Status {
         Status {
-            send_counter: 0x0a0b_0c0d,
+            depot_time: 0x0a0b_0c0d,
             code: StatusCode::Done,
             n: 8,
             bitmap: 0x00ff,
@@ -409,15 +410,15 @@ mod tests {
         let body = sample_announce().encode_body();
         assert_eq!(
             body.as_slice(),
-            hex::<26>("0300020004030201efbeadde42a1a2b1b2020102030405060708")
+            hex::<30>("0d0c0b0a0300020004030201efbeadde42a1a2b1b2020102030405060708")
         );
 
         let sealed = seal(&keys, &hdr, 0, &body, true, 4).unwrap();
         assert_eq!(
             sealed.as_slice(),
-            hex::<46>(
-                "6b11010203043412070000005e702f73bb2c6a68ff7c372225c025e41f2a77\
-                 e22e48f98d478d1a74ceacaf621b78"
+            hex::<50>(
+                "6b1101020304341207000000507c2679bc2f6a6914c198fd88df2a8bef89d4\
+                 519f4efd89438151f15292f57b6954b735019b"
             )
         );
 

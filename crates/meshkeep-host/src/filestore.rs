@@ -8,9 +8,14 @@
 //! apart from damage to a durable record (a new log, so every channel needs a
 //! new epoch).
 //!
-//! Channel slots, epochs, arrival indices and send ceilings are recovered
-//! from the log itself: the newest checkpoint lists the channels. The host
-//! keeps no separate keyed record for the store.
+//! Channel slots, epochs, arrival indices, send ceilings and the time
+//! ceiling are recovered from the log itself: the newest checkpoint lists the
+//! channels. The host keeps no separate keyed record for the store.
+//!
+//! Each segment ends in a mark slot. Once a new segment is opened and synced,
+//! the old head gets a successor mark naming it, and nothing in the new
+//! segment is relied on before that mark is durable. A valid mark in the
+//! head at recovery means its successor was lost: the log is unrecoverable.
 //!
 //! Randomness is injected: the store ID of a new log comes from the caller's
 //! `ids` function. Times are the depot's running time; the log keeps whole
@@ -23,8 +28,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path as FsPath;
 
 use meshkeep_core::depot::store::{
-    Dropped, Fault, MAX_CHANNELS, MAX_LIST, MAX_PAYLOAD, MIN_SEGMENT_BYTES, Recovery, SEND_RESERVE,
-    Slot, Store, StoreError,
+    Dropped, Fault, MAX_CHANNELS, MAX_LIST, MAX_PAYLOAD, MIN_SEGMENT_BYTES, Raised, Recovery,
+    SEND_RESERVE, START_SKIP_S, Slot, Store, StoreError, TIME_RESERVE_S,
 };
 use meshkeep_core::{Millis, PacketHash, Path, Prefix, StoreEpoch};
 
@@ -35,14 +40,18 @@ const HEADER_BYTES: u32 = 20;
 const MAX_APPEND: u32 = 1024;
 const KIND_PACKET: u8 = 1;
 const KIND_CHECKPOINT: u8 = 2;
+const KIND_MARK: u8 = 3;
 /// Framing bytes: length (2), kind (1) and CRC (4).
 const FRAME: usize = 7;
 const PACKET_FIXED: usize = 20;
-const CHECKPOINT_FIXED: usize = 13;
-const CHANNEL_BYTES: usize = 107;
-const HOUR_COUNTERS: usize = 96;
-/// Running time between checkpoints, in seconds.
-const CHECKPOINT_SECS: u32 = 600;
+/// Checkpoint body before the channels: n (1), running time (4), time
+/// ceiling (4), tail sequence (4), gap from (4).
+const CHECKPOINT_FIXED: usize = 17;
+const CHANNEL_BYTES: usize = 11;
+/// Successor mark body: successor sequence (4), successor block (4).
+const MARK_BODY: usize = 8;
+/// Mark slot bytes before rounding up to the program unit.
+const MARK_SLOT: u32 = 16;
 
 // ---------------------------------------------------------------------------
 // Device
@@ -270,6 +279,7 @@ struct CpChan {
 
 struct Cp {
     time: u32,
+    ceiling: u32,
     tail: u32,
     gap: u32,
     chans: Vec<CpChan>,
@@ -278,6 +288,8 @@ struct Cp {
 enum Item {
     Packet(Ent),
     Checkpoint(Cp),
+    /// A successor mark: the next segment's sequence and block.
+    Mark(u32, u32),
 }
 
 /// Reads and checks the record at `off`; `None` is "not a valid record".
@@ -288,7 +300,7 @@ fn read_item(buf: &[u8], off: usize, store_id: u32, seq: u32) -> Option<(Item, u
     }
     let rec = buf.get(off..off + len)?;
     let kind = rec[2];
-    if kind != KIND_PACKET && kind != KIND_CHECKPOINT {
+    if !(KIND_PACKET..=KIND_MARK).contains(&kind) {
         return None;
     }
     let crc = le32(&rec[len - 4..]);
@@ -296,7 +308,12 @@ fn read_item(buf: &[u8], off: usize, store_id: u32, seq: u32) -> Option<(Item, u
         return None;
     }
     let body = &rec[3..len - 4];
-    let item = if kind == KIND_PACKET {
+    let item = if kind == KIND_MARK {
+        if body.len() != MARK_BODY {
+            return None;
+        }
+        Item::Mark(le32(&body[0..4]), le32(&body[4..8]))
+    } else if kind == KIND_PACKET {
         if body.len() < PACKET_FIXED {
             return None;
         }
@@ -337,8 +354,9 @@ fn read_item(buf: &[u8], off: usize, store_id: u32, seq: u32) -> Option<(Item, u
             .collect();
         Item::Checkpoint(Cp {
             time: le32(&body[1..5]),
-            tail: le32(&body[5..9]),
-            gap: le32(&body[9..13]),
+            ceiling: le32(&body[5..9]),
+            tail: le32(&body[9..13]),
+            gap: le32(&body[13..17]),
             chans,
         })
     };
@@ -385,7 +403,10 @@ struct State {
     live: VecDeque<Seg>,
     chans: Vec<Chan>,
     last_now_s: u32,
-    last_cp_s: u32,
+    /// Highest time ceiling in any checkpoint of the live log.
+    time_ceiling: u32,
+    /// The head's predecessor has no valid successor mark.
+    need_mark: bool,
 }
 
 enum Loaded {
@@ -400,8 +421,12 @@ enum Loaded {
 enum Payload<'a> {
     /// A packet body.
     Packet(&'a [u8]),
-    /// A checkpoint, with one channel's ceiling replaced.
-    Checkpoint(Option<(Slot, u32)>),
+    /// A checkpoint, with one channel's send ceiling and the time ceiling
+    /// replaced by raised values.
+    Checkpoint {
+        send: Option<(Slot, u32)>,
+        time: Option<u32>,
+    },
 }
 
 fn round_up(n: u32, unit: u32) -> u32 {
@@ -414,6 +439,8 @@ pub struct FileStore<D: Device = FileDevice> {
     cfg: Config,
     reserve: u32,
     header_len: u32,
+    /// Mark slot bytes at the end of every segment.
+    mark_len: u32,
     ids: Box<dyn FnMut() -> u32>,
     store_id: u32,
     live: VecDeque<Seg>,
@@ -426,8 +453,13 @@ pub struct FileStore<D: Device = FileDevice> {
     fault: Option<Fault>,
     /// A checkpoint has been written since the start.
     resumed: bool,
+    /// The head's predecessor still needs its successor mark.
+    need_mark: bool,
     last_now_s: u32,
-    last_cp_s: u32,
+    /// The newest durable time ceiling, in seconds.
+    time_ceiling: u32,
+    /// This start's restart point.
+    restart: u32,
     fail_writes_all: bool,
     fail_writes_next: u32,
     fail_reads_all: bool,
@@ -467,6 +499,7 @@ impl<D: Device> FileStore<D> {
             cfg,
             reserve: cfg.reserve(),
             header_len: round_up(HEADER_BYTES, cfg.prog_size),
+            mark_len: round_up(MARK_SLOT, cfg.prog_size),
             ids,
             store_id: 0,
             live: VecDeque::new(),
@@ -476,8 +509,10 @@ impl<D: Device> FileStore<D> {
             dropped: Vec::new(),
             fault: None,
             resumed: false,
+            need_mark: false,
             last_now_s: 0,
-            last_cp_s: 0,
+            time_ceiling: 0,
+            restart: 0,
             fail_writes_all: false,
             fail_writes_next: 0,
             fail_reads_all: false,
@@ -486,7 +521,7 @@ impl<D: Device> FileStore<D> {
             fail_writes_skip: 0,
             fail_syncs_skip: 0,
         };
-        let rec = s.reload()?;
+        let rec = s.reload(true)?;
         Ok((s, rec))
     }
 
@@ -643,7 +678,8 @@ impl<D: Device> FileStore<D> {
     /// Walks the records of a segment (depot-store.md, Recovery step 3).
     fn walk(&self, buf: &[u8], store_id: u32, seq: u32) -> Walk {
         let prog = self.cfg.prog_size as usize;
-        let size = buf.len();
+        // Records end before the mark slot, which is read on its own.
+        let size = buf.len().saturating_sub(self.mark_len as usize);
         let mut w = Walk {
             cps: Vec::new(),
             ents: Vec::new(),
@@ -659,8 +695,9 @@ impl<D: Device> FileStore<D> {
                 match item {
                     Item::Packet(e) if !first => w.ents.push(e),
                     Item::Checkpoint(c) => w.cps.push(c),
-                    Item::Packet(_) => {
-                        // A segment must start with a checkpoint.
+                    Item::Packet(_) | Item::Mark(..) => {
+                        // A segment starts with a checkpoint, and a mark
+                        // belongs only in the mark slot.
                         w.ok = false;
                         return w;
                     }
@@ -680,7 +717,7 @@ impl<D: Device> FileStore<D> {
             let e = off;
             let mut o = e + prog;
             while o < size {
-                if let Some((item, len)) = read_item(buf, o, store_id, seq) {
+                if let Some((item, len)) = read_item(&buf[..size], o, store_id, seq) {
                     match item {
                         Item::Checkpoint(c) if c.gap as usize == e => {
                             w.cps.push(c);
@@ -701,24 +738,77 @@ impl<D: Device> FileStore<D> {
         }
     }
 
-    fn reload(&mut self) -> Result<Recovery, StoreError> {
-        match self.load()? {
+    /// Reads the successor mark in a segment's mark slot, if it is valid
+    /// and names the next sequence.
+    fn read_mark(&mut self, block: u32, sid: u32, seq: u32) -> Result<Option<u32>, StoreError> {
+        let mut buf = vec![0u8; self.mark_len as usize];
+        self.read_retry(block, self.cfg.block_size - self.mark_len, &mut buf)?;
+        Ok(match read_item(&buf, 0, sid, seq) {
+            Some((Item::Mark(next, b), _)) if Some(next) == seq.checked_add(1) => Some(b),
+            _ => None,
+        })
+    }
+
+    /// Recovery. `at_start` sets the restart point from what is found; a
+    /// `STUCK` retry carries running time on.
+    fn reload(&mut self, at_start: bool) -> Result<Recovery, StoreError> {
+        let rec = match self.load()? {
             Loaded::Intact(st) => {
                 self.store_id = st.store_id;
                 self.live = st.live;
                 self.chans = st.chans;
-                self.last_now_s = st.last_now_s;
-                self.last_cp_s = st.last_cp_s;
                 self.retired.clear();
                 self.pending_free.clear();
                 self.resumed = false;
-                Ok(Recovery::Intact)
+                self.need_mark = st.need_mark;
+                self.set_time(at_start, st.time_ceiling, st.last_now_s);
+                Recovery::Intact
             }
             Loaded::NewLog { slots, max_seq } => {
+                let (ceiling, last) = self.scan_time()?;
+                self.set_time(at_start, ceiling, last);
                 self.create_log(max_seq)?;
-                Ok(Recovery::NewLog(slots))
+                Recovery::NewLog(slots)
+            }
+        };
+        Ok(rec)
+    }
+
+    fn set_time(&mut self, at_start: bool, found: u32, last_now_s: u32) {
+        if at_start {
+            self.time_ceiling = found;
+            self.restart = found.saturating_add(START_SKIP_S);
+            self.last_now_s = last_now_s.min(found);
+        } else {
+            self.time_ceiling = self.time_ceiling.max(found);
+        }
+    }
+
+    /// For a new log: the highest time ceiling in any valid checkpoint on
+    /// the device, or else the highest running time in any valid record.
+    fn scan_time(&mut self) -> Result<(u32, u32), StoreError> {
+        let mut ceiling = 0;
+        let mut last = 0;
+        let mut hb = [0u8; HEADER_BYTES as usize];
+        for b in 0..self.cfg.block_count {
+            self.read_retry(b, 0, &mut hb)?;
+            let Some((sid, seq)) = self.parse_header(&hb) else {
+                continue;
+            };
+            let buf = self.read_block(b)?;
+            let w = self.walk(&buf, sid, seq);
+            for c in &w.cps {
+                ceiling = ceiling.max(c.ceiling);
+                last = last.max(c.time);
+            }
+            for e in &w.ents {
+                last = last.max(e.arrival_s);
             }
         }
+        if ceiling == 0 {
+            ceiling = last;
+        }
+        Ok((ceiling, last))
     }
 
     fn load(&mut self) -> Result<Loaded, StoreError> {
@@ -762,6 +852,11 @@ impl<D: Device> FileStore<D> {
         };
         let head_walk = self.walk(&head_buf, sid, head_seq);
         drop(head_buf);
+        // A valid mark in the head: its successor was opened and relied on,
+        // and has been lost.
+        if self.read_mark(head_block, sid, head_seq)?.is_some() {
+            return new_log(slots_of(&head_walk), max_seq);
+        }
         if !head_walk.ok {
             return new_log(slots_of(&head_walk), max_seq);
         }
@@ -805,8 +900,8 @@ impl<D: Device> FileStore<D> {
                 fp: 0,
             })
             .collect();
-        let last_cp_s = newest_cp.time;
         let mut last_now_s = newest_cp.time;
+        let mut time_ceiling = 0u32;
 
         let mut live = VecDeque::new();
         let mut firsts: Vec<FirstCp> = Vec::new();
@@ -837,6 +932,8 @@ impl<D: Device> FileStore<D> {
                 first.chans.iter().map(|c| (c.slot, c.epoch)).collect(),
             ));
             for cp in &w.cps {
+                time_ceiling = time_ceiling.max(cp.ceiling);
+                last_now_s = last_now_s.max(cp.time);
                 for c in &cp.chans {
                     if let Some(ch) = chans
                         .iter_mut()
@@ -868,6 +965,13 @@ impl<D: Device> FileStore<D> {
         }
         debug_assert_eq!(live.back().map(|s| s.block), Some(head_block));
 
+        // Marked predecessor: if power was cut between opening the head and
+        // marking the segment before it, the first write marks it.
+        let need_mark = match run.len().checked_sub(2).map(|i| run[i]) {
+            Some((seq, block)) => self.read_mark(block, sid, seq)?.is_none(),
+            None => false,
+        };
+
         // FULL: an eviction happened while the channel existed. The oldest
         // live segment not being the log's first (its checkpoint has a gap)
         // says evictions happened before it opened; a rise of the tail in a
@@ -892,12 +996,13 @@ impl<D: Device> FileStore<D> {
             live,
             chans,
             last_now_s,
-            last_cp_s,
+            time_ceiling,
+            need_mark,
         }))
     }
 
     /// Starts a new log in block 0: new store ID, sequence above any found,
-    /// no channels.
+    /// no channels. Its checkpoint carries the time ceiling already set.
     fn create_log(&mut self, max_seq: u32) -> Result<(), StoreError> {
         let sid = (self.ids)();
         let seq = max_seq.checked_add(1).ok_or(StoreError::Geometry)?;
@@ -906,9 +1011,8 @@ impl<D: Device> FileStore<D> {
         self.live.clear();
         self.retired.clear();
         self.pending_free.clear();
-        self.last_now_s = 0;
-        self.last_cp_s = 0;
         self.resumed = true;
+        self.need_mark = false;
         if !self.write_segment(0, sid, seq, seq, 0) {
             self.fault = Some(Fault::Write);
             return Err(StoreError::Write);
@@ -933,10 +1037,17 @@ impl<D: Device> FileStore<D> {
         round_up(self.cp_len(), self.cfg.prog_size)
     }
 
-    fn cp_body(&self, tail: u32, gap: u32, over: Option<(Slot, u32)>) -> Vec<u8> {
+    fn cp_body(
+        &self,
+        tail: u32,
+        gap: u32,
+        over: Option<(Slot, u32)>,
+        time: Option<u32>,
+    ) -> Vec<u8> {
         let mut b = Vec::with_capacity(CHECKPOINT_FIXED + CHANNEL_BYTES * self.chans.len());
         b.push(self.chans.len() as u8);
         b.extend_from_slice(&self.last_now_s.to_le_bytes());
+        b.extend_from_slice(&time.unwrap_or(self.time_ceiling).to_le_bytes());
         b.extend_from_slice(&tail.to_le_bytes());
         b.extend_from_slice(&gap.to_le_bytes());
         for c in &self.chans {
@@ -948,8 +1059,6 @@ impl<D: Device> FileStore<D> {
             b.extend_from_slice(&c.epoch.to_le_bytes());
             b.extend_from_slice(&c.newest.to_le_bytes());
             b.extend_from_slice(&ceiling.to_le_bytes());
-            // Hour-boundary counters: the host depot does not keep them.
-            b.extend_from_slice(&[0u8; HOUR_COUNTERS]);
         }
         b
     }
@@ -957,7 +1066,12 @@ impl<D: Device> FileStore<D> {
     /// Writes a segment header and its first checkpoint, then syncs.
     fn write_segment(&mut self, block: u32, sid: u32, seq: u32, tail: u32, gap: u32) -> bool {
         let header = self.header_bytes(sid, seq);
-        let mut cp = frame(sid, seq, KIND_CHECKPOINT, &self.cp_body(tail, gap, None));
+        let mut cp = frame(
+            sid,
+            seq,
+            KIND_CHECKPOINT,
+            &self.cp_body(tail, gap, None, None),
+        );
         cp.resize(self.cp_padded() as usize, 0xFF);
         let hl = self.header_len;
         self.dev_write(block, 0, &header) && self.dev_write(block, hl, &cp) && self.dev_sync()
@@ -977,6 +1091,54 @@ impl<D: Device> FileStore<D> {
         }
         self.live.back_mut()?.used += rec.len() as u32;
         Some(off)
+    }
+
+    /// Writes the successor mark into `block`'s mark slot (segment `seq`),
+    /// naming `next` in `next_block`, then syncs.
+    fn write_mark(&mut self, block: u32, seq: u32, next: u32, next_block: u32) -> bool {
+        let mut body = [0u8; MARK_BODY];
+        body[..4].copy_from_slice(&next.to_le_bytes());
+        body[4..].copy_from_slice(&next_block.to_le_bytes());
+        let mut rec = frame(self.store_id, seq, KIND_MARK, &body);
+        rec.resize(self.mark_len as usize, 0xFF);
+        let off = self.cfg.block_size - self.mark_len;
+        self.dev_write(block, off, &rec) && self.dev_sync()
+    }
+
+    /// Bytes records may use in a segment, before its mark slot.
+    fn room(&self) -> u32 {
+        self.cfg.block_size - self.mark_len
+    }
+
+    /// At a start whose head's predecessor lacks its mark, the first write
+    /// marks it; if that fails, one more segment is opened, so the new head's
+    /// predecessor carries the mark instead.
+    fn ensure_marked(&mut self) -> Result<(), StoreError> {
+        if !self.need_mark {
+            return Ok(());
+        }
+        let n = self.live.len();
+        if n >= 2 {
+            let (pb, ps) = (self.live[n - 2].block, self.live[n - 2].seq);
+            let (hb, hs) = (self.live[n - 1].block, self.live[n - 1].seq);
+            if !self.write_mark(pb, ps, hs, hb) {
+                if !self.retired.contains(&pb) {
+                    self.retired.push(pb);
+                }
+                if let Err(e) = self.begin_segment() {
+                    if self.fault.is_none() {
+                        self.fault = Some(if e == StoreError::Full {
+                            Fault::Full
+                        } else {
+                            Fault::Write
+                        });
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.need_mark = false;
+        Ok(())
     }
 
     fn free_blocks(&self) -> u32 {
@@ -1039,8 +1201,38 @@ impl<D: Device> FileStore<D> {
         }
     }
 
-    /// Opens a new head segment, evicting first so the reserve stays free.
+    /// Opens a new head segment, evicting first so the reserve stays free,
+    /// then marks the old head. A mark that fails opens one more segment, so
+    /// the head's predecessor always carries a mark before anything in the
+    /// head is relied on.
     fn begin_segment(&mut self) -> Result<(), StoreError> {
+        for _ in 0..3 {
+            let prev = self.live.back().map(|s| (s.block, s.seq));
+            self.open_segment()?;
+            let Some((pb, ps)) = prev else {
+                return Ok(());
+            };
+            let Some((hb, hs)) = self.live.back().map(|s| (s.block, s.seq)) else {
+                return Err(StoreError::Write);
+            };
+            if self.write_mark(pb, ps, hs, hb) {
+                self.need_mark = false;
+                return Ok(());
+            }
+            self.need_mark = true;
+            if !self.retired.contains(&pb) {
+                self.retired.push(pb);
+            }
+            // The new head holds nothing yet; leave it and open another.
+            if let Some(h) = self.live.back_mut() {
+                h.sealed = true;
+            }
+        }
+        Err(StoreError::Write)
+    }
+
+    /// Opens a new head segment: header and first checkpoint, synced.
+    fn open_segment(&mut self) -> Result<(), StoreError> {
         let block = loop {
             let pick = self.pick_block();
             if self.free_blocks().saturating_sub(1) >= self.reserve
@@ -1079,7 +1271,6 @@ impl<D: Device> FileStore<D> {
         // The checkpoint just written carries the new tail.
         self.pending_free.clear();
         self.resumed = true;
-        self.last_cp_s = self.last_now_s;
         Ok(())
     }
 
@@ -1104,6 +1295,7 @@ impl<D: Device> FileStore<D> {
     /// A failed write retires the head and is repeated once in a fresh
     /// segment; a second failure faults the store. Returns the offset.
     fn place(&mut self, p: Payload) -> Result<u32, StoreError> {
+        self.ensure_marked()?;
         for attempt in 0..2 {
             let cp_cost = self.cp_padded();
             let (kind, need) = match &p {
@@ -1111,16 +1303,17 @@ impl<D: Device> FileStore<D> {
                     KIND_PACKET,
                     round_up((FRAME + b.len()) as u32, self.cfg.prog_size),
                 ),
-                Payload::Checkpoint(_) => (KIND_CHECKPOINT, cp_cost),
+                Payload::Checkpoint { .. } => (KIND_CHECKPOINT, cp_cost),
             };
             // After a start the first write is a resume checkpoint; the head
             // must hold it and the record that follows.
             let resume_first = !self.resumed && kind == KIND_PACKET;
             let total = if resume_first { cp_cost + need } else { need };
+            let room = self.room();
             let fits = self
                 .live
                 .back()
-                .is_some_and(|s| !s.sealed && s.used + total <= self.cfg.block_size);
+                .is_some_and(|s| !s.sealed && s.used + total <= room);
             if !fits {
                 match self.begin_segment() {
                     Ok(()) => {}
@@ -1144,11 +1337,10 @@ impl<D: Device> FileStore<D> {
             let mut done = true;
             if !self.resumed && kind == KIND_PACKET {
                 let gap = self.live.back().map_or(0, |s| s.used);
-                let body = self.cp_body(tail, gap, None);
+                let body = self.cp_body(tail, gap, None, None);
                 done = self.emit(KIND_CHECKPOINT, &body).is_some();
                 if done {
                     self.resumed = true;
-                    self.last_cp_s = self.last_now_s;
                 }
             }
             let off = if !done {
@@ -1156,17 +1348,16 @@ impl<D: Device> FileStore<D> {
             } else {
                 match &p {
                     Payload::Packet(b) => self.emit(KIND_PACKET, b),
-                    Payload::Checkpoint(over) => {
+                    Payload::Checkpoint { send, time } => {
                         let gap = if self.resumed {
                             0
                         } else {
                             self.live.back().map_or(0, |s| s.used)
                         };
-                        let body = self.cp_body(tail, gap, *over);
+                        let body = self.cp_body(tail, gap, *send, *time);
                         let off = self.emit(KIND_CHECKPOINT, &body);
                         if off.is_some() {
                             self.resumed = true;
-                            self.last_cp_s = self.last_now_s;
                         }
                         off
                     }
@@ -1227,7 +1418,10 @@ impl<D: Device> FileStore<D> {
     /// Writes a checkpoint for a provisioning change; undoes `undo` if the
     /// write fails.
     fn checkpoint_or_undo(&mut self, undo: impl FnOnce(&mut Self)) -> Result<(), StoreError> {
-        match self.place(Payload::Checkpoint(None)) {
+        match self.place(Payload::Checkpoint {
+            send: None,
+            time: None,
+        }) {
             Ok(_) => Ok(()),
             Err(e) => {
                 undo(self);
@@ -1345,11 +1539,14 @@ impl<D: Device> Store for FileStore<D> {
             .chan(slot)
             .and_then(|c| c.newest.checked_add(1))
             .ok_or(StoreError::IndexExhausted)?;
+        // No running time above the durable ceiling is used: the start's
+        // raise, or a raise once `now` reaches the ceiling, comes first.
         let now_s = u32::try_from(now / 1000).unwrap_or(u32::MAX);
-        self.last_now_s = self.last_now_s.max(now_s);
-        if self.last_now_s >= self.last_cp_s.saturating_add(CHECKPOINT_SECS) {
-            self.place(Payload::Checkpoint(None))?;
+        if self.time_ceiling < self.restart || now_s >= self.time_ceiling {
+            self.raise_ceilings(true, None)?;
         }
+        let now_s = now_s.min(self.time_ceiling);
+        self.last_now_s = self.last_now_s.max(now_s);
         let mut body = Vec::with_capacity(PACKET_FIXED + path.bytes().len() + payload.len());
         body.push(slot);
         body.extend_from_slice(&epoch.to_le_bytes());
@@ -1483,19 +1680,61 @@ impl<D: Device> Store for FileStore<D> {
         self.chan(slot).map_or(0, |c| c.ceiling)
     }
 
-    fn raise_send_ceiling(&mut self, slot: Slot) -> Result<u32, StoreError> {
+    fn restart_point(&self) -> u32 {
+        self.restart
+    }
+
+    fn time_ceiling(&self) -> u32 {
+        self.time_ceiling
+    }
+
+    fn raise_ceilings(&mut self, time: bool, slot: Option<Slot>) -> Result<Raised, StoreError> {
         self.check_ready()?;
-        let new = self
-            .chan_mut(slot)?
-            .ceiling
-            .checked_add(SEND_RESERVE)
-            .ok_or(StoreError::CounterExhausted)?;
-        // Two checkpoints carrying the new ceiling, one after the other; it
-        // is used only once both are durable.
-        self.place(Payload::Checkpoint(Some((slot, new))))?;
-        self.place(Payload::Checkpoint(Some((slot, new))))?;
-        self.chan_mut(slot)?.ceiling = new;
-        Ok(new)
+        let send = match slot {
+            Some(slot) => Some((
+                slot,
+                self.chan_mut(slot)?
+                    .ceiling
+                    .checked_add(SEND_RESERVE)
+                    .ok_or(StoreError::CounterExhausted)?,
+            )),
+            None => None,
+        };
+        let time = time || self.time_ceiling < self.restart;
+        let new_time = if time {
+            Some(
+                self.time_ceiling
+                    .max(self.restart)
+                    .checked_add(TIME_RESERVE_S)
+                    .ok_or(StoreError::CounterExhausted)?,
+            )
+        } else {
+            None
+        };
+        if new_time.is_none() && send.is_none() {
+            return Ok(Raised {
+                time: self.time_ceiling,
+                send: None,
+            });
+        }
+        // Two checkpoints carrying the new ceilings, one after the other;
+        // they are used only once both are durable.
+        let p = || Payload::Checkpoint {
+            send,
+            time: new_time,
+        };
+        self.place(p())?;
+        self.place(p())?;
+        if let Some(t) = new_time {
+            self.time_ceiling = t;
+        }
+        if let Some((slot, v)) = send {
+            self.chan_mut(slot)?.ceiling = v;
+        }
+        Ok(Raised {
+            time: self.time_ceiling,
+            send: send.map(|s| s.1),
+        })
     }
 
     fn fault(&self) -> Option<Fault> {
@@ -1506,7 +1745,7 @@ impl<D: Device> Store for FileStore<D> {
         if self.fault.is_none() {
             return Ok(Recovery::Intact);
         }
-        let rec = self.reload().inspect_err(|e| {
+        let rec = self.reload(false).inspect_err(|e| {
             self.fault = Some(match e {
                 StoreError::Read => Fault::Read,
                 _ => Fault::Write,
