@@ -15,12 +15,23 @@
 //! epoch, that it no longer holds the piece.
 //!
 //! Persistence follows the core interface: a [`OutboxOutput::Persist`] is
-//! emitted when a message is created, before its first send, when it is
-//! Stored or its custody changes while Stored, when it leaves Stored, and
-//! (with an empty value) when it is retired. Never per retry or per timer.
-//! No `Millis` value is persisted; [`Outbox::restore`] and [`Outbox::start`]
-//! rebuild a message and re-arm its timers. [`Outbox::snapshot`] is the
-//! whole in-memory state, timers included, for a simulator to fork a run.
+//! emitted when a message is created, before its first send, before a new
+//! block of attempt values is used, when a resend to a depot is confirmed
+//! (at most twice per depot), when it is Stored or its custody changes while
+//! Stored, when it leaves Stored, and (with an empty value) when it is
+//! retired or discarded. [`OutboxOutput::PersistStream`] carries the sender
+//! stream before any transmit that uses its next sequence. No `Millis` value
+//! is persisted.
+//!
+//! After a restart the host calls [`Outbox::new`] with the stream last
+//! persisted and the invite it holds, [`Outbox::restore`] for each message
+//! record, then [`Outbox::start`] with the epochs member sync has confirmed
+//! (member sync persists them; the outbox does not). A record `restore`
+//! refuses (newer version, damaged) is kept by the host and reported to the
+//! user; the message is not in the outbox. The app sets the radio's clock
+//! from the phone; with no wall clock the validity window is advisory.
+//! [`Outbox::snapshot`] is the whole in-memory state, timers included, for a
+//! simulator to fork a run.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,7 +39,7 @@ use alloc::vec::Vec;
 use rand_core::RngCore;
 
 use crate::error::Error;
-use crate::identity::packet_hash;
+use crate::identity::{packet_hash, transport_code};
 use crate::keys::MemberKeys;
 use crate::link::request::{MAX_CHECK_HASHES, MAX_REPLY_PATH};
 use crate::link::{self, Announce, LinkKind, Op, Request, Status, StatusCode};
@@ -48,6 +59,9 @@ pub const MAX_PINNED: usize = 8;
 const MAX_PIECES: usize = 5;
 /// Attempt values per piece: 0 to 15.
 const ATTEMPTS: u8 = 16;
+/// Attempt values reserved per record write, so none is reused after a
+/// restart and a record is written at most twice per piece for them.
+const ATTEMPT_BLOCK: u8 = 8;
 /// Confirmed epochs remembered per depot, newest last.
 const MAX_EPOCHS: usize = 8;
 /// Resends awaiting confirmation, per message.
@@ -118,6 +132,8 @@ pub enum OutboxState {
     Retired {
         expired: bool,
     },
+    /// The user discarded it before it was Stored.
+    Discarded,
 }
 
 /// What the outbox is told.
@@ -134,16 +150,38 @@ pub enum OutboxInput<'a> {
     CompanionConnected,
     /// The user taps "Try again" on a held message.
     UserRetry { message: MessageId },
-    /// A new invite version: pinned depots and validity window.
-    InviteChanged {
-        depots: &'a [DepotId],
-        valid_from: u32,
-        valid_until: u32,
-    },
+    /// A new invite version.
+    InviteChanged { terms: InviteTerms<'a> },
+    /// The user discards a message that is not Stored. Never automatic.
+    Discard { message: MessageId },
     /// Member sync confirmed an epoch for a depot.
     EpochConfirmed { depot: DepotId, epoch: StoreEpoch },
     /// A timer may be due.
     Tick,
+}
+
+/// What the outbox takes from the invite (wire format section 9).
+#[derive(Clone, Copy, Debug)]
+pub struct InviteTerms<'a> {
+    /// Pinned depots; at most 8 are kept.
+    pub depots: &'a [DepotId],
+    /// Validity window, Unix seconds, both ends included.
+    pub valid_from: u32,
+    pub valid_until: u32,
+    /// Region key for scoped floods; `None` floods unscoped.
+    pub region: Option<[u8; 16]>,
+}
+
+impl InviteTerms<'_> {
+    /// No window and no region.
+    pub fn open(depots: &[DepotId]) -> InviteTerms<'_> {
+        InviteTerms {
+            depots,
+            valid_from: 0,
+            valid_until: u32::MAX,
+            region: None,
+        }
+    }
 }
 
 /// Why a `Send` was refused.
@@ -179,6 +217,9 @@ pub enum OutboxOutput {
     Persist { message: MessageId, value: Vec<u8> },
     /// A `Send` was refused.
     Refused { reason: Refusal },
+    /// Store the sender stream durably before the transmits after it, so
+    /// no sequence number is used twice.
+    PersistStream { stream: SenderStream },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -223,8 +264,11 @@ struct Piece {
     /// Attempt values still to reuse when re-supplying, newest first: the
     /// next is `reuse - 1`.
     reuse: u8,
-    /// Resends confirmed sent, per depot.
+    /// Resends confirmed sent, per depot. Persisted.
     confirmed: heapless::Vec<(DepotId, u8), MAX_PINNED>,
+    /// Attempt values below this are reserved in the persisted record:
+    /// a new value at or above it is written first.
+    reserved: u8,
 }
 
 impl Piece {
@@ -238,6 +282,7 @@ impl Piece {
             flood_handle: None,
             reuse: 0,
             confirmed: heapless::Vec::new(),
+            reserved: 0,
         }
     }
 
@@ -268,11 +313,17 @@ impl Piece {
             .map_or(0, |(_, n)| *n)
     }
 
-    fn add_confirmed(&mut self, depot: DepotId) {
+    /// Counts a confirmed resend. True when the count that the two-resend
+    /// rule reads changed, so the record needs writing.
+    fn add_confirmed(&mut self, depot: DepotId) -> bool {
         if let Some(e) = self.confirmed.iter_mut().find(|(d, _)| *d == depot) {
-            e.1 = e.1.saturating_add(1);
+            if e.1 >= 2 {
+                return false;
+            }
+            e.1 += 1;
+            true
         } else {
-            let _ = self.confirmed.push((depot, 1));
+            self.confirmed.push((depot, 1)).is_ok()
         }
     }
 }
@@ -291,6 +342,8 @@ struct Message {
     timer: Option<Millis>,
     no_depot_at: Option<Millis>,
     backoff: Millis,
+    /// Earliest next check the backoff allows, kept across Waiting.
+    next_allowed: Option<Millis>,
     /// Resend rounds to `target`, for `DEPOSIT_WAIT` doubling.
     rounds: u8,
     target: Option<DepotId>,
@@ -413,6 +466,7 @@ pub struct Outbox {
     timers: OutboxTimers,
     valid_from: u32,
     valid_until: u32,
+    region: Option<[u8; 16]>,
     messages: Vec<Message>,
     checks: Vec<Check>,
     next_handle: u32,
@@ -476,19 +530,22 @@ fn build_pieces(
 }
 
 impl Outbox {
-    /// A new outbox. `depots` are the pinned depots (at most 8 are kept);
-    /// the validity window is open until the first `InviteChanged`.
+    /// A new outbox under the invite's terms. After a restart, give the
+    /// stream last persisted and the invite now held.
     pub fn new(
         keys: MemberKeys,
         sender_prefix: [u8; 4],
         stream: SenderStream,
-        depots: Vec<DepotId>,
+        terms: InviteTerms,
         timers: OutboxTimers,
     ) -> Self {
-        let mut pinned = heapless::Vec::new();
-        for d in depots {
-            if !pinned.iter().any(|p: &DepotState| p.id == d) {
-                let _ = pinned.push(DepotState::new(d));
+        let mut pinned: heapless::Vec<DepotState, MAX_PINNED> = heapless::Vec::new();
+        for d in terms.depots {
+            if pinned.iter().any(|p| p.id == *d) {
+                continue;
+            }
+            if pinned.push(DepotState::new(*d)).is_err() {
+                break;
             }
         }
         Self {
@@ -497,8 +554,9 @@ impl Outbox {
             stream,
             depots: pinned,
             timers,
-            valid_from: 0,
-            valid_until: u32::MAX,
+            valid_from: terms.valid_from,
+            valid_until: terms.valid_until,
+            region: terms.region,
             messages: Vec::new(),
             checks: Vec::new(),
             next_handle: 0,
@@ -547,11 +605,8 @@ impl Outbox {
             OutboxInput::Transmitted { handle } => self.on_transmitted(now, handle, &mut out),
             OutboxInput::CompanionConnected => self.on_connected(now, wall, &mut out),
             OutboxInput::UserRetry { message } => self.on_retry(now, wall, message, &mut out),
-            OutboxInput::InviteChanged {
-                depots,
-                valid_from,
-                valid_until,
-            } => self.on_invite(now, depots, valid_from, valid_until, &mut out),
+            OutboxInput::InviteChanged { terms } => self.on_invite(now, terms, &mut out),
+            OutboxInput::Discard { message } => self.on_discard(message, &mut out),
             OutboxInput::EpochConfirmed { depot, epoch } => {
                 if self.depot_index(depot).is_some() {
                     self.apply_epoch(now, depot, epoch, &mut out);
@@ -642,6 +697,7 @@ impl Outbox {
             timer: None,
             no_depot_at: None,
             backoff: self.timers.check0,
+            next_allowed: None,
             rounds: 0,
             target: None,
             last_zero_hop: None,
@@ -652,6 +708,9 @@ impl Outbox {
             retired: false,
         };
         emit_state(&mut m, out);
+        out.push(OutboxOutput::PersistStream {
+            stream: self.stream,
+        });
         if !self.in_window(wall) {
             // Outside the window the flood waits; the record is written now.
             persist(&m, out);
@@ -685,6 +744,7 @@ impl Outbox {
         let hops = raw.path.hops();
         for m in &mut self.messages {
             let mut touched = false;
+            let mut confirmed = false;
             if flood && hops >= 1 {
                 for p in &mut m.pieces {
                     if p.hashes.first() == Some(&hash) && !p.echoed {
@@ -698,14 +758,20 @@ impl Outbox {
                 while k < m.pending.len() {
                     let r = m.pending[k];
                     if r.hash == hash && hops < usize::from(r.hops) {
-                        if let Some(p) = m.pieces.get_mut(usize::from(r.piece)) {
-                            p.add_confirmed(r.depot);
+                        if let Some(p) = m.pieces.get_mut(usize::from(r.piece))
+                            && p.add_confirmed(r.depot)
+                        {
+                            confirmed = true;
                         }
                         m.pending.swap_remove(k);
                     } else {
                         k += 1;
                     }
                 }
+            }
+            if confirmed {
+                // The two-resend rule must survive a restart.
+                persist(m, out);
             }
             if touched {
                 echo_check(m, now, self.timers.check0, out);
@@ -731,8 +797,10 @@ impl Outbox {
                 .position(|r| r.handle == handle && r.hops == 0)
             {
                 let r = m.pending.swap_remove(k);
-                if let Some(p) = m.pieces.get_mut(usize::from(r.piece)) {
-                    p.add_confirmed(r.depot);
+                if let Some(p) = m.pieces.get_mut(usize::from(r.piece))
+                    && p.add_confirmed(r.depot)
+                {
+                    persist(m, out);
                 }
             }
             if touched {
@@ -764,24 +832,35 @@ impl Outbox {
         if self.messages[i].phase != Phase::Held {
             return;
         }
-        self.enter_waiting(i, now, out);
+        self.enter_waiting(i, now, true, out);
         if self.in_window(wall) {
             self.zero_hop(i, now, out);
         }
     }
 
-    fn on_invite(
-        &mut self,
-        now: Millis,
-        depots: &[DepotId],
-        valid_from: u32,
-        valid_until: u32,
-        out: &mut Vec<OutboxOutput>,
-    ) {
-        self.valid_from = valid_from;
-        self.valid_until = valid_until;
+    fn on_discard(&mut self, id: MessageId, out: &mut Vec<OutboxOutput>) {
+        let Some(i) = self.index(&id) else { return };
+        if self.messages[i].phase == Phase::Stored {
+            return;
+        }
+        self.checks.retain(|c| c.purpose != Purpose::Custody(id));
+        self.messages[i].retired = true;
+        out.push(OutboxOutput::State {
+            message: id,
+            state: OutboxState::Discarded,
+        });
+        out.push(OutboxOutput::Persist {
+            message: id,
+            value: Vec::new(),
+        });
+    }
+
+    fn on_invite(&mut self, now: Millis, terms: InviteTerms, out: &mut Vec<OutboxOutput>) {
+        self.valid_from = terms.valid_from;
+        self.valid_until = terms.valid_until;
+        self.region = terms.region;
         let mut next: heapless::Vec<DepotState, MAX_PINNED> = heapless::Vec::new();
-        for d in depots {
+        for d in terms.depots {
             if next.iter().any(|s| s.id == *d) {
                 continue;
             }
@@ -804,7 +883,25 @@ impl Outbox {
         self.depots = next;
         for d in removed {
             self.drop_checks_to(now, d);
-            self.drop_custody(now, d, None, out);
+        }
+        self.drop_unpinned(now, out);
+    }
+
+    /// Drops custody at every depot that is not pinned, wherever it came
+    /// from: an earlier invite or a restored record.
+    fn drop_unpinned(&mut self, now: Millis, out: &mut Vec<OutboxOutput>) {
+        let mut gone: Vec<DepotId> = Vec::new();
+        for m in &self.messages {
+            for p in &m.pieces {
+                for c in &p.custody {
+                    if self.depot_index(c.depot).is_none() && !gone.contains(&c.depot) {
+                        gone.push(c.depot);
+                    }
+                }
+            }
+        }
+        for d in gone {
+            self.drop_custody(now, d, None, true, out);
         }
     }
 
@@ -990,6 +1087,12 @@ impl Outbox {
         let check = self.checks.remove(ci);
         let depot = check.depot;
         paths.confirmed(now, depot, &check.path);
+        if let Purpose::Custody(id) = check.purpose
+            && let Some(i) = self.index(&id)
+        {
+            // A depot answered along the path: it is in reach.
+            self.messages[i].no_depot_at = None;
+        }
         let Some(di) = self.depot_index(depot) else {
             return;
         };
@@ -1090,6 +1193,7 @@ impl Outbox {
         {
             let m = &mut self.messages[i];
             m.backoff = self.timers.check0;
+            m.next_allowed = None;
             for (k, e) in check.entries.iter().enumerate() {
                 if k >= usize::from(status.n) || status.bitmap & (1 << k) == 0 {
                     continue;
@@ -1130,11 +1234,20 @@ impl Outbox {
             .pieces
             .iter()
             .any(|p| p.unheld() && !(p.reuse > 0 && p.reuse <= p.sent()) && p.sent() >= ATTEMPTS);
-        if used_up {
+        // A resend that cannot fit along this path is never sent, so no
+        // attempt value is spent on it.
+        let too_long = self.messages[i].pieces.iter().any(|p| {
+            p.unheld()
+                && attempt(&self.keys, &p.record, 0).map_or(true, |(pl, _)| {
+                    2 + check.path.bytes().len() + pl.len() > MAX_APP_TX
+                })
+        });
+        if used_up || too_long {
             self.enter_held(i, out);
             return;
         }
         let mut sends: heapless::Vec<(u8, u8), MAX_PIECES> = heapless::Vec::new();
+        let mut reserve = false;
         {
             let m = &mut self.messages[i];
             for (j, p) in m.pieces.iter_mut().enumerate() {
@@ -1152,9 +1265,16 @@ impl Outbox {
                         }
                         Err(_) => continue,
                     }
+                    if a >= p.reserved {
+                        p.reserved = a.saturating_add(ATTEMPT_BLOCK).min(ATTEMPTS);
+                        reserve = true;
+                    }
                     a
                 };
                 let _ = sends.push((j as u8, value));
+            }
+            if reserve {
+                persist(m, out);
             }
         }
         for (j, a) in sends {
@@ -1269,7 +1389,7 @@ impl Outbox {
                 && self.pick_depot(paths).is_none()
             {
                 // PATH_STALE on every known path.
-                self.enter_waiting(i, now, out);
+                self.enter_waiting(i, now, false, out);
             }
         }
     }
@@ -1285,7 +1405,9 @@ impl Outbox {
         if m.phase != Phase::Checking {
             return;
         }
-        m.timer = Some(now.saturating_add(jitter(rng, m.backoff)));
+        let at = now.saturating_add(jitter(rng, m.backoff));
+        m.timer = Some(at);
+        m.next_allowed = Some(at);
         m.backoff = m.backoff.saturating_mul(2).min(check_max);
     }
 
@@ -1336,7 +1458,9 @@ impl Outbox {
                     self.enter_held(i, out);
                     true
                 } else if self.pick_depot(paths).is_some() {
-                    let at = now.saturating_add(jitter_only(rng, self.timers.req_wait));
+                    let at = now
+                        .saturating_add(jitter_only(rng, self.timers.req_wait))
+                        .max(m.next_allowed.unwrap_or(0));
                     self.enter_checking(i, at, out);
                     true
                 } else {
@@ -1344,8 +1468,14 @@ impl Outbox {
                 }
             }
             Phase::Held => {
-                if learned && !self.window_ended(wall) && self.pick_depot(paths).is_some() {
-                    let at = now.saturating_add(jitter_only(rng, self.timers.req_wait));
+                if learned
+                    && !self.window_ended(wall)
+                    && !m.keep_reached(now, wall, self.timers.keep_max)
+                    && self.pick_depot(paths).is_some()
+                {
+                    let at = now
+                        .saturating_add(jitter_only(rng, self.timers.req_wait))
+                        .max(m.next_allowed.unwrap_or(0));
                     self.enter_checking(i, at, out);
                     true
                 } else {
@@ -1384,31 +1514,38 @@ impl Outbox {
         if self.pick_depot(paths).is_some() {
             self.enter_checking(i, now, out);
         } else {
-            self.enter_waiting(i, now, out);
+            self.enter_waiting(i, now, false, out);
         }
     }
 
     // ---- actions ----
 
     fn flood(&mut self, i: usize, now: Millis, out: &mut Vec<OutboxOutput>) {
-        let mut payloads: Vec<heapless::Vec<u8, 184>> = Vec::new();
+        let mut payloads: Vec<(usize, heapless::Vec<u8, 184>)> = Vec::new();
         {
             let m = &mut self.messages[i];
             m.flooded = true;
-            for p in &mut m.pieces {
+            for (j, p) in m.pieces.iter_mut().enumerate() {
                 if let Ok((payload, hash)) = attempt(&self.keys, &p.record, 0) {
                     if p.hashes.is_empty() {
                         let _ = p.hashes.push(hash);
                     }
-                    payloads.push(payload);
+                    p.reserved = p.reserved.max(ATTEMPT_BLOCK);
+                    payloads.push((j, payload));
                 }
             }
             m.timer = Some(now.saturating_add(self.timers.check0));
             persist(m, out);
         }
-        for (j, payload) in payloads.into_iter().enumerate() {
+        for (j, payload) in payloads {
+            let route = match &self.region {
+                Some(key) => Route::ScopedFlood {
+                    codes: [transport_code(key, PT_GRP_DATA, &payload), 0],
+                },
+                None => Route::Flood,
+            };
             let raw = RawPacket {
-                route: Route::Flood,
+                route,
                 payload_type: PT_GRP_DATA,
                 path: Path::empty(HASH_SIZE),
                 payload,
@@ -1494,7 +1631,7 @@ impl Outbox {
         out: &mut Vec<OutboxOutput>,
     ) {
         let Some((depot, epoch, path)) = self.pick_depot(paths) else {
-            self.enter_waiting(i, now, out);
+            self.enter_waiting(i, now, false, out);
             return;
         };
         let m = &mut self.messages[i];
@@ -1535,7 +1672,7 @@ impl Outbox {
             return;
         }
         let id = m.id;
-        self.send_check(
+        let sent = self.send_check(
             now,
             rng,
             depot,
@@ -1546,6 +1683,11 @@ impl Outbox {
             false,
             out,
         );
+        if !sent {
+            // Never left without a timer.
+            let m = &mut self.messages[i];
+            m.timer = Some(now.saturating_add(jitter(rng, m.backoff)));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1560,7 +1702,7 @@ impl Outbox {
         entries: heapless::Vec<Entry, MAX_CHECK_HASHES>,
         refreshed: bool,
         out: &mut Vec<OutboxOutput>,
-    ) {
+    ) -> bool {
         let mut hashes: heapless::Vec<PacketHash, MAX_CHECK_HASHES> = heapless::Vec::new();
         for e in &entries {
             let h = self
@@ -1571,7 +1713,7 @@ impl Outbox {
                 Some(h) => {
                     let _ = hashes.push(*h);
                 }
-                None => return,
+                None => return false,
             }
         }
         let mut tag = [0u8; 4];
@@ -1587,7 +1729,7 @@ impl Outbox {
             op: Op::Check { hashes },
         };
         let Ok(payload) = req.seal(&self.keys.link(depot), depot, epoch) else {
-            return;
+            return false;
         };
         let raw = RawPacket {
             route: Route::Direct,
@@ -1596,7 +1738,7 @@ impl Outbox {
             payload,
         };
         if self.transmit(&raw, out).is_none() {
-            return;
+            return false;
         }
         if let Purpose::Custody(id) = purpose {
             self.checks.retain(|c| c.purpose != Purpose::Custody(id));
@@ -1611,6 +1753,7 @@ impl Outbox {
             entries,
             refreshed,
         });
+        true
     }
 
     fn transmit(&mut self, raw: &RawPacket, out: &mut Vec<OutboxOutput>) -> Option<u32> {
@@ -1672,7 +1815,7 @@ impl Outbox {
         ds.faulty = false;
         ds.release_at = None;
         self.drop_checks_to(now, depot);
-        self.drop_custody(now, depot, Some(epoch), out);
+        self.drop_custody(now, depot, Some(epoch), true, out);
     }
 
     fn drop_checks_to(&mut self, now: Millis, depot: DepotId) {
@@ -1694,11 +1837,14 @@ impl Outbox {
 
     /// Drops custody records at `depot` (all, or those outside `keep`).
     /// Pieces left unheld are re-supplied with attempt values already used.
+    /// `reset` also clears the confirmed resend counts for the depot: a new
+    /// store, or a depot no longer pinned.
     fn drop_custody(
         &mut self,
         now: Millis,
         depot: DepotId,
         keep: Option<StoreEpoch>,
+        reset: bool,
         out: &mut Vec<OutboxOutput>,
     ) {
         for i in 0..self.messages.len() {
@@ -1708,7 +1854,9 @@ impl Outbox {
                 let before = p.custody.len();
                 p.custody
                     .retain(|c| c.depot != depot || Some(c.epoch) == keep);
-                p.confirmed.retain(|(d, _)| *d != depot);
+                if reset {
+                    p.confirmed.retain(|(d, _)| *d != depot);
+                }
                 if p.custody.len() != before {
                     changed = true;
                     if p.unheld() {
@@ -1733,26 +1881,30 @@ impl Outbox {
 
     // ---- transitions ----
 
+    /// Backoff and the `NO_DEPOT_WAIT` deadline carry over: only an answer
+    /// from a depot resets them, so a path relearned on a one-way link does
+    /// not restart either.
     fn enter_checking(&mut self, i: usize, at: Millis, out: &mut Vec<OutboxOutput>) {
-        let check0 = self.timers.check0;
         let m = &mut self.messages[i];
         m.phase = Phase::Checking;
         m.timer = Some(at);
-        m.no_depot_at = None;
-        m.backoff = check0;
         m.rounds = 0;
         m.target = None;
         emit_state(m, out);
     }
 
-    fn enter_waiting(&mut self, i: usize, now: Millis, out: &mut Vec<OutboxOutput>) {
+    /// `restart` sets a new `NO_DEPOT_WAIT`; otherwise one already running
+    /// since the last answer is kept.
+    fn enter_waiting(&mut self, i: usize, now: Millis, restart: bool, out: &mut Vec<OutboxOutput>) {
         let wait = self.timers.no_depot_wait;
         let id = self.messages[i].id;
         self.checks.retain(|c| c.purpose != Purpose::Custody(id));
         let m = &mut self.messages[i];
         m.phase = Phase::Waiting;
         m.timer = None;
-        m.no_depot_at = Some(now.saturating_add(wait));
+        if restart || m.no_depot_at.is_none() {
+            m.no_depot_at = Some(now.saturating_add(wait));
+        }
         emit_state(m, out);
     }
 
@@ -1762,7 +1914,6 @@ impl Outbox {
         let m = &mut self.messages[i];
         m.phase = Phase::Held;
         m.timer = None;
-        m.no_depot_at = None;
         emit_state(m, out);
     }
 
@@ -1773,6 +1924,8 @@ impl Outbox {
         m.phase = Phase::Stored;
         m.timer = None;
         m.no_depot_at = None;
+        m.next_allowed = None;
+        m.backoff = self.timers.check0;
         m.pending.clear();
         emit_state(m, out);
         persist(m, out);
@@ -1855,19 +2008,39 @@ impl Outbox {
     /// Arms the timers of restored messages from `now` and reports their
     /// states. A restored message that was flooded is never flooded again:
     /// it waits `CHECK0` and checks.
+    ///
+    /// `epochs` are the epochs member sync has confirmed, per depot, oldest
+    /// first. The outbox does not persist them: the host keeps them with
+    /// member sync's state and passes them here after every restart. Custody
+    /// at a depot no longer pinned, or in an epoch that is not the depot's
+    /// newest, is dropped and the piece supplied again.
     pub fn start(
         &mut self,
         now: Millis,
         wall: u32,
+        epochs: &[(DepotId, StoreEpoch)],
         paths: &mut PathBook,
         rng: &mut impl RngCore,
     ) -> Vec<OutboxOutput> {
         let mut out = Vec::new();
+        for (d, e) in epochs {
+            if let Some(di) = self.depot_index(*d) {
+                let ds = &mut self.depots[di];
+                if !ds.epochs.contains(e) {
+                    if ds.epochs.is_full() {
+                        ds.epochs.remove(0);
+                    }
+                    let _ = ds.epochs.push(*e);
+                }
+            }
+        }
         let t = self.timers;
+        let mut fresh: Vec<MessageId> = Vec::new();
         for m in &mut self.messages {
             if m.armed {
                 continue;
             }
+            fresh.push(m.id);
             m.armed = true;
             m.armed_at = now;
             let wall_age_ms = if wall != 0 && m.timestamp != 0 {
@@ -1880,7 +2053,17 @@ impl Outbox {
             if m.phase == Phase::Sent {
                 m.timer = Some(now.saturating_add(t.check0));
             }
-            emit_state(m, &mut out);
+        }
+        self.drop_unpinned(now, &mut out);
+        for di in 0..self.depots.len() {
+            let d = self.depots[di].id;
+            let current = self.depots[di].current();
+            self.drop_custody(now, d, current, false, &mut out);
+        }
+        for id in fresh {
+            if let Some(i) = self.index(&id) {
+                emit_state(&mut self.messages[i], &mut out);
+            }
         }
         self.run(now, wall, false, paths, rng, &mut out);
         out
@@ -1896,6 +2079,13 @@ impl Outbox {
         put_u32(&mut w, self.stream.next_sequence);
         put_u32(&mut w, self.valid_from);
         put_u32(&mut w, self.valid_until);
+        match &self.region {
+            Some(k) => {
+                w.push(1);
+                w.extend_from_slice(k);
+            }
+            None => w.push(0),
+        }
         put_u32(&mut w, self.next_handle);
         put_opt_u64(&mut w, self.window_at);
         w.push(self.depots.len() as u8);
@@ -1958,9 +2148,18 @@ impl Outbox {
             epoch: r.u16()?,
             next_sequence: r.u32()?,
         };
-        let mut ob = Outbox::new(keys, sender_prefix, stream, Vec::new(), timers);
+        let mut ob = Outbox::new(keys, sender_prefix, stream, InviteTerms::open(&[]), timers);
         ob.valid_from = r.u32()?;
         ob.valid_until = r.u32()?;
+        ob.region = match r.u8()? {
+            0 => None,
+            1 => {
+                let mut k = [0u8; 16];
+                k.copy_from_slice(r.take(16)?);
+                Some(k)
+            }
+            _ => return Err(Error::Invalid("region")),
+        };
         ob.next_handle = r.u32()?;
         ob.window_at = r.opt_u64()?;
         let nd = r.u8()?;
@@ -2195,8 +2394,13 @@ fn encode_record(m: &Message) -> Vec<u8> {
     w.extend_from_slice(m.text.as_bytes());
     w.push(m.pieces.len() as u8);
     for p in &m.pieces {
-        w.push(p.sent());
+        w.push(p.reserved);
         w.push(u8::from(p.evicted));
+        w.push(p.confirmed.len() as u8);
+        for (d, n) in &p.confirmed {
+            w.extend_from_slice(&d.0);
+            w.push(*n);
+        }
         w.push(p.custody.len() as u8);
         for c in &p.custody {
             w.extend_from_slice(&c.depot.0);
@@ -2217,6 +2421,9 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         return Err(Error::UnknownVersion);
     }
     let flags = r.u8()?;
+    if flags & !3 != 0 {
+        return Err(Error::Invalid("record flags"));
+    }
     let id = get_id(r)?;
     let timestamp = r.u32()?;
     let text_len = usize::from(r.u16()?);
@@ -2245,15 +2452,28 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
     let mut pieces = Vec::with_capacity(np);
     for rec in records {
         let mut p = Piece::new(rec);
-        let sent = r.u8()?;
-        if sent > ATTEMPTS {
+        let reserved = r.u8()?;
+        if reserved > ATTEMPTS {
             return Err(Error::Invalid("attempts"));
         }
-        for a in 0..sent {
-            let (_, h) = attempt(keys, &p.record, a)?;
-            let _ = p.hashes.push(h);
+        // Every value below the high-water mark counts as used, so none is
+        // spent twice whatever was sent before the restart.
+        if flags & 1 != 0 {
+            for a in 0..reserved {
+                let (_, h) = attempt(keys, &p.record, a)?;
+                let _ = p.hashes.push(h);
+            }
         }
+        p.reserved = reserved;
         p.evicted = r.u8()? != 0;
+        let nconf = r.u8()?;
+        for _ in 0..nconf {
+            let d = DepotId(r.arr4()?);
+            let n = r.u8()?;
+            p.confirmed
+                .push((d, n))
+                .map_err(|_| Error::Invalid("confirmed"))?;
+        }
         let nc = r.u8()?;
         for _ in 0..nc {
             let c = Custody {
@@ -2262,7 +2482,7 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
                 attempt: r.u8()?,
                 evicted: r.u8()? != 0,
             };
-            if c.attempt >= ATTEMPTS {
+            if c.attempt >= reserved {
                 return Err(Error::Invalid("attempt"));
             }
             p.custody.push(c).map_err(|_| Error::Invalid("custody"))?;
@@ -2282,6 +2502,7 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         timer: None,
         no_depot_at: None,
         backoff: 0,
+        next_allowed: None,
         rounds: 0,
         target: None,
         last_zero_hop: None,
@@ -2349,6 +2570,7 @@ fn encode_runtime(w: &mut Vec<u8>, m: &Message) {
                 OutboxState::Sent => 1,
                 OutboxState::Waiting => 2,
                 OutboxState::Checking => 3,
+                OutboxState::Discarded => 5,
                 _ => 4,
             });
         }
@@ -2356,6 +2578,7 @@ fn encode_runtime(w: &mut Vec<u8>, m: &Message) {
     put_opt_u64(w, m.timer);
     put_opt_u64(w, m.no_depot_at);
     put_u64(w, m.backoff);
+    put_opt_u64(w, m.next_allowed);
     w.push(m.rounds);
     match m.target {
         Some(d) => {
@@ -2369,6 +2592,7 @@ fn encode_runtime(w: &mut Vec<u8>, m: &Message) {
     put_u64(w, m.armed_at);
     w.push(u8::from(m.armed));
     for p in &m.pieces {
+        w.push(p.sent());
         w.push(u8::from(p.echoed));
         put_opt_u32(w, p.flood_handle);
         w.push(p.reuse);
@@ -2411,6 +2635,7 @@ fn decode_runtime(r: &mut Reader, m: &mut Message) -> Result<(), Error> {
             2 => OutboxState::Waiting,
             3 => OutboxState::Checking,
             4 => OutboxState::Held,
+            5 => OutboxState::Discarded,
             _ => return Err(Error::Invalid("state")),
         }),
         _ => return Err(Error::Invalid("state")),
@@ -2418,6 +2643,7 @@ fn decode_runtime(r: &mut Reader, m: &mut Message) -> Result<(), Error> {
     m.timer = r.opt_u64()?;
     m.no_depot_at = r.opt_u64()?;
     m.backoff = r.u64()?;
+    m.next_allowed = r.opt_u64()?;
     m.rounds = r.u8()?;
     m.target = match r.u8()? {
         0 => None,
@@ -2429,6 +2655,11 @@ fn decode_runtime(r: &mut Reader, m: &mut Message) -> Result<(), Error> {
     m.armed_at = r.u64()?;
     m.armed = r.u8()? != 0;
     for p in &mut m.pieces {
+        let sent = usize::from(r.u8()?);
+        if sent > p.hashes.len() {
+            return Err(Error::Invalid("attempts sent"));
+        }
+        p.hashes.truncate(sent);
         p.echoed = r.u8()? != 0;
         p.flood_handle = r.opt_u32()?;
         p.reuse = r.u8()?;

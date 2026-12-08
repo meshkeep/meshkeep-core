@@ -71,6 +71,11 @@ struct H {
     floods: BTreeMap<[u8; 8], u32>,
     /// Flood hashes per message slot (epoch, sequence), and pieces expected.
     slots: BTreeMap<(u16, u32), (usize, usize)>,
+    /// What the host keeps durably: the stream last persisted and the
+    /// epochs member sync confirmed.
+    stream: SenderStream,
+    epochs: Vec<(DepotId, StoreEpoch)>,
+    depots: Vec<DepotId>,
 }
 
 impl H {
@@ -82,13 +87,16 @@ impl H {
         let mut rng = Xorshift(0x5eed_0001_d00d_beef);
         let stream = SenderStream::new(&mut rng, &[]);
         Self {
-            ob: Outbox::new(keys(), PREFIX, stream, depots.to_vec(), timers),
+            ob: Outbox::new(keys(), PREFIX, stream, InviteTerms::open(depots), timers),
             paths: PathBook::new(),
             rng,
             now: 1_000,
             timers,
             floods: BTreeMap::new(),
             slots: BTreeMap::new(),
+            stream,
+            epochs: Vec::new(),
+            depots: depots.to_vec(),
         }
     }
 
@@ -107,7 +115,12 @@ impl H {
 
     fn observe(&mut self, out: &[OutboxOutput]) {
         let k = keys();
+        let mut stream_saved = false;
         for o in out {
+            if let OutboxOutput::PersistStream { stream } = o {
+                self.stream = *stream;
+                stream_saved = true;
+            }
             let OutboxOutput::Transmit { raw, .. } = o else {
                 continue;
             };
@@ -117,6 +130,13 @@ impl H {
             }
             let rec = channel::open(&k, &pkt.payload).unwrap();
             assert!(rec[1] <= 15, "attempt value over 15");
+            let hdr = RecordHeader::parse(&rec).unwrap();
+            if hdr.sender_epoch == self.stream.epoch {
+                assert!(
+                    hdr.sequence < self.stream.next_sequence || stream_saved,
+                    "sequence sent before the stream was persisted"
+                );
+            }
             if matches!(pkt.route, Route::Flood | Route::ScopedFlood { .. }) {
                 assert_eq!(rec[1], 0, "a flood carries attempt 0");
                 let h = packet_hash(PT_GRP_DATA, &pkt.payload).0;
@@ -185,21 +205,36 @@ impl H {
     }
 
     fn confirm(&mut self, depot: DepotId, epoch: StoreEpoch) -> Vec<OutboxOutput> {
+        self.epochs.push((depot, epoch));
         self.input(OutboxInput::EpochConfirmed { depot, epoch })
     }
 
-    /// Simulates power loss: a new outbox from the persisted records.
-    fn restart(&mut self, records: &[Vec<u8>]) -> Vec<OutboxOutput> {
-        self.restart_in(records, 0, u32::MAX)
+    fn invite(&mut self, depots: &[DepotId], from: u32, until: u32) -> Vec<OutboxOutput> {
+        self.depots = depots.to_vec();
+        self.input(OutboxInput::InviteChanged {
+            terms: InviteTerms {
+                depots,
+                valid_from: from,
+                valid_until: until,
+                region: None,
+            },
+        })
     }
 
-    /// As `restart`, with the invite's validity window given again.
-    fn restart_in(&mut self, records: &[Vec<u8>], from: u32, until: u32) -> Vec<OutboxOutput> {
-        let stream = SenderStream::new(&mut self.rng, &[]);
-        let depots: Vec<DepotId> = self.ob.depots.iter().map(|d| d.id).collect();
-        self.ob = Outbox::new(keys(), PREFIX, stream, depots, self.timers);
-        self.ob.valid_from = from;
-        self.ob.valid_until = until;
+    /// Simulates power loss: a new outbox from what the host kept.
+    fn restart(&mut self, records: &[Vec<u8>]) -> Vec<OutboxOutput> {
+        let depots = self.depots.clone();
+        let epochs = self.epochs.clone();
+        self.restart_with(records, InviteTerms::open(&depots), &epochs)
+    }
+
+    fn restart_with(
+        &mut self,
+        records: &[Vec<u8>],
+        terms: InviteTerms,
+        epochs: &[(DepotId, StoreEpoch)],
+    ) -> Vec<OutboxOutput> {
+        self.ob = Outbox::new(keys(), PREFIX, self.stream, terms, self.timers);
         for r in records {
             self.ob.restore(r).unwrap();
         }
@@ -208,7 +243,7 @@ impl H {
         let wall = self.wall();
         let out = self
             .ob
-            .start(self.now, wall, &mut self.paths, &mut self.rng);
+            .start(self.now, wall, epochs, &mut self.paths, &mut self.rng);
         self.observe(&out);
         out
     }
@@ -491,12 +526,13 @@ fn send_persists_before_flooding_once() {
     assert!(
         matches!(out[0], OutboxOutput::State { state: OutboxState::Queued, message } if message == id)
     );
-    assert!(matches!(out[1], OutboxOutput::Persist { .. }));
-    let OutboxOutput::Transmit { raw, .. } = &out[2] else {
+    assert!(matches!(out[1], OutboxOutput::PersistStream { stream } if stream.next_sequence == 1));
+    assert!(matches!(out[2], OutboxOutput::Persist { .. }));
+    let OutboxOutput::Transmit { raw, .. } = &out[3] else {
         panic!("flood expected")
     };
     assert_eq!(&raw[..2], &[0x19, 0x40]);
-    assert_eq!(out.len(), 3);
+    assert_eq!(out.len(), 4);
     assert_eq!(id.sender_prefix, PREFIX);
     assert_eq!(id.sequence, 0);
     // Nothing floods again however long it runs.
@@ -871,11 +907,7 @@ fn attempt_values_used_up_holds() {
 #[test]
 fn outside_validity_window_nothing_is_flooded() {
     let mut h = H::new(&[D1]);
-    h.input(OutboxInput::InviteChanged {
-        depots: &[D1],
-        valid_from: WALL0 + 3600,
-        valid_until: WALL0 + 7200,
-    });
+    h.invite(&[D1], WALL0 + 3600, WALL0 + 7200);
     let (id, out) = h.send("early");
     assert!(floods(&out).is_empty());
     assert_eq!(persists(&out).len(), 1, "record written before the flood");
@@ -897,11 +929,7 @@ fn outside_validity_window_nothing_is_flooded() {
 fn window_ended_while_checking_holds() {
     let (mut h, _, id, _) = checking_setup();
     let w = h.wall();
-    h.input(OutboxInput::InviteChanged {
-        depots: &[D1],
-        valid_from: 0,
-        valid_until: w + 10,
-    });
+    h.invite(&[D1], 0, w + 10);
     h.advance(20 * S);
     assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
 }
@@ -1038,11 +1066,7 @@ fn invite_dropping_depot_returns_to_checking() {
     d1.store(&out);
     h.heard(&d1.announce());
     assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
-    let out = h.input(OutboxInput::InviteChanged {
-        depots: &[D2],
-        valid_from: 0,
-        valid_until: u32::MAX,
-    });
+    let out = h.invite(&[D2], 0, u32::MAX);
     assert!(
         states(&out).contains(&OutboxState::Checking)
             || states(&out).contains(&OutboxState::Waiting)
@@ -1193,14 +1217,16 @@ fn restart_after_flood_never_floods_again() {
 #[test]
 fn restart_before_window_floods_when_window_opens() {
     let mut h = H::new(&[D1]);
-    h.input(OutboxInput::InviteChanged {
+    h.invite(&[D1], WALL0 + 600, WALL0 + 7200);
+    let (_, out) = h.send("early");
+    let recs = persists(&out);
+    let terms = InviteTerms {
         depots: &[D1],
         valid_from: WALL0 + 600,
         valid_until: WALL0 + 7200,
-    });
-    let (_, out) = h.send("early");
-    let recs = persists(&out);
-    let out = h.restart_in(&recs, WALL0 + 600, WALL0 + 7200);
+        region: None,
+    };
+    let out = h.restart_with(&recs, terms, &[]);
     assert_eq!(states(&out), vec![OutboxState::Queued]);
     assert!(floods(&out).is_empty());
     let out = h.run_until(601 * S);
@@ -1218,8 +1244,7 @@ fn restart_in_new_epoch_resupplies_stored() {
     let recs = persists(&out);
     h.restart(&recs[recs.len() - 1..]);
     assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
-    // Member sync confirms E1, then a wiped depot's E2.
-    h.confirm(D1, E1);
+    // Member sync then confirms a wiped depot's E2.
     // No path since the restart: Checking, then Waiting for a depot.
     assert_eq!(
         states(&h.confirm(D1, E2)),
@@ -1390,4 +1415,246 @@ fn release_checks_are_batched_across_messages() {
         ]
     );
     assert!(h.ob.is_empty());
+}
+
+// ---- Review fixes: restart, retry bounds, one-way links, discard ----
+
+#[test]
+fn restored_custody_at_unpinned_depot_is_dropped() {
+    let (mut h, _, _, id) = stored_at_both();
+    let rec = encode_record(&h.ob.messages[0]);
+    // The invite dropped D1 and was saved; the record dropping D1's custody
+    // was not.
+    let epochs = h.epochs.clone();
+    let out = h.restart_with(&[rec], InviteTerms::open(&[D2]), &epochs);
+    assert_eq!(
+        h.ob.state(&id),
+        Some(OutboxState::Stored(1)),
+        "D2 still holds it"
+    );
+    assert!(persists(&out).len() == 1, "record without D1 written");
+    let rec = encode_record(&h.ob.messages[0]);
+    let out = h.restart_with(&[rec], InviteTerms::open(&[D2]), &epochs);
+    assert_eq!(states(&out), vec![OutboxState::Stored(1)]);
+}
+
+#[test]
+fn restored_stored_only_at_unpinned_depot_retries() {
+    let mut h = H::new(&[D1, D2]);
+    let mut d1 = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    h.confirm(D2, E2);
+    let (id, out) = h.send("hello");
+    d1.store(&out);
+    let out = h.heard(&d1.announce());
+    let rec = persists(&out).pop().unwrap();
+    let epochs = h.epochs.clone();
+    let out = h.restart_with(&[rec], InviteTerms::open(&[D2]), &epochs);
+    assert!(
+        !states(&out)
+            .iter()
+            .any(|s| matches!(s, OutboxState::Stored(_)))
+    );
+    assert_ne!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    // D1's announcements no longer count.
+    assert!(
+        !states(&h.heard(&d1.announce()))
+            .iter()
+            .any(|s| matches!(s, OutboxState::Stored(_)))
+    );
+}
+
+#[test]
+fn restart_with_confirmed_epochs_hears_announcements() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, out) = h.send("hello");
+    d.store(&out);
+    let recs = persists(&out);
+    h.restart(&recs);
+    assert_eq!(
+        states(&h.heard(&d.announce())),
+        vec![OutboxState::Stored(1)]
+    );
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[test]
+fn restart_drops_custody_in_a_replaced_epoch() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, out) = h.send("hello");
+    d.store(&out);
+    let rec = persists(&h.heard(&d.announce())).pop().unwrap();
+    // Member sync saved E2; the outbox record still names E1.
+    h.epochs.push((D1, E2));
+    let out = h.restart(&[rec]);
+    assert!(
+        !states(&out)
+            .iter()
+            .any(|s| matches!(s, OutboxState::Stored(_)))
+    );
+    assert_ne!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[test]
+fn attempt_values_are_never_reused_after_restart() {
+    let (mut h, mut d, _, out) = checking_setup();
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    assert_eq!(attempt_of(&resends(&out)[0]), 1);
+    // The record written at the flood reserves attempts 0 to 7.
+    let id = h.ob.messages[0].id;
+    let rec = encode_record(&h.ob.messages[0]);
+    h.restart(&[rec]);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    let r = resends(&out);
+    assert_eq!(attempt_of(&r[0]), 8, "first value past the reservation");
+    // That value was reserved before it went out.
+    let p = out
+        .iter()
+        .position(|o| matches!(o, OutboxOutput::Persist { .. }))
+        .expect("record before the resend");
+    let t = out
+        .iter()
+        .position(|o| matches!(o, OutboxOutput::Transmit { raw, .. } if raw[0] == 0x1a))
+        .unwrap();
+    assert!(p < t);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+}
+
+#[test]
+fn confirmed_resend_count_survives_restart() {
+    let (mut h, mut d, id, mut out) = checking_setup();
+    let mut last = Vec::new();
+    for _ in 0..2 {
+        let st = d.answer(&out, StatusCode::Done).unwrap();
+        let o = h.heard(&st);
+        let r = resends(&o);
+        last = persists(&h.heard(&pass_on(&r[0])));
+        out = next_check(&mut h, &d);
+    }
+    assert_eq!(last.len(), 1, "each confirmation is recorded");
+    h.restart(&last);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    assert_eq!(not_storing(&out), vec![D1]);
+    assert!(resends(&out).is_empty(), "no third resend after a restart");
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+#[test]
+fn one_way_link_keeps_checks_near_the_backoff_rate() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let (id, _) = h.send("hello");
+    let mut checks = 0;
+    let mut held = false;
+    let mut events = 0;
+    for _ in 0..48 {
+        let out = h.advance(30 * MIN);
+        checks += out
+            .iter()
+            .filter(|o| d.check_in(core::slice::from_ref(o)).is_some())
+            .count();
+        events += states(&out).len();
+        held |= h.ob.state(&id) == Some(OutboxState::Held);
+        // The depot is heard but never hears the outbox.
+        let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+        events += states(&out).len();
+    }
+    assert!(held, "reaches Held");
+    assert!(checks <= 32, "{checks} checks in 24 h");
+    assert!(events <= 64, "{events} state events in 24 h");
+}
+
+#[test]
+fn held_past_keep_max_stays_held() {
+    let t = OutboxTimers {
+        keep_max: 10 * MIN,
+        ..OutboxTimers::default()
+    };
+    let mut h = H::with_timers(&[D1], t);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, _) = h.send("hello");
+    h.advance(t.check0 + t.no_depot_wait);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    for _ in 0..3 {
+        let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+        assert!(states(&out).is_empty());
+    }
+}
+
+#[test]
+fn user_discard_frees_the_outbox() {
+    let mut h = H::new(&[D1]);
+    h.invite(&[D1], 0, WALL0 - 1);
+    let mut ids = Vec::new();
+    for i in 0..MAX_MESSAGES {
+        ids.push(h.send(&alloc::format!("m{i}")).0);
+    }
+    assert!(matches!(
+        h.input(OutboxInput::Send { text: "x" })[0],
+        OutboxOutput::Refused {
+            reason: Refusal::Full
+        }
+    ));
+    let out = h.input(OutboxInput::Discard { message: ids[0] });
+    assert_eq!(states(&out), vec![OutboxState::Discarded]);
+    assert_eq!(persists(&out), vec![Vec::<u8>::new()]);
+    assert!(matches!(
+        h.input(OutboxInput::Send { text: "x" })[0],
+        OutboxOutput::State {
+            state: OutboxState::Queued,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn discard_never_drops_a_stored_copy() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let (id, out) = h.send("hello");
+    d.store(&out);
+    h.heard(&d.announce());
+    assert!(h.input(OutboxInput::Discard { message: id }).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[test]
+fn invite_region_scopes_the_flood() {
+    let mut h = H::new(&[D1]);
+    let key = crate::identity::region_key("#test-run").unwrap();
+    h.input(OutboxInput::InviteChanged {
+        terms: InviteTerms {
+            depots: &[D1],
+            valid_from: 0,
+            valid_until: u32::MAX,
+            region: Some(key),
+        },
+    });
+    let (_, out) = h.send("hello");
+    let f = grp(&out);
+    assert_eq!(f.len(), 1);
+    let Route::ScopedFlood { codes } = f[0].route else {
+        panic!("scoped flood expected")
+    };
+    assert_eq!(codes, [transport_code(&key, PT_GRP_DATA, &f[0].payload), 0]);
+    let OutboxOutput::Transmit { raw, .. } = out.last().unwrap() else {
+        panic!()
+    };
+    assert_eq!(raw[0], 0x18);
+    assert_eq!(raw[5], 0x40);
 }
