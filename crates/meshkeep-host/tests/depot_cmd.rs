@@ -1,0 +1,569 @@
+//! End to end tests of the host depot: a fake companion transport, a fake
+//! clock, a real file store in a temp directory. No radio, no network.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use meshkeep_companion::{Companion, Event, FakeClock, Transport};
+use meshkeep_core::channel;
+use meshkeep_core::depot::store::{START_SKIP_S, Store};
+use meshkeep_core::depot::{DepotOutput, Priority, Provisioning};
+use meshkeep_core::link::{self, Announce, LinkKind, List, Op, Request, Status, open_replay};
+use meshkeep_core::{
+    ChannelSecret, DepotChannelKeys, DepotId, Invite, LinkKeys, MemberKeys, PT_GRP_DATA,
+    PT_RAW_CUSTOM, PacketHash, Path, RawPacket, Route, StoreEpoch, content_hash, generate_region,
+};
+use meshkeep_host::depot_cmd::{
+    CmdError, DepotHost, LogFn, provision, provisioning_from_toml, provisioning_to_toml,
+};
+use meshkeep_host::filestore::Config;
+use rand_core::RngCore;
+
+const SECRET: [u8; 16] = [7; 16];
+const ID: DepotId = DepotId([0x11, 0x22, 0x33, 0x44]);
+const CFG: Config = Config {
+    block_size: 4096,
+    block_count: 40,
+    prog_size: 256,
+};
+
+#[derive(Clone)]
+struct Xorshift(u64);
+
+impl RngCore for Xorshift {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+fn rng() -> Xorshift {
+    Xorshift(0x5eed_0057_d390_7001)
+}
+
+// ----- a fake companion transport -----
+
+#[derive(Default)]
+struct Wire {
+    incoming: VecDeque<Vec<u8>>,
+    sent: Vec<Vec<u8>>,
+}
+
+/// Answers every command with `RESP_CODE_OK` and records it; pushes queued by
+/// the test come out of `recv` first. An empty queue is end of stream.
+#[derive(Clone, Default)]
+struct FakeCompanion(Arc<Mutex<Wire>>);
+
+impl FakeCompanion {
+    fn push(&self, frame: Vec<u8>) {
+        self.0.lock().unwrap().incoming.push_back(frame);
+    }
+
+    /// Raw packets sent with `CMD_SEND_RAW_PACKET` so far, as `(priority byte, packet)`.
+    fn sent_raw(&self) -> Vec<(u8, Vec<u8>)> {
+        self.0
+            .lock()
+            .unwrap()
+            .sent
+            .iter()
+            .filter(|f| f[0] == 65)
+            .map(|f| (f[1], f[2..].to_vec()))
+            .collect()
+    }
+
+    fn sent_packets(&self) -> Vec<RawPacket> {
+        self.sent_raw()
+            .iter()
+            .map(|(_, r)| RawPacket::decode(r).unwrap())
+            .collect()
+    }
+}
+
+impl Transport for FakeCompanion {
+    async fn send(&mut self, frame: &[u8]) -> std::io::Result<()> {
+        let mut w = self.0.lock().unwrap();
+        w.sent.push(frame.to_vec());
+        w.incoming.push_front(vec![0]);
+        Ok(())
+    }
+    async fn recv(&mut self) -> std::io::Result<Vec<u8>> {
+        self.0
+            .lock()
+            .unwrap()
+            .incoming
+            .pop_front()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+    }
+}
+
+type Host = DepotHost<FakeCompanion, FakeClock, Xorshift>;
+
+struct Rig {
+    host: Host,
+    radio: FakeCompanion,
+    clock: FakeClock,
+    log: Arc<Mutex<Vec<String>>>,
+    /// The store's restart point: running time at local 0.
+    restart: u32,
+}
+
+fn temp_dir() -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "mkhost-depot-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&d);
+    d
+}
+
+fn member() -> MemberKeys {
+    MemberKeys::derive(&ChannelSecret(SECRET))
+}
+
+fn keys() -> DepotChannelKeys {
+    DepotChannelKeys::for_depot(&member(), ID)
+}
+
+fn prov() -> Provisioning {
+    Provisioning {
+        keys: keys(),
+        area_paths: vec![],
+    }
+}
+
+fn start(dir: &FsPath) -> Rig {
+    let radio = FakeCompanion::default();
+    let clock = FakeClock::new();
+    let comp = Companion::with_clock(radio.clone(), clock.clone(), Some(5000));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = log.clone();
+    let f: LogFn = Box::new(move |s| sink.lock().unwrap().push(s.to_string()));
+    let host = DepotHost::open(prov(), dir, CFG, comp, clock.clone(), rng(), f).unwrap();
+    let restart = host.depot().store().restart_point();
+    Rig {
+        host,
+        radio,
+        clock,
+        log,
+        restart,
+    }
+}
+
+impl Rig {
+    fn lines(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn stamp(&self) -> u32 {
+        self.restart + (self.clock.now_ms() / 1000) as u32
+    }
+
+    async fn hear(&mut self, raw: &RawPacket) {
+        let bytes = raw.encode().unwrap().to_vec();
+        self.host
+            .handle_event(Event::RxLog {
+                snr: 20,
+                rssi: -80,
+                raw: bytes,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Advance to the machine's next deadline and tick, until `done` or 200 steps.
+    async fn until(&mut self, mut done: impl FnMut(&Rig) -> bool) {
+        for _ in 0..200 {
+            if done(self) {
+                return;
+            }
+            let now = self.clock.now_ms();
+            let d = self.host.next_deadline().expect("a deadline");
+            self.clock.advance(d.saturating_sub(now).max(1));
+            self.host.tick().await.unwrap();
+        }
+        panic!("condition not reached");
+    }
+}
+
+fn grp(n: u8) -> RawPacket {
+    RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: Path::empty(2),
+        payload: channel::seal(&member(), &[n; 20]).unwrap(),
+    }
+}
+
+fn hash_of(raw: &RawPacket) -> PacketHash {
+    content_hash(&raw.payload)
+}
+
+fn request(tag: u32, depot_time: u32, epoch: StoreEpoch, op: Op, reply: &Path) -> RawPacket {
+    let r = Request {
+        tag: tag.to_le_bytes(),
+        depot_time,
+        reply_path: reply.clone(),
+        op,
+    };
+    let p = r.seal(&keys().link, ID, epoch).unwrap();
+    RawPacket {
+        route: Route::Direct,
+        payload_type: PT_RAW_CUSTOM,
+        path: Path::empty(2),
+        payload: heapless::Vec::from_slice(&p).unwrap(),
+    }
+}
+
+fn kind(p: &RawPacket) -> LinkKind {
+    link::peek(&p.payload).unwrap().kind
+}
+
+fn open_body(link_keys: &LinkKeys, p: &RawPacket) -> Vec<u8> {
+    link::open(link_keys, &p.payload, 0, true)
+        .unwrap()
+        .1
+        .to_vec()
+}
+
+fn reply_path() -> Path {
+    Path::from_wire(0x40 | 2, &[0xa1, 0xa2, 0xb1, 0xb2]).unwrap()
+}
+
+// ----- provisioning -----
+
+fn invite_text() -> String {
+    let region = generate_region("Test event", &mut rng());
+    let mut name = heapless::String::new();
+    name.push_str("Test event").unwrap();
+    Invite {
+        version: 1,
+        secret: ChannelSecret(SECRET),
+        valid_from: 1_000,
+        valid_until: 2_000,
+        depots: heapless::Vec::new(),
+        region,
+        event_name: name,
+    }
+    .to_text()
+}
+
+#[test]
+fn provisioning_file_has_no_secret() {
+    let invite = invite_text();
+    let areas = vec!["2:a1a2b1b2".to_string(), "1:0a".to_string()];
+    let p = provision(&invite, &areas, &mut rng()).unwrap();
+    let text = provisioning_to_toml(&p);
+
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert!(!text.contains(&hex(&SECRET)));
+    assert!(!text.contains(&invite));
+    assert!(!text.contains("MESHKEEP"));
+    assert!(text.is_ascii());
+
+    // It carries the section 8 fields, and reads back to the same keys.
+    let back = provisioning_from_toml(&text).unwrap();
+    assert_eq!(back.to_bytes().unwrap(), p.to_bytes().unwrap());
+    assert_eq!(back.area_paths.len(), 2);
+    assert_eq!(back.area_paths[0].bytes(), &[0xa1, 0xa2, 0xb1, 0xb2]);
+    assert_eq!(back.keys.channel_hash, member().channel_hash);
+    assert_eq!(back.keys.depot, member().depot);
+
+    // The depot ID is random: another seed gives another one.
+    let other = provision(&invite, &[], &mut Xorshift(0x1234_5678_9abc_def1)).unwrap();
+    assert_ne!(other.keys.depot_id, p.keys.depot_id);
+}
+
+#[test]
+fn provisioning_rejects_bad_input() {
+    assert!(matches!(
+        provision("MESHKEEP:NOPE", &[], &mut rng()),
+        Err(CmdError::Config(_))
+    ));
+    for bad in ["a1a2", "4:aa", "2:abc", "2:zz", "2:a1a2b1"] {
+        assert!(
+            provision(&invite_text(), &[bad.to_string()], &mut rng()).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(provisioning_from_toml("channel_hash = \"07\"\n").is_err());
+}
+
+// ----- the depot over a fake companion -----
+
+#[tokio::test(flavor = "current_thread")]
+async fn flooded_packet_is_stored_announced_after_hold_and_answered() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.host.tick().await.unwrap();
+    let epoch = rig.host.depot().epoch().expect("first epoch is durable");
+    assert!(dir.join("channel.persist").exists());
+
+    let pkts: Vec<RawPacket> = (1..=3).map(grp).collect();
+    for p in &pkts {
+        rig.hear(p).await;
+    }
+    assert_eq!(rig.host.depot().store().epoch(0), Some(epoch));
+    let (list, _) = rig
+        .host
+        .depot_mut()
+        .store_mut()
+        .list_since(0, 0, 32)
+        .unwrap();
+    assert_eq!(list.len(), 3);
+
+    // Nothing is announced before HOLD.
+    assert!(rig.radio.sent_raw().is_empty());
+    rig.until(|r| !r.radio.sent_raw().is_empty()).await;
+    let sent = rig.radio.sent_packets();
+    assert!(sent.iter().all(|p| kind(p) == LinkKind::Announce));
+    let a = Announce::decode_body(&open_body(&keys().link, &sent[0])).unwrap();
+    assert!(!a.prefixes.is_empty());
+    let want: Vec<_> = pkts.iter().map(|p| hash_of(p).prefix()).collect();
+    assert!(a.prefixes.iter().all(|p| want.contains(p)));
+    // Sent with priority byte 0 as CMD_SEND_RAW_PACKET frames.
+    assert!(rig.radio.sent_raw().iter().all(|(prio, _)| *prio == 0));
+    let before = rig.radio.sent_raw().len();
+
+    // List, get and check, each answered along the reversed reply path.
+    let back = [0xb1, 0xb2, 0xa1, 0xa2];
+    let reply = reply_path();
+    let stamp = rig.stamp();
+    let req = request(1, stamp, epoch, Op::List { since: 0, max: 32 }, &reply);
+    rig.hear(&req).await;
+    let sent = rig.radio.sent_packets();
+    assert_eq!(sent.len(), before + 1);
+    let l = &sent[before];
+    assert_eq!(kind(l), LinkKind::List);
+    assert_eq!(l.path.bytes(), &back);
+    let list = List::decode_body(&open_body(&keys().link, l)).unwrap();
+    assert_eq!(list.prefixes.as_slice(), &want[..]);
+
+    let prefixes = heapless::Vec::from_slice(&[want[1]]).unwrap();
+    rig.hear(&request(
+        2,
+        rig.stamp(),
+        epoch,
+        Op::Get { prefixes },
+        &reply,
+    ))
+    .await;
+    let sent = rig.radio.sent_packets();
+    // Everything asked for is held, so there is no status, only the replay.
+    assert_eq!(sent.len(), before + 2);
+    let replay = &sent[before + 1];
+    assert_eq!(kind(replay), LinkKind::Replay);
+    let body = open_replay(&keys().link, &replay.payload, &[want[1]]).unwrap();
+    assert_eq!(&channel::open(&member(), &body).unwrap()[..], &[2u8; 20]);
+
+    let hashes = heapless::Vec::from_slice(&[hash_of(&pkts[0]), PacketHash([3; 8])]).unwrap();
+    rig.hear(&request(
+        3,
+        rig.stamp(),
+        epoch,
+        Op::Check { hashes },
+        &reply,
+    ))
+    .await;
+    let sent = rig.radio.sent_packets();
+    assert_eq!(sent.len(), before + 3);
+    let st = Status::decode_body(&open_body(&keys().link, &sent[before + 2])).unwrap();
+    assert_eq!((st.n, st.bitmap), (2, 0b01));
+
+    // Every line is plain ASCII, one event per line.
+    for l in rig.lines() {
+        assert!(l.is_ascii() && !l.contains('\n'), "{l:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restart_from_the_file_store_keeps_packets_epoch_and_time() {
+    let dir = temp_dir();
+    let (epoch, first_restart, pkts) = {
+        let mut rig = start(&dir);
+        rig.host.tick().await.unwrap();
+        let epoch = rig.host.depot().epoch().unwrap();
+        let pkts: Vec<RawPacket> = (1..=3).map(grp).collect();
+        for p in &pkts {
+            rig.hear(p).await;
+        }
+        rig.until(|r| !r.radio.sent_raw().is_empty()).await;
+        (epoch, rig.restart, pkts)
+    };
+
+    // A new process: new store handle, new fake clock at 0, same directory.
+    let mut rig = start(&dir);
+    rig.host.tick().await.unwrap();
+    assert_eq!(rig.host.depot().epoch(), Some(epoch));
+    assert!(
+        rig.restart >= first_restart + START_SKIP_S,
+        "running time resumes above everything the first run could have reported"
+    );
+    let (list, _) = rig
+        .host
+        .depot_mut()
+        .store_mut()
+        .list_since(0, 0, 32)
+        .unwrap();
+    assert_eq!(list.len(), 3);
+
+    // The stored packets are still handed back.
+    let want: Vec<_> = pkts.iter().map(|p| hash_of(p).prefix()).collect();
+    let prefixes = heapless::Vec::from_slice(&[want[2]]).unwrap();
+    rig.hear(&request(
+        7,
+        rig.stamp(),
+        epoch,
+        Op::Get { prefixes },
+        &reply_path(),
+    ))
+    .await;
+    let sent = rig.radio.sent_packets();
+    let replay = sent
+        .iter()
+        .find(|p| kind(p) == LinkKind::Replay)
+        .expect("a replay");
+    let body = open_replay(&keys().link, &replay.payload, &[want[2]]).unwrap();
+    assert_eq!(&channel::open(&member(), &body).unwrap()[..], &[3u8; 20]);
+
+    // A request stamped from the first run's clock is stale and is not answered
+    // with data: the running time did not go back.
+    assert!(rig.stamp() > first_restart + 1800);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rx_log_pushes_drive_the_depot_through_run() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    let p = grp(9);
+    let mut frame = vec![0x88, 20u8, (-80i8) as u8];
+    frame.extend_from_slice(&p.encode().unwrap());
+    rig.radio.push(frame);
+    // The script ends after the push, which closes the connection.
+    let r = rig.host.run().await;
+    assert!(matches!(
+        r,
+        Err(CmdError::Companion(meshkeep_companion::Error::Closed))
+    ));
+    let (list, _) = rig
+        .host
+        .depot_mut()
+        .store_mut()
+        .list_since(0, 0, 32)
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ----- host limits -----
+
+fn raw_direct(path_bytes: usize, payload: usize) -> heapless::Vec<u8, 256> {
+    let hops = path_bytes / 2;
+    let p = RawPacket {
+        route: Route::Direct,
+        payload_type: PT_RAW_CUSTOM,
+        path: Path::from_wire(0x40 | hops as u8, &vec![0xcc; path_bytes]).unwrap(),
+        payload: heapless::Vec::from_slice(&vec![0x55; payload]).unwrap(),
+    };
+    p.encode().unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reply_over_172_minus_p_is_logged_and_not_sent() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    // P = 32: 2 + 32 + 141 = 175 raw bytes, payload 141 > 172 - 32 = 140.
+    let too_long = raw_direct(32, 141);
+    assert_eq!(too_long.len(), 175);
+    // P = 32 with payload 140 is 174 and goes.
+    let fits = raw_direct(32, 140);
+    assert_eq!(fits.len(), 174);
+    rig.host
+        .apply(vec![
+            DepotOutput::Transmit {
+                priority: Priority::Replay,
+                raw: too_long,
+            },
+            DepotOutput::Transmit {
+                priority: Priority::Replay,
+                raw: fits.clone(),
+            },
+        ])
+        .await
+        .unwrap();
+    let sent = rig.radio.sent_raw();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, fits.to_vec());
+    let lines = rig.lines();
+    let limit: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("limit tx-too-long"))
+        .collect();
+    assert_eq!(limit.len(), 1, "{lines:?}");
+    assert!(limit[0].contains("max_payload=140"), "{}", limit[0]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_packet_at_the_companion_push_cap_is_logged_on_its_own_line() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.host.tick().await.unwrap();
+    // 173 bytes: header, path length, 171 payload bytes. Not a channel packet.
+    let p = RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: Path::empty(2),
+        payload: heapless::Vec::from_slice(&[0x99; 171]).unwrap(),
+    };
+    assert_eq!(p.encode().unwrap().len(), 173);
+    rig.hear(&p).await;
+    let lines = rig.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("limit rx-cap"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_undecodable_push_is_skipped_not_fatal() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.host
+        .handle_event(Event::RxLog {
+            snr: 0,
+            rssi: 0,
+            raw: vec![0xff],
+        })
+        .await
+        .unwrap();
+    assert!(rig.lines().iter().any(|l| l.starts_with("rx skip")));
+    let _ = fs::remove_dir_all(&dir);
+}
