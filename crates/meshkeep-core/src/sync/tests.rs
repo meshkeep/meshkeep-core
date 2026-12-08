@@ -1600,3 +1600,99 @@ fn a_lost_catch_up_page_resumes_inside_the_window() {
         assert_eq!(h.ms.cursor(), 200);
     }
 }
+
+/// Synced in E1, then the depot is wiped into E2 with `n` packets and the
+/// member learns E2 from a code 1 status. Returns when it was confirmed.
+fn code_1_change(n: u32) -> (H, Depot, Millis) {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(1000, 1000 + n);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    assert_eq!(d.requests_in(&out), 0);
+    let at = h.now;
+    (h, d, at)
+}
+
+#[test]
+fn deaf_to_announcements_it_does_not_stall_after_an_epoch_change() {
+    let (mut h, d, at) = code_1_change(200);
+    let mut requests = 0;
+    let mut first = None;
+    while h.now < at + 12 * 3_600_000 {
+        let Some(t) = h.ms.next_deadline() else {
+            break;
+        };
+        let out = h.run_until(t);
+        let n = d.requests_in(&out);
+        if n > 0 && first.is_none() {
+            first = Some(h.now);
+        }
+        requests += n;
+        // Nobody answers.
+    }
+    assert!(requests > 0, "stalled");
+    assert_eq!(
+        first,
+        Some(at + 30 * MIN),
+        "waits 30 minutes for an announcement"
+    );
+}
+
+#[test]
+fn after_30_minutes_without_an_announcement_it_scans_and_keeps_the_newest_64() {
+    for lose in [None, Some(2usize)] {
+        let (mut h, d, at) = code_1_change(200);
+        let mut out = h.run_until(at + 30 * MIN);
+        let (_, req, _) = d.request_in(&out).expect("scan starts");
+        assert!(matches!(req.op, Op::List { since: 0, .. }));
+        let mut got = Vec::new();
+        let mut page = 0;
+        for _ in 0..300 {
+            if let Some((_, req, _)) = d.request_in(&out)
+                && let Op::List { .. } = req.op
+            {
+                page += 1;
+                if Some(page) == lose {
+                    let (o, _) = h.next_request(&d);
+                    out = o;
+                    continue;
+                }
+            }
+            let replies = d.answer(&out);
+            if replies.is_empty() {
+                if h.ms.state() == SyncState::Idle {
+                    break;
+                }
+                let t = h.ms.next_deadline().unwrap();
+                out = h.run_until(t);
+            } else {
+                out = h.heard_all(&replies);
+            }
+            got.extend(delivered(&out));
+        }
+        assert_eq!(got.len(), 64, "lose {lose:?}: only the newest 64");
+        assert!(
+            d.store[136..200]
+                .iter()
+                .all(|p| got.contains(&prefix_of(p))),
+            "lose {lose:?}"
+        );
+        assert_eq!(h.ms.cursor(), 200);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+}
+
+#[test]
+fn an_announcement_inside_the_30_minutes_ends_the_wait() {
+    let (mut h, mut d, at) = code_1_change(200);
+    h.now = at + 10 * MIN;
+    let out = h.heard(&d.announce(0));
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 128, .. }));
+}

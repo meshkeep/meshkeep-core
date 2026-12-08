@@ -116,6 +116,9 @@ pub struct SyncTimers {
     /// Random wait before a need, lower and upper bound.
     pub need_min: Millis,
     pub need_max: Millis,
+    /// After an epoch change with the newest index unknown, wait this long
+    /// for an announcement before scanning the new store by lists.
+    pub announce_wait: Millis,
 }
 
 impl Default for SyncTimers {
@@ -132,6 +135,7 @@ impl Default for SyncTimers {
             quiet: 1_800_000,
             need_min: 2_000,
             need_max: 10_000,
+            announce_wait: 1_800_000,
         }
     }
 }
@@ -352,6 +356,13 @@ pub struct MemberSync {
     /// at or below this index are older than the newest `CATCHUP_LORA` and
     /// are neither fetched nor listed for. It only ever rises.
     catchup_floor: Option<u32>,
+    /// Since when the member has waited for an announcement to learn the
+    /// newest index of the current epoch.
+    newest_wait: Option<Millis>,
+    /// A list-only scan from the epoch's first index (no announcement came):
+    /// the floor follows the highest index listed, so only the newest
+    /// `CATCHUP_LORA` lacking are kept.
+    scan: bool,
     /// An area push failed in this fetch; use gets until nothing lacks.
     push_failed: bool,
     persisted: Vec<u8>,
@@ -414,6 +425,8 @@ impl MemberSync {
             list_more: false,
             older_stop: None,
             catchup_floor: None,
+            newest_wait: None,
+            scan: false,
             push_failed: false,
             persisted: Vec::new(),
             #[cfg(feature = "raptorq")]
@@ -596,6 +609,11 @@ impl MemberSync {
                 {
                     take(q.saturating_add(self.timers.quiet));
                 }
+                if self.cursor == 0
+                    && let Some(w) = self.newest_wait
+                {
+                    take(w.saturating_add(self.timers.announce_wait));
+                }
             }
             Phase::Fetching if self.pending.is_none() => {
                 if let Some(d) = self.lacking.iter().map(|l| l.due).min() {
@@ -641,11 +659,14 @@ impl MemberSync {
                 self.resume(now, resume, paths, rng, out)
             }
             Phase::Idle => {
-                if self.current().is_some()
+                let quiet = self
+                    .quiet_from
+                    .is_some_and(|q| now >= q.saturating_add(self.timers.quiet));
+                let waited = self.cursor == 0
                     && self
-                        .quiet_from
-                        .is_some_and(|q| now >= q.saturating_add(self.timers.quiet))
-                {
+                        .newest_wait
+                        .is_some_and(|w| now >= w.saturating_add(self.timers.announce_wait));
+                if self.current().is_some() && (quiet || waited) {
                     self.start_list(now, paths, rng, out);
                 }
             }
@@ -840,18 +861,31 @@ impl MemberSync {
     ) {
         self.older_stop = None;
         if self.cursor == 0 {
-            let Some(floor) = self.newest_floor() else {
+            if let Some(floor) = self.newest_floor() {
+                self.newest_wait = None;
+                // A lost page resumes inside the window; it never widens.
+                let floor = self.catchup_floor.map_or(floor, |f| f.max(floor));
+                self.catchup_floor = Some(floor);
+                self.list_pos = floor;
+            } else if self.scan {
+                // A scan whose first page was lost starts again.
+                self.list_pos = 0;
+            } else {
                 // Newest index unknown (an epoch learned from a code 1
-                // status): never list from 0. Wait for an announcement in
-                // the epoch, which gives it. Nothing was checked.
-                self.quiet_from = Some(now);
-                self.phase = Phase::Idle;
-                return;
-            };
-            // A lost page resumes inside the window; it never widens.
-            let floor = self.catchup_floor.map_or(floor, |f| f.max(floor));
-            self.catchup_floor = Some(floor);
-            self.list_pos = floor;
+                // status): wait for an announcement in the epoch, which
+                // gives it. Nothing was checked.
+                let since = *self.newest_wait.get_or_insert(now);
+                if now < since.saturating_add(self.timers.announce_wait) {
+                    self.quiet_from = Some(now);
+                    self.phase = Phase::Idle;
+                    return;
+                }
+                // None came: scan by lists from the first index (statuses
+                // carry no newest index), keeping the newest 64 lacking.
+                self.scan = true;
+                self.catchup_floor = None;
+                self.list_pos = 0;
+            }
         } else {
             // Mid catch-up the floor stays; the cursor is inside it.
             self.list_pos = self.cursor.max(self.catchup_floor.unwrap_or(0));
@@ -984,6 +1018,7 @@ impl MemberSync {
         self.phase = Phase::Idle;
         self.older_stop = None;
         self.catchup_floor = None;
+        self.scan = false;
         out.push(SyncOutput::CheckedAt {
             depot: self.depot,
             now,
@@ -1019,6 +1054,8 @@ impl MemberSync {
         self.list_more = false;
         self.older_stop = None;
         self.catchup_floor = None;
+        self.scan = false;
+        self.newest_wait = None;
         self.lacking.clear();
         self.push_failed = false;
         self.backoff = 0;
@@ -1065,6 +1102,15 @@ impl MemberSync {
         if let Some(l) = self.lacking.iter_mut().find(|l| l.prefix == p) {
             l.index = l.index.or(index);
             return true;
+        }
+        if let (true, Some(ix)) = (self.scan && self.older_stop.is_none(), index) {
+            // The floor follows the highest index listed; lacks that fall
+            // below it are dropped.
+            let floor = ix.saturating_sub(self.timers.catchup_lora);
+            if self.catchup_floor.is_none_or(|f| floor > f) {
+                self.catchup_floor = Some(floor);
+                self.lacking.retain(|l| l.index.is_none_or(|i| i > floor));
+            }
         }
         if let (Some(floor), Some(ix)) = (self.catchup_floor, index)
             && self.older_stop.is_none()
