@@ -3,8 +3,7 @@
 //!
 //! A text of 102 to 359 bytes is one object of at most 4 source symbols,
 //! sent as K source symbols and one repair symbol: K + 1 pieces, each a full
-//! 125-byte record with its own tag. Declared under `fec` and kept in this
-//! file.
+//! 125-byte record with its own tag.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -124,7 +123,7 @@ impl LongAssembler {
     /// agree make every `add` fail.
     pub fn new(id: MessageId, k: u8, f: u16) -> Self {
         let valid = (1..=4).contains(&k)
-            && f >= 1
+            && usize::from(f) > MAX_SINGLE_TEXT + 1
             && usize::from(f) <= MAX_LONG_TEXT + 1
             && usize::from(f).div_ceil(LONG_T) == usize::from(k);
         let decoder = if valid {
@@ -147,10 +146,13 @@ impl LongAssembler {
         }
     }
 
-    /// Adds one record. Returns the text once the object has decoded and
-    /// its digest checks. A record of another message, or with a bad tag or
-    /// a different F, is an error and changes nothing. If the decoded object
-    /// fails its digest the assembler is spent and every later add fails.
+    /// Adds one record. Returns `Some(text)` on the piece that completes the
+    /// message and again on every later piece of it, so callers dedupe (the
+    /// message index shows a message once). A record of another message, or
+    /// with a bad tag or a different F, is an error and changes nothing. If
+    /// the decoded object fails its digest, the pieces held are discarded and
+    /// this returns an error; later pieces start a fresh attempt, so a
+    /// genuine set still decodes.
     pub fn add(&mut self, keys: &MemberKeys, record: &[u8]) -> Result<Option<String>, Error> {
         let (hdr, f, esi, dig, symbol) = match record::open(keys, record)? {
             Opened::Known {
@@ -203,7 +205,7 @@ impl LongAssembler {
             &object,
         );
         if expected != self.id.digest || object.len() != usize::from(self.f) {
-            self.state = State::Failed;
+            self.discard();
             return Err(Error::Invalid("object digest mismatch"));
         }
         let text = match object.split_first() {
@@ -218,10 +220,16 @@ impl LongAssembler {
                 Ok(Some(text))
             }
             Err(e) => {
-                self.state = State::Failed;
+                self.discard();
                 Err(e)
             }
         }
+    }
+
+    /// Drops the pieces held and starts again.
+    fn discard(&mut self) {
+        self.seen.clear();
+        self.decoder = oti(usize::from(self.f)).ok().map(Decoder::new);
     }
 
     /// Source symbols in the object.
@@ -330,38 +338,91 @@ mod tests {
     }
 
     #[test]
-    fn bad_digest_object_is_not_returned() {
+    fn bad_digest_object_is_not_returned_and_does_not_block() {
         let keys = keys();
         let h = hdr();
         let pieces = encode_long(&keys, &h, &text(200)).unwrap();
-        let mut id = id_of(&keys, &h, &text(200));
-        id.digest[0] ^= 1;
-        // Rebuild every piece carrying the wrong digest, with valid tags.
+        let id = id_of(&keys, &h, &text(200));
+        // A member's valid-tag piece with a corrupt symbol under ESI 0.
+        let Opened::Known {
+            content:
+                Content::Coded {
+                    f,
+                    digest,
+                    mut symbol,
+                    ..
+                },
+            ..
+        } = record::open(&keys, &pieces[0]).unwrap()
+        else {
+            panic!()
+        };
+        symbol[3] ^= 0x40;
+        let corrupt = record::build(
+            &keys,
+            &h,
+            &Content::Coded {
+                f,
+                esi: 0,
+                digest,
+                symbol,
+            },
+        )
+        .unwrap();
         let mut asm = LongAssembler::new(id, 3, 201);
-        let mut last = Ok(None);
-        for p in &pieces[..3] {
-            let Opened::Known {
-                content: Content::Coded { f, esi, symbol, .. },
-                ..
-            } = record::open(&keys, p).unwrap()
-            else {
-                panic!()
-            };
-            let forged = record::build(
+        assert!(asm.add(&keys, &corrupt).unwrap().is_none());
+        assert!(asm.add(&keys, &pieces[1]).unwrap().is_none());
+        assert!(asm.add(&keys, &pieces[2]).is_err());
+        // The bad assembly is gone: the genuine pieces decode.
+        assert!(asm.add(&keys, &pieces[0]).unwrap().is_none());
+        assert!(asm.add(&keys, &pieces[1]).unwrap().is_none());
+        assert_eq!(
+            asm.add(&keys, &pieces[2]).unwrap().as_deref(),
+            Some(text(200).as_str())
+        );
+    }
+
+    #[test]
+    fn out_of_range_esi_and_f_are_refused() {
+        let keys = keys();
+        let h = hdr();
+        let pieces = encode_long(&keys, &h, &text(200)).unwrap();
+        let Opened::Known {
+            content: Content::Coded {
+                f, digest, symbol, ..
+            },
+            ..
+        } = record::open(&keys, &pieces[0]).unwrap()
+        else {
+            panic!()
+        };
+        for (f, esi) in [(f, 4u8), (f, 255), (102, 0), (0, 0), (361, 0)] {
+            let r = record::build(
                 &keys,
                 &h,
                 &Content::Coded {
                     f,
                     esi,
-                    digest: id.digest,
+                    digest,
                     symbol,
                 },
-            )
-            .unwrap();
-            last = asm.add(&keys, &forged);
+            );
+            assert!(r.is_err(), "build f {f} esi {esi}");
         }
-        assert!(last.is_err());
-        assert!(asm.add(&keys, &pieces[3]).is_err());
+        // The repair piece is ESI K.
+        assert!(
+            record::build(
+                &keys,
+                &h,
+                &Content::Coded {
+                    f,
+                    esi: 3,
+                    digest,
+                    symbol
+                }
+            )
+            .is_ok()
+        );
     }
 
     #[test]

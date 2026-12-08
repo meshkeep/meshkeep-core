@@ -33,6 +33,9 @@ const CODED_HEADER: usize = 11;
 const CODED_SYMBOL: usize = MAX_RECORD - HEADER_LEN - CODED_HEADER - TAG_LEN;
 /// Largest object F of a coded message: 1 content type byte and 359 of text.
 const MAX_CODED_OBJECT: u16 = 360;
+/// Smallest coded object: 102 bytes of text and the content type. Shorter
+/// texts are one packet.
+const MIN_CODED_OBJECT: u16 = 103;
 /// Most depots an invite update names.
 const MAX_DEPOTS: usize = 8;
 /// Invite update bytes before its depot IDs: invite version (2), valid until
@@ -329,9 +332,7 @@ fn build_coded(
     digest: &[u8; 8],
     symbol: &[u8; CODED_SYMBOL],
 ) -> Result<heapless::Vec<u8, MAX_RECORD>, Error> {
-    if f == 0 || f > MAX_CODED_OBJECT {
-        return Err(Error::Invalid("object length"));
-    }
+    check_coded(f, esi)?;
     let mut record = heapless::Vec::<u8, MAX_RECORD>::new();
     record
         .push((hdr.version << 4) | hdr.kind)
@@ -366,6 +367,18 @@ fn build_coded(
     Ok(record)
 }
 
+/// F is 103 to 360 and ESI is 0 to K, where K is F divided by T, rounded up
+/// (K source symbols and one repair symbol).
+fn check_coded(f: u16, esi: u8) -> Result<(), Error> {
+    if !(MIN_CODED_OBJECT..=MAX_CODED_OBJECT).contains(&f) {
+        return Err(Error::Invalid("object length"));
+    }
+    if usize::from(esi) > usize::from(f).div_ceil(CODED_SYMBOL) {
+        return Err(Error::Invalid("ESI beyond the repair symbol"));
+    }
+    Ok(())
+}
+
 /// Reads a kind 2 record whose tag has already been checked.
 fn open_coded(
     keys: &MemberKeys,
@@ -378,10 +391,8 @@ fn open_coded(
     }
     let kh = &record[HEADER_LEN..HEADER_LEN + CODED_HEADER];
     let f = u16::from_le_bytes([kh[0], kh[1]]);
-    if f == 0 || f > MAX_CODED_OBJECT {
-        return Err(Error::Invalid("object length"));
-    }
     let esi = kh[2];
+    check_coded(f, esi)?;
     let mut digest = [0u8; 8];
     digest.copy_from_slice(&kh[3..11]);
     let mut symbol = [0u8; CODED_SYMBOL];

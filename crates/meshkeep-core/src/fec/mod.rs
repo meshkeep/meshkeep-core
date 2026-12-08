@@ -16,9 +16,6 @@ use alloc::vec::Vec;
 
 use crate::Error;
 
-// Kept at src/coded.rs; declared here so that only this directory names the
-// crate (check-boundary.sh).
-#[path = "../coded.rs"]
 pub mod coded;
 
 /// Largest transfer length F (RFC 6330 section 4.3, errata 5548).
