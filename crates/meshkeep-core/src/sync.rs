@@ -289,6 +289,9 @@ struct Pending {
     refreshed: bool,
     /// Some reply (a replay) came back for it.
     answered: bool,
+    /// The phase when it was sent. A confirming list that changes nothing
+    /// returns to it, deadline and all.
+    prior: Phase,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -300,6 +303,9 @@ struct Lack {
     due: Millis,
     /// Gets answered without it.
     tries: u8,
+    /// Found by a late-joiner list from the epoch's start: only the newest
+    /// `CATCHUP_LORA` of these are kept.
+    catchup: bool,
 }
 
 #[cfg(feature = "raptorq")]
@@ -345,6 +351,11 @@ pub struct MemberSync {
     list_more: bool,
     /// Listing older history: stop once `through` reaches this.
     older_stop: Option<u32>,
+    /// A late-joiner list from the epoch's start, the newest index unknown:
+    /// keep only the newest `CATCHUP_LORA` prefixes it finds.
+    catchup: bool,
+    /// Highest arrival index a late-joiner list has named.
+    catchup_top: u32,
     /// An area push failed in this fetch; use gets until nothing lacks.
     push_failed: bool,
     persisted: Vec<u8>,
@@ -406,6 +417,8 @@ impl MemberSync {
             list_pos: 0,
             list_more: false,
             older_stop: None,
+            catchup: false,
+            catchup_top: 0,
             push_failed: false,
             persisted: Vec::new(),
             #[cfg(feature = "raptorq")]
@@ -663,6 +676,10 @@ impl MemberSync {
             return;
         }
         paths.unanswered(self.depot, &p.path);
+        if p.purpose == Purpose::Confirm {
+            self.confirm_unchanged(now, p.prior, paths, rng, out);
+            return;
+        }
         let resume = match p.purpose {
             Purpose::Confirm | Purpose::List => Resume::Listing,
             Purpose::Get => {
@@ -671,7 +688,9 @@ impl MemberSync {
             }
             #[cfg(feature = "raptorq")]
             Purpose::Push => {
+                // A failed push falls back to gets.
                 self.push = None;
+                self.push_failed = true;
                 Resume::Fetching
             }
         };
@@ -796,6 +815,7 @@ impl MemberSync {
             stamp,
             refreshed,
             answered: false,
+            prior: self.phase,
         });
         true
     }
@@ -814,10 +834,18 @@ impl MemberSync {
         out: &mut Vec<SyncOutput>,
     ) {
         self.older_stop = None;
+        self.catchup = false;
+        self.catchup_top = 0;
         self.list_pos = if self.cursor == 0 {
             match (self.newest, self.current()) {
                 (Some((e, n)), Some(c)) if e == c => self.catchup_since(n),
-                _ => 0,
+                _ => {
+                    // Newest index unknown (an epoch learned from a code 1
+                    // status): list from the start, keep the newest
+                    // `CATCHUP_LORA` found, as a late joiner would.
+                    self.catchup = true;
+                    0
+                }
             }
         } else {
             self.cursor
@@ -838,6 +866,8 @@ impl MemberSync {
             return;
         };
         if self.pending.is_some() {
+            // List once the request in flight is answered.
+            self.list_more = true;
             self.phase = Phase::Listing;
             return;
         }
@@ -947,6 +977,7 @@ impl MemberSync {
     fn enter_idle(&mut self, now: Millis, out: &mut Vec<SyncOutput>) {
         self.phase = Phase::Idle;
         self.older_stop = None;
+        self.catchup = false;
         out.push(SyncOutput::CheckedAt {
             depot: self.depot,
             now,
@@ -1010,16 +1041,38 @@ impl MemberSync {
         self.lacking.retain(|l| !prefixes.contains(&l.prefix));
     }
 
-    fn add_lack(&mut self, now: Millis, p: Prefix, index: Option<u32>, rng: &mut impl RngCore) {
+    /// Notes a prefix the member may lack. False only when it lacks it and
+    /// there is no room: the caller must not move its cursor past it. A
+    /// late-joiner entry older than the newest `CATCHUP_LORA` listed is
+    /// skipped on purpose and counts as taken.
+    fn add_lack(
+        &mut self,
+        now: Millis,
+        p: Prefix,
+        index: Option<u32>,
+        rng: &mut impl RngCore,
+    ) -> bool {
         if self.is_known(&p) {
-            return;
+            return true;
         }
         if let Some(l) = self.lacking.iter_mut().find(|l| l.prefix == p) {
             l.index = l.index.or(index);
-            return;
+            return true;
+        }
+        let catchup = self.catchup && index.is_some();
+        if let (true, Some(ix)) = (catchup, index) {
+            // Keep only entries among the newest `CATCHUP_LORA` listed so
+            // far. Pages come in arrival order, so older ones fall out.
+            self.catchup_top = self.catchup_top.max(ix);
+            let floor = self.catchup_top.saturating_sub(self.timers.catchup_lora);
+            self.lacking
+                .retain(|l| !l.catchup || l.index.is_some_and(|i| i > floor));
+            if ix <= floor {
+                return true;
+            }
         }
         if self.lacking.len() >= MAX_LACKING {
-            return;
+            return false;
         }
         // Prefixes learned together share one backoff, so one get asks for
         // them all.
@@ -1040,7 +1093,9 @@ impl MemberSync {
             index,
             due,
             tries: 0,
+            catchup,
         });
+        true
     }
 
     /// Opens a channel packet payload: outer MAC, trailer, then inner tag (a
@@ -1187,7 +1242,11 @@ impl MemberSync {
             // Replaced earlier: never go back.
             return;
         }
-        self.newest = Some((epoch, ann.newest_index));
+        // A replay cannot lower it: keep the largest per epoch.
+        self.newest = match self.newest {
+            Some((e, n)) if e == epoch => Some((e, n.max(ann.newest_index))),
+            _ => Some((epoch, ann.newest_index)),
+        };
         if self.current() != Some(epoch) {
             self.confirm_from(now, epoch, ann, paths, rng, out);
             return;
@@ -1207,7 +1266,8 @@ impl MemberSync {
             prefixes: ann.prefixes.iter().copied().collect(),
         });
         for p in &ann.prefixes {
-            self.add_lack(now, *p, None, rng);
+            // With no room it is found again by the next list.
+            let _ = self.add_lack(now, *p, None, rng);
         }
         let above = ann.newest_index > self.cursor;
         match self.phase {
@@ -1250,6 +1310,7 @@ impl MemberSync {
         out: &mut Vec<SyncOutput>,
     ) {
         if self.pending.is_some()
+            || matches!(self.phase, Phase::Backoff { .. })
             || self
                 .confirm_at
                 .is_some_and(|t| now.saturating_sub(t) < self.timers.confirm_gap)
@@ -1272,7 +1333,6 @@ impl MemberSync {
             out,
         ) {
             self.confirm_at = Some(now);
-            self.phase = Phase::Listing;
         }
     }
 
@@ -1327,12 +1387,25 @@ impl MemberSync {
             return;
         }
         self.time.learn(now, status.depot_time, true);
+        if p.purpose == Purpose::Confirm {
+            // The epoch we hold is current: nothing to confirm, and nothing
+            // was checked.
+            self.confirm_unchanged(now, p.prior, paths, rng, out);
+            return;
+        }
+        #[cfg(feature = "raptorq")]
+        if p.purpose == Purpose::Push
+            && matches!(status.code, StatusCode::Done | StatusCode::NotStoring)
+        {
+            // A push answered without a batch: back off, then gets.
+            self.push = None;
+            self.push_failed = true;
+            self.enter_backoff(now, Resume::Fetching, rng);
+            return;
+        }
         match status.code {
             StatusCode::Stale => {
-                if p.purpose == Purpose::Confirm {
-                    // The epoch we hold is current: nothing to confirm.
-                    self.settle_or_list(now, paths, rng, out);
-                } else if !p.refreshed {
+                if !p.refreshed {
                     let purpose = p.purpose;
                     if !self.send(
                         now,
@@ -1390,18 +1463,24 @@ impl MemberSync {
         }
     }
 
-    /// After a confirming list changed nothing: carry on where we were.
-    fn settle_or_list(
+    /// A confirming list that changed nothing (answered in the current
+    /// epoch, or not at all): return to the phase it interrupted, with its
+    /// deadline, unless a list was asked for meanwhile. No `CheckedAt`.
+    fn confirm_unchanged(
         &mut self,
         now: Millis,
+        prior: Phase,
         paths: &mut PathBook,
         rng: &mut impl RngCore,
         out: &mut Vec<SyncOutput>,
     ) {
-        if self.current().is_some() {
-            self.settle(now, paths, rng, out);
-        } else {
+        if self.current().is_none() {
             self.phase = Phase::Unknown;
+        } else if self.list_more {
+            self.list_more = false;
+            self.list_page(now, paths, rng, out);
+        } else {
+            self.phase = prior;
         }
     }
 
@@ -1433,21 +1512,33 @@ impl MemberSync {
         paths.confirmed(now, self.depot, &p.path);
         self.backoff = 0;
 
+        // Take entries in order while there is room. The cursor moves only
+        // past entries taken, so nothing dropped for room is skipped: the
+        // rest of the page is asked for again once the fetch makes room.
         let n = list.prefixes.len() as u32;
+        let mut reached = Some(list.through);
+        let mut taken = None;
         for (i, pre) in list.prefixes.iter().enumerate() {
             let index = list.through.checked_sub(n - 1 - i as u32);
-            self.add_lack(now, *pre, index, rng);
-        }
-        self.cursor = self.cursor.max(list.through);
-        let mut more = list.more;
-        if let Some(stop) = self.older_stop {
-            self.list_pos = list.through.max(self.list_pos);
-            if list.through >= stop {
-                more = false;
-                self.older_stop = None;
+            if !self.add_lack(now, *pre, index, rng) {
+                reached = taken;
+                break;
             }
-        } else {
-            self.list_pos = self.cursor;
+            taken = index.or(taken);
+        }
+        let stopped = reached != Some(list.through);
+        let mut more = list.more || stopped;
+        if let Some(r) = reached {
+            if let Some(stop) = self.older_stop {
+                self.list_pos = r.max(self.list_pos);
+                if r >= stop && !stopped {
+                    more = false;
+                    self.older_stop = None;
+                }
+            } else {
+                self.cursor = self.cursor.max(r);
+                self.list_pos = self.cursor;
+            }
         }
         if more && self.lacking.len() + usize::from(MAX_LIST_ENTRIES) <= MAX_LACKING {
             self.phase = Phase::Listing;
@@ -1649,6 +1740,11 @@ impl MemberSync {
             self.recovered(&payload, out);
         }
         self.push = None;
+        // Anything the batch did not recover (a payload failing its checks,
+        // or never in the batch) is got, not pushed again.
+        if !self.lacking.is_empty() {
+            self.push_failed = true;
+        }
         self.settle(now, paths, rng, out);
     }
 

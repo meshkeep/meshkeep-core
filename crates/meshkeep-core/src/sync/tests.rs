@@ -1368,3 +1368,159 @@ mod push {
         assert_eq!(h.ms.lacking().count(), 0);
     }
 }
+
+// ---- review findings on PR #26 ----
+
+#[test]
+fn a_full_lacking_list_never_moves_the_cursor_past_dropped_entries() {
+    let (mut h, mut d) = synced(16);
+    d.fill(16, 300);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    assert!(d.request_in(&out).is_some());
+    h.advance(31 * S);
+    assert_eq!(h.ms.state(), SyncState::Backoff);
+    // Announcements during the backoff fill lacking.
+    for k in 0..8u32 {
+        d.counter += 1;
+        let from = (300 - 16 * (k + 1)) as usize;
+        let pre: Vec<Prefix> = d.store[from..from + 16]
+            .iter()
+            .map(|p| prefix_of(p))
+            .collect();
+        let a = d.announce_raw(d.epoch, d.counter, d.time, d.newest(), &pre);
+        h.heard(&a);
+    }
+    assert_eq!(h.ms.lacking().count(), MAX_LACKING);
+    let (out, _) = h.next_request(&d);
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 16, .. }));
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(h.ms.cursor(), 16, "nothing taken, cursor kept");
+    let all = converse(&mut h, &d, out);
+    let got = delivered(&all);
+    let missed: Vec<u32> = (17..=300u32)
+        .filter(|i| !got.contains(&prefix_of(&d.store[(*i - 1) as usize])))
+        .collect();
+    assert!(missed.is_empty(), "skipped: {missed:?}");
+    assert_eq!(h.ms.cursor(), 300);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_replayed_unconfirmed_epoch_announcement_keeps_the_reconnect_list() {
+    let (mut h, mut d) = synced(16);
+    h.now += 11 * MIN;
+    d.fill(16, 32);
+    h.input(SyncInput::CompanionConnected);
+    let until = match h.ms.phase {
+        Phase::Reconnecting { until } => until,
+        p => panic!("{p:?}"),
+    };
+    let out = h.heard(&d.announce_raw(E2, 7, 100, 3, &[]));
+    assert!(d.request_in(&out).is_some(), "a confirming list");
+    let out = h.heard_all(&d.answer(&out)); // code 1 in E1
+    assert!(
+        !checked(&out),
+        "a confirm that listed nothing checks nothing"
+    );
+    assert_eq!(h.ms.phase, Phase::Reconnecting { until });
+    let (out, when) = h.next_request(&d);
+    assert_eq!(when, until);
+    assert!(matches!(
+        d.request_in(&out).unwrap().1.op,
+        Op::List { since: 16, .. }
+    ));
+}
+
+#[test]
+fn no_confirming_list_inside_a_backoff() {
+    let (mut h, d) = synced(16);
+    h.now += 11 * MIN;
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, req, _) = d.request_in(&out).unwrap();
+    h.heard(&d.status(req.tag, StatusCode::OverLimit, 0, 0));
+    assert_eq!(h.ms.state(), SyncState::Backoff);
+    let out = h.heard(&d.announce_raw(E2, 7, 100, 3, &[]));
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(h.ms.state(), SyncState::Backoff);
+}
+
+#[test]
+fn after_a_code_1_epoch_change_it_catches_up_as_a_late_joiner() {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(1000, 1200);
+    // One packet of the new store is already held.
+    h.heard(&flood(&d.store[180]));
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    let all = converse(&mut h, &d, out);
+    let got = delivered(&all);
+    let want: Vec<Prefix> = d.store[136..200]
+        .iter()
+        .filter(|p| prefix_of(p) != prefix_of(&d.store[180]))
+        .map(|p| prefix_of(p))
+        .collect();
+    assert_eq!(got.len(), want.len());
+    assert!(
+        want.iter().all(|p| got.contains(p)),
+        "the newest 64, less the one held"
+    );
+    assert_eq!(h.ms.cursor(), 200);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_replayed_announcement_cannot_lower_the_newest_index() {
+    let (mut h, d) = synced(200);
+    h.heard(&d.announce_raw(E1, 1, d.time, 10, &[]));
+    assert_eq!(h.ms.newest, Some((E1, 200)));
+}
+
+#[cfg(feature = "raptorq")]
+mod push_review {
+    use super::*;
+
+    fn ten_lacking() -> (H, Depot) {
+        let (mut h, mut d) = synced(16);
+        d.fill(16, 26);
+        let out = h.heard(&d.announce(0));
+        h.heard_all(&d.answer(&out));
+        (h, d)
+    }
+
+    #[test]
+    fn a_push_answered_by_a_status_backs_off_then_gets() {
+        let (mut h, d) = ten_lacking();
+        let (out, _) = h.next_request(&d);
+        let (_, req, _) = d.request_in(&out).unwrap();
+        assert!(matches!(req.op, Op::Push { .. }));
+        let out = h.heard(&d.status(req.tag, StatusCode::Done, 0, 0));
+        assert_eq!(d.requests_in(&out), 0, "no burst");
+        assert_eq!(h.ms.state(), SyncState::Backoff);
+        let at = h.now;
+        let (out, when) = h.next_request(&d);
+        assert!(when - at >= 2 * MIN);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Get { .. }));
+        let all = converse(&mut h, &d, out);
+        assert_eq!(delivered(&all).len(), 10);
+    }
+
+    #[test]
+    fn an_unanswered_push_falls_back_to_gets() {
+        let (mut h, d) = ten_lacking();
+        let (out, _) = h.next_request(&d);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Push { .. }));
+        let (out, _) = h.next_request(&d);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Get { .. }));
+    }
+}
