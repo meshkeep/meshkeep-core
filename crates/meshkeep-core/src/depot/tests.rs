@@ -803,25 +803,274 @@ fn lost_head_segment_starts_a_new_epoch() {
 }
 
 #[test]
-fn log_lost_while_running_is_stuck_then_a_new_epoch() {
+fn log_lost_while_running_is_stuck_then_a_new_epoch_at_once() {
     let mut rng = rng();
     let (mut d, _) = with_three(&mut rng);
     let old = d.epoch().unwrap();
     d.store_mut().lose_log();
+    // A corrupt log is recovered in the same call: a new log, a new epoch.
     let out = d.on_raw(MIN, &grp(9, &Path::empty(2)), &mut rng);
-    assert_eq!(out, vec![DepotOutput::StateChanged(DepotState::Stuck)]);
-    let out = d.on_tick(MIN + STUCK_RETRY, &mut rng);
     assert_eq!(
         out,
         vec![
+            DepotOutput::StateChanged(DepotState::Stuck),
             DepotOutput::StateChanged(DepotState::Running),
             DepotOutput::Persist
         ]
     );
-    d.persist_done(MIN + STUCK_RETRY, true, &mut rng);
+    d.persist_done(MIN, true, &mut rng);
     let epoch = d.epoch().unwrap();
     assert_ne!(epoch, old);
     assert!(d.persist().unwrap().earlier.contains(&old));
+}
+
+#[test]
+fn a_corrupt_store_announces_nothing_more() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let old = d.epoch().unwrap();
+    d.on_raw(S, &grp(1, &path(&[1, 2])), &mut rng);
+    d.store_mut().lose_log();
+    // HOLD is due, but the held set is lost: no announcement in the old
+    // epoch, and recovery starts at once.
+    let out = advance(&mut d, &mut rng, 2 * S, 10 * MIN);
+    assert!(txs(&out).is_empty(), "announced from a corrupt store");
+    assert!(out.contains(&DepotOutput::Persist));
+    d.persist_done(10 * MIN, true, &mut rng);
+    assert_ne!(d.epoch(), Some(old));
+    // The lost prefix is never announced in the new epoch either.
+    let out = advance(&mut d, &mut rng, 10 * MIN, 50 * MIN);
+    for (_, raw) in txs(&out) {
+        let (h, a) = open_announce(&raw);
+        assert_ne!(h.epoch, old);
+        assert!(a.prefixes.is_empty());
+        assert_eq!(a.held, 0);
+    }
+}
+
+/// One log shared by two channels' depots, as on a multi-channel depot.
+struct Shared(Rc<RefCell<MemStore>>);
+
+impl Store for Shared {
+    fn add_channel(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
+        self.0.borrow_mut().add_channel(slot, epoch)
+    }
+    fn remove_channel(&mut self, slot: Slot) -> Result<(), StoreError> {
+        self.0.borrow_mut().remove_channel(slot)
+    }
+    fn reset_epoch(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
+        self.0.borrow_mut().reset_epoch(slot, epoch)
+    }
+    fn epoch(&self, slot: Slot) -> Option<StoreEpoch> {
+        self.0.borrow().epoch(slot)
+    }
+    fn contains(&mut self, slot: Slot, hash: &PacketHash) -> Result<bool, StoreError> {
+        self.0.borrow_mut().contains(slot, hash)
+    }
+    fn append(
+        &mut self,
+        slot: Slot,
+        hash: PacketHash,
+        payload: &[u8],
+        path: &Path,
+        now: Millis,
+    ) -> Result<u32, StoreError> {
+        self.0.borrow_mut().append(slot, hash, payload, path, now)
+    }
+    fn get_by_prefix(
+        &mut self,
+        slot: Slot,
+        prefix: &Prefix,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, StoreError> {
+        self.0.borrow_mut().get_by_prefix(slot, prefix, buf)
+    }
+    fn list_since(
+        &mut self,
+        slot: Slot,
+        since: u32,
+        max: u8,
+    ) -> Result<(Vec<(u32, Prefix)>, bool), StoreError> {
+        self.0.borrow_mut().list_since(slot, since, max)
+    }
+    fn newest_index(&self, slot: Slot) -> u32 {
+        self.0.borrow().newest_index(slot)
+    }
+    fn held(&self, slot: Slot) -> u32 {
+        self.0.borrow().held(slot)
+    }
+    fn oldest_arrival(&self, slot: Slot) -> Option<Millis> {
+        self.0.borrow().oldest_arrival(slot)
+    }
+    fn fingerprint(&self, slot: Slot) -> u32 {
+        self.0.borrow().fingerprint(slot)
+    }
+    fn is_full(&self, slot: Slot) -> bool {
+        self.0.borrow().is_full(slot)
+    }
+    fn usage_permille(&self) -> u16 {
+        self.0.borrow().usage_permille()
+    }
+    fn drain_evictions(&mut self) -> Vec<Dropped> {
+        self.0.borrow_mut().drain_evictions()
+    }
+    fn send_ceiling(&self, slot: Slot) -> u32 {
+        self.0.borrow().send_ceiling(slot)
+    }
+    fn restart_point(&self) -> u32 {
+        self.0.borrow().restart_point()
+    }
+    fn time_ceiling(&self) -> u32 {
+        self.0.borrow().time_ceiling()
+    }
+    fn raise_ceilings(&mut self, time: bool, slot: Option<Slot>) -> Result<Raised, StoreError> {
+        self.0.borrow_mut().raise_ceilings(time, slot)
+    }
+    fn fault(&self) -> Option<Fault> {
+        self.0.borrow().fault()
+    }
+    fn recover(&mut self) -> Result<Recovery, StoreError> {
+        self.0.borrow_mut().recover()
+    }
+}
+
+#[test]
+fn a_lost_shared_log_moves_every_channel_to_a_new_epoch() {
+    let mut rng = rng();
+    let log = Rc::new(RefCell::new(mem()));
+    let other = MemberKeys::derive(&ChannelSecret([9; 16]));
+    let id_b = DepotId([0x66; 4]);
+    let mut a = running(Shared(log.clone()), &mut rng);
+    let mut b = Depot::with_slot(
+        DepotChannelKeys::for_depot(&other, id_b),
+        vec![],
+        Shared(log.clone()),
+        1,
+    );
+    assert_eq!(b.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
+    b.persist_done(0, true, &mut rng);
+    let (old_a, old_b) = (a.epoch().unwrap(), b.epoch().unwrap());
+    a.on_raw(S, &grp(1, &Path::empty(2)), &mut rng);
+    b.on_raw(S, &grp_with(&other, 1, &Path::empty(2)), &mut rng);
+
+    log.borrow_mut().lose_log();
+    // Depot A meets the damage and makes the new log.
+    let out = a.on_raw(2 * S, &grp(2, &Path::empty(2)), &mut rng);
+    assert!(out.contains(&DepotOutput::Persist));
+    a.persist_done(2 * S, true, &mut rng);
+    assert_ne!(a.epoch(), Some(old_a));
+
+    // Depot B's epoch is gone with the log: it asks to be called now and
+    // takes a new epoch on that call.
+    assert_eq!(b.next_deadline(), Some(0));
+    assert_eq!(b.on_tick(2 * S, &mut rng), vec![DepotOutput::Persist]);
+    assert_eq!(b.epoch(), None);
+    b.persist_done(2 * S, true, &mut rng);
+    let new_b = b.epoch().unwrap();
+    assert_ne!(new_b, old_b);
+    assert!(b.persist().unwrap().earlier.contains(&old_b));
+    // And stores again in it.
+    b.on_raw(3 * S, &grp_with(&other, 2, &Path::empty(2)), &mut rng);
+    assert_eq!(log.borrow().held(1), 1);
+    assert_eq!(b.state(), DepotState::Running);
+}
+
+/// A channel packet carrying the largest version 1 record: 147 bytes.
+fn grp_big(n: u8) -> RawPacket {
+    RawPacket {
+        payload: channel::seal(&member(), &[n; 125]).unwrap(),
+        ..grp(0, &Path::empty(2))
+    }
+}
+
+/// A 16-hop reply path: 32 bytes, the longest a request may name.
+fn far() -> Path {
+    let b: Vec<u8> = (0..32).collect();
+    path(&b)
+}
+
+#[test]
+fn a_list_is_fitted_to_a_long_reply_path() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    for n in 0..40u8 {
+        d.on_raw(0, &grp(n, &Path::empty(2)), &mut rng);
+    }
+    let epoch = d.epoch().unwrap();
+    let r = request(1, stamp(S), epoch, Op::List { since: 0, max: 32 }, &far());
+    let t = txs(&d.on_raw(S, &r, &mut rng));
+    assert_eq!(t.len(), 1);
+    let (_, list) = open_list(&t[0].1);
+    // 26 + 4n <= 172 - 32.
+    assert_eq!(list.prefixes.len(), 28);
+    assert!(list.more);
+    assert_eq!(list.through, 28);
+}
+
+#[test]
+fn a_replay_that_cannot_fit_is_reported_held_in_the_status() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let big = grp_big(1);
+    let small = grp(2, &Path::empty(2));
+    d.on_raw(0, &big, &mut rng);
+    d.on_raw(0, &small, &mut rng);
+    let epoch = d.epoch().unwrap();
+    let prefixes =
+        heapless::Vec::from_slice(&[hash_of(&big).prefix(), hash_of(&small).prefix()]).unwrap();
+    let r = request(1, stamp(S), epoch, Op::Get { prefixes }, &far());
+    let t = txs(&d.on_raw(S, &r, &mut rng));
+    // A 159-byte replay does not fit along 32 path bytes; the small one does.
+    assert_eq!(t.len(), 2);
+    let (_, s) = open_status(&t[0].1);
+    assert_eq!((s.code, s.n, s.bitmap), (StatusCode::Done, 2, 0b11));
+    let p = open_replay(&keys().link, &t[1].1.payload, &[hash_of(&small).prefix()]).unwrap();
+    assert_eq!(&p[..], &small.payload[..]);
+}
+
+#[cfg(feature = "raptorq")]
+#[test]
+fn a_push_that_cannot_fit_is_neither_charged_nor_cached() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    d.on_raw(0, &grp_big(1), &mut rng);
+    let epoch = d.epoch().unwrap();
+    let push = request(
+        1,
+        stamp(S),
+        epoch,
+        Op::Push {
+            since: 0,
+            lacking: 0,
+        },
+        &far(),
+    );
+    // 162-byte symbols do not fit along 32 path bytes: nothing is sent.
+    assert!(d.on_raw(S, &push, &mut rng).is_empty());
+    assert_eq!(d.send_counter(), 0);
+    // Not cached: once a packet that fits is held, the same request is
+    // answered with a batch of it.
+    d.on_raw(2 * S, &grp(2, &Path::empty(2)), &mut rng);
+    let t = txs(&d.on_raw(2 * S, &push, &mut rng));
+    assert_eq!(kind(&t[0].1), LinkKind::Batch);
+    let (_, batch) = crate::link::open_batch(&keys().link, &t[0].1.payload).unwrap();
+    assert_eq!(batch.k, 1);
+    // Not charged: the path still has its full allowance less this answer.
+    let list = Op::List { since: 0, max: 4 };
+    for tag in 10..(10 + 32 - t.len() as u32) {
+        let t = txs(&d.on_raw(
+            2 * S,
+            &request(tag, stamp(2 * S), epoch, list.clone(), &far()),
+            &mut rng,
+        ));
+        assert_eq!(kind(&t[0].1), LinkKind::List);
+    }
+    let t = txs(&d.on_raw(
+        2 * S,
+        &request(99, stamp(2 * S), epoch, list, &far()),
+        &mut rng,
+    ));
+    assert_eq!(open_status(&t[0].1).1.code, StatusCode::OverLimit);
 }
 
 #[test]

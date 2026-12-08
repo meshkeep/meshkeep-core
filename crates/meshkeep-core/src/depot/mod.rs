@@ -60,7 +60,7 @@ use crate::types::{DepotId, Path, Prefix, StoreEpoch};
 use announcer::{AnnounceTimers, Announcer};
 use clock::DepotClock;
 use limits::{Fresh, Freshness, Grant, ReplyLimits};
-use store::{Recovery, Slot, Store, StoreError};
+use store::{Fault, Recovery, Slot, Store, StoreError};
 
 #[cfg(feature = "raptorq")]
 use crate::fec::push::{BatchEncoder, push_symbol};
@@ -445,11 +445,13 @@ impl<S: Store> Depot<S> {
     ) -> Vec<DepotOutput> {
         let mut out = Vec::new();
         self.begin(now, rng, &mut out);
+        self.follow_log(rng, &mut out);
         match raw.payload_type {
             PT_GRP_DATA => self.on_channel_packet(now, raw, &mut out),
             PT_RAW_CUSTOM => self.on_link_packet(now, raw, &mut out),
             _ => {}
         }
+        self.recover_if_due(now, rng, &mut out);
         finish(out)
     }
 
@@ -466,9 +468,8 @@ impl<S: Store> Depot<S> {
             self.awaiting_persist = true;
             out.push(DepotOutput::Persist);
         }
-        if self.state == DepotState::Stuck && self.stuck_retry_at.is_some_and(|t| t <= now) {
-            self.retry_recovery(now, rng, &mut out);
-        }
+        self.recover_if_due(now, rng, &mut out);
+        self.follow_log(rng, &mut out);
         // A start writes nothing until it must: the clock is first read
         // (and the start's time raise made) when something reports a time.
         if self.epoch.is_some() && self.announcer.next_deadline().is_none() {
@@ -479,13 +480,14 @@ impl<S: Store> Depot<S> {
             let _ = self.ensure_time(now, &mut out);
         }
         self.announce(now, &mut out);
+        self.recover_if_due(now, rng, &mut out);
         finish(out)
     }
 
     /// When to call [`Self::on_tick`] next, in local time. Calling early is
     /// harmless.
     pub fn next_deadline(&self) -> Option<Millis> {
-        if !self.started {
+        if !self.started || self.log_replaced() {
             return Some(0);
         }
         let mut d: Option<Millis> = None;
@@ -502,7 +504,7 @@ impl<S: Store> Depot<S> {
         {
             take(t);
         }
-        if self.epoch.is_some() {
+        if self.epoch.is_some() && self.state != DepotState::Stuck {
             if let Some(a) = self.announcer.next_deadline() {
                 take(a);
             }
@@ -632,6 +634,29 @@ impl<S: Store> Depot<S> {
         }
     }
 
+    /// The shared log was replaced (another channel's depot ran the
+    /// recovery that made a new log): this channel's epoch is gone.
+    fn log_replaced(&self) -> bool {
+        self.epoch.is_some()
+            && self.store.fault().is_none()
+            && self.store.epoch(self.slot) != self.epoch
+    }
+
+    /// Moves to a new epoch at once when the log no longer carries ours.
+    fn follow_log(&mut self, rng: &mut impl RngCore, out: &mut Vec<DepotOutput>) {
+        if self.log_replaced() {
+            self.stuck_retry_at = None;
+            self.set_state(DepotState::Running, out);
+            self.new_epoch(rng, out);
+        }
+    }
+
+    fn recover_if_due(&mut self, now: Millis, rng: &mut impl RngCore, out: &mut Vec<DepotOutput>) {
+        if self.state == DepotState::Stuck && self.stuck_retry_at.is_some_and(|t| t <= now) {
+            self.retry_recovery(now, rng, out);
+        }
+    }
+
     fn retry_recovery(&mut self, now: Millis, rng: &mut impl RngCore, out: &mut Vec<DepotOutput>) {
         match self.store.recover() {
             Ok(Recovery::Intact) => {
@@ -646,12 +671,16 @@ impl<S: Store> Depot<S> {
                     self.apply_pending(now, rng, out);
                 }
             }
-            Ok(Recovery::NewLog(_)) => {
+            Ok(Recovery::NewLog(slots)) => {
                 // Records were lost by something other than eviction: every
-                // channel takes a new epoch.
+                // channel in the list takes a new epoch. The other channels'
+                // depots on this log see their epoch gone at their next call
+                // (`follow_log`), and `next_deadline` asks for that call now.
                 self.stuck_retry_at = None;
                 self.set_state(DepotState::Running, out);
-                self.new_epoch(rng, out);
+                if slots.contains(&self.slot) || self.store.epoch(self.slot) != self.epoch {
+                    self.new_epoch(rng, out);
+                }
             }
             Err(_) => self.stuck_retry_at = Some(now.saturating_add(STUCK_RETRY)),
         }
@@ -669,9 +698,16 @@ impl<S: Store> Depot<S> {
     /// Follows the store after an operation: a fault is `STUCK`, the first
     /// eviction `FULL`.
     fn sync_state(&mut self, now: Millis, out: &mut Vec<DepotOutput>) {
-        if self.store.fault().is_some() {
+        if let Some(fault) = self.store.fault() {
             if self.state != DepotState::Stuck {
-                self.stuck_retry_at = Some(now.saturating_add(STUCK_RETRY));
+                // A corrupt log means held packets are lost: recover at once
+                // (a new log and epoch). Other faults retry every 10 minutes.
+                let wait = if fault == Fault::Corrupt {
+                    0
+                } else {
+                    STUCK_RETRY
+                };
+                self.stuck_retry_at = Some(now.saturating_add(wait));
                 self.set_state(DepotState::Stuck, out);
             }
         } else if self.state == DepotState::Running && self.store.is_full(self.slot) {
@@ -778,22 +814,34 @@ impl<S: Store> Depot<S> {
         if self.announcer.next_deadline().is_some_and(|d| d > now) {
             return;
         }
+        // A stuck store's held set cannot be vouched for: announce nothing
+        // until it recovers. The queue waits.
+        if self.state == DepotState::Stuck || self.store.fault().is_some() {
+            self.sync_state(now, out);
+            return;
+        }
         // Reports a time: the start's raise is made here if not yet.
-        let run = self.ensure_time(now, out);
+        let Some(run) = self.ensure_time(now, out) else {
+            // No running time to report (the store cannot raise): the
+            // queue waits for recovery.
+            self.sync_state(now, out);
+            return;
+        };
         let newest = self.store.newest_index(self.slot);
         let recent: Vec<Prefix> = self
             .store
             .list_since(self.slot, newest.saturating_sub(16), 16)
             .map(|(v, _)| v.into_iter().map(|(_, p)| p).collect())
             .unwrap_or_default();
+        if self.store.fault().is_some() {
+            // The read found the log damaged: take the fault path.
+            self.sync_state(now, out);
+            return;
+        }
         let plans = self.announcer.poll(now, |n| {
             let skip = recent.len().saturating_sub(n);
             recent[skip..].to_vec()
         });
-        let Some(run) = run else {
-            // No running time to report (the store cannot raise): skip.
-            return;
-        };
         let depot_time = u32::try_from(run / 1000).unwrap_or(u32::MAX);
         for plan in plans {
             let held = self.store.held(self.slot);
@@ -921,7 +969,12 @@ impl<S: Store> Depot<S> {
                 if stuck {
                     return false;
                 }
-                let (entries, more) = match self.store.list_since(self.slot, *since, *max) {
+                // Only as many entries as fit along the reply path (26 + 4n
+                // bytes in 172 - P); `more` then tells the member to go on.
+                let room =
+                    link::MAX_SEND_PAYLOAD.saturating_sub(26 + req.reply_path.bytes().len()) / 4;
+                let max = (*max).min(u8::try_from(room).unwrap_or(u8::MAX));
+                let (entries, more) = match self.store.list_since(self.slot, *since, max) {
                     Ok(v) => v,
                     Err(_) => {
                         self.sync_state(now, out);
@@ -969,7 +1022,12 @@ impl<S: Store> Depot<S> {
                         }
                     }
                 }
-                let missing = held.len() < prefixes.len();
+                // A replay that cannot fit the reply path is not sent; the
+                // status then reports it held, so nothing is silently lost.
+                let back = req.reply_path.reversed();
+                let found = held.len();
+                held.retain(|p| fits(12 + p.len(), &back));
+                let missing = found < prefixes.len() || held.len() < found;
                 let wanted = held.len() + usize::from(missing);
                 if wanted == 0 {
                     return true;
@@ -981,7 +1039,6 @@ impl<S: Store> Depot<S> {
                         true
                     }
                     Grant::Send(g) => {
-                        let back = req.reply_path.reversed();
                         let g = usize::from(g);
                         for (index, payload) in held.iter().take(g).enumerate() {
                             let Ok(p) = link::seal_replay(
@@ -994,9 +1051,7 @@ impl<S: Store> Depot<S> {
                             ) else {
                                 continue;
                             };
-                            if fits(p.len(), &back) {
-                                transmit(out, Priority::Replay, back.clone(), &p);
-                            }
+                            transmit(out, Priority::Replay, back.clone(), &p);
                         }
                         if missing && g > held.len() {
                             let n = prefixes.len() as u8;
@@ -1134,6 +1189,18 @@ impl<S: Store> Depot<S> {
             // Nothing after `since`: say so.
             return self.reply_status(run, epoch, req, now_s, 0, 0, out);
         }
+        // Fit the batch to the reply path before anything is charged: each
+        // symbol (14 + T bytes, T = 1 + the longest payload) and the batch
+        // packet (24 + 4K) must fit in 172 - P. If nothing fits, nothing is
+        // sent, charged or cached; the member falls back to gets.
+        let back = req.reply_path.reversed();
+        payloads.retain(|p| fits(15 + p.len(), &back));
+        while !payloads.is_empty() && !fits(24 + 4 * payloads.len(), &back) {
+            payloads.pop();
+        }
+        if payloads.is_empty() {
+            return false;
+        }
         let k = payloads.len() as u8;
         let repairs = lacking.min(k).saturating_add(2);
         match self
@@ -1146,10 +1213,6 @@ impl<S: Store> Depot<S> {
                 true
             }
             Grant::Send(g) => {
-                let back = req.reply_path.reversed();
-                if !fits(24 + 4 * payloads.len(), &back) {
-                    return true;
-                }
                 let Some(counter) = self.next_send(now, out) else {
                     return false;
                 };
@@ -1207,6 +1270,12 @@ impl<S: Store> Depot<S> {
             return false;
         };
         let k = self.batches[i].batch.k;
+        // The symbols must fit this need's reply path; if not, nothing is
+        // sent, charged or cached.
+        let back = req.reply_path.reversed();
+        if !fits(14 + usize::from(self.batches[i].batch.t), &back) {
+            return false;
+        }
         let sources: Vec<u16> = (0..u16::from(k).min(32))
             .filter(|&e| missing & (1 << e) != 0)
             .collect();
@@ -1222,7 +1291,6 @@ impl<S: Store> Depot<S> {
                 true
             }
             Grant::Send(g) => {
-                let back = req.reply_path.reversed();
                 let b = &mut self.batches[i];
                 b.rounds += 1;
                 let symbols: Vec<(u16, Vec<u8>)> = if sources.is_empty() {
