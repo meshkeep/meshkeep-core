@@ -620,3 +620,24 @@ async fn a_failed_state_write_stops_the_transmit_and_reports_a_fault() {
     assert_eq!(floods(&radio).len(), 2);
     assert_eq!(dir.list("outbox").len(), 2);
 }
+
+#[tokio::test]
+async fn state_from_a_newer_version_is_refused_and_left_alone() {
+    let dir = joined("newer");
+    let newer = [9u8, 1, 2, 3, 4, 5, 6];
+    dir.write("stream", &newer).unwrap();
+    let radio = ScriptRadio::new();
+    let time = FakeTime::new(WALL0);
+    let r = Client::start(
+        StateDir::new(dir.root()),
+        radio.clone(),
+        FakeClock::new(),
+        Box::new(time.clone()),
+        Xorshift(1),
+    )
+    .await;
+    let e = r.err().expect("refused").to_string();
+    assert_eq!(e, "refused: state was written by a newer mkhost; update it");
+    assert_eq!(dir.read("stream").unwrap(), newer);
+    assert!(radio.raw_sent().is_empty());
+}

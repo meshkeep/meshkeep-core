@@ -468,12 +468,39 @@ fn restart_keeps_confirmed_epochs_from_sync_records() {
 }
 
 #[test]
-fn records_of_a_newer_version_are_refused_and_unknown_depots_deleted() {
+fn a_newer_stream_record_refuses_start_and_is_never_overwritten() {
     let mut h = H::fresh(&[D1], 1);
     assert_eq!(
         h.m.restore(&RecordKey::stream(), &[9, 0, 0, 0, 0, 0, 0]),
         Err(Error::UnknownVersion)
     );
+    let now = h.now();
+    assert_eq!(h.m.start(now, &mut h.rng), Err(Error::UnknownVersion));
+    assert!(h.m.poll_output().is_none(), "nothing written");
+    assert!(h.m.send(now, "x", &mut h.rng).is_err());
+    h.advance(10 * 60 * S);
+    assert!(h.m.poll_output().is_none());
+    assert!(h.m.poll_transmit(h.now()).is_none());
+}
+
+#[test]
+fn a_newer_sync_record_refuses_start_and_is_never_overwritten() {
+    let mut h = H::fresh(&[D1], 1);
+    let mut rec = vec![9u8];
+    rec.extend_from_slice(&D1.0);
+    rec.extend_from_slice(&[0; 10]);
+    assert_eq!(
+        h.m.restore(&RecordKey::sync(D1), &rec),
+        Err(Error::UnknownVersion)
+    );
+    let now = h.now();
+    assert_eq!(h.m.start(now, &mut h.rng), Err(Error::UnknownVersion));
+    assert!(h.m.poll_output().is_none(), "nothing written");
+}
+
+#[test]
+fn a_sync_record_for_a_depot_no_longer_pinned_is_deleted() {
+    let mut h = H::fresh(&[D1], 1);
     let mut rec = vec![1u8];
     rec.extend_from_slice(&D2.0);
     rec.extend_from_slice(&[0; 10]);
@@ -489,6 +516,59 @@ fn records_of_a_newer_version_are_refused_and_unknown_depots_deleted() {
         }
     }
     assert!(deleted);
+}
+
+/// Fails `key` until the member is in a storage fault.
+fn fault_on(h: &mut H, key: RecordKey) {
+    h.drain(move |k| *k != key);
+    for wait in [S, 10 * S, 60 * S] {
+        h.advance(wait);
+        h.drain(move |k| *k != key);
+    }
+    assert!(h.m.status().storage_fault);
+}
+
+#[test]
+fn held_transmits_go_as_soon_as_storage_recovers() {
+    let mut h = H::new(&[D1]);
+    let a = h.send("one");
+    let ka = RecordKey::message(&a);
+    fault_on(&mut h, ka);
+    // B's own records are durable, but its flood waits behind A's record.
+    let b = h.send("two");
+    h.drain(move |k| *k != ka);
+    assert!(h.store.contains_key(&RecordKey::message(&b)));
+    assert!(h.floods().is_empty());
+    // The next retry succeeds: both floods go in the same drain.
+    h.advance(10 * 60 * S);
+    h.drain_ok();
+    assert_eq!(h.floods().len(), 2);
+    assert!(h.has(&MemberEvent::StorageRecovered));
+    assert_eq!(h.m.status().unsaved, 0);
+    assert!(h.m.poll_transmit(h.now()).is_none());
+}
+
+#[test]
+fn recovery_waits_for_a_newer_value_of_the_faulted_record() {
+    let mut h = H::new(&[D1]);
+    let a = h.send("one");
+    let ka = RecordKey::message(&a);
+    fault_on(&mut h, ka);
+    // B's records are queued ahead of A's newer value (the discard's delete),
+    // which inherits A's failure count.
+    h.send("two");
+    let now = h.now();
+    h.m.discard(now, a, &mut h.rng).unwrap();
+    h.drain(move |k| *k != ka);
+    assert!(
+        !h.has(&MemberEvent::StorageRecovered),
+        "recovered while the faulted record is unsaved"
+    );
+    assert!(h.m.status().storage_fault);
+    h.advance(10 * 60 * S);
+    h.drain_ok();
+    assert!(h.has(&MemberEvent::StorageRecovered));
+    assert!(!h.m.status().storage_fault);
 }
 
 #[test]

@@ -246,6 +246,20 @@ impl StateDir {
         let _ = fs::remove_file(self.path(name));
     }
 
+    /// Delete a record and make the deletion durable. A record already gone is fine.
+    fn delete(&self, name: &str) -> Result<()> {
+        let p = self.path(name);
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(parent) = p.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn list(&self, dir: &str) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(self.path(dir))
             .map(|rd| {
@@ -769,9 +783,12 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
             saved_paths: BTreeMap::new(),
         };
         let now = c.now();
-        c.member
-            .start(now, &mut c.rng)
-            .map_err(|e| Error::Msg(format!("state refused: {e:?}")))?;
+        c.member.start(now, &mut c.rng).map_err(|e| match e {
+            meshkeep_core::Error::UnknownVersion => {
+                Error::Msg("refused: state was written by a newer mkhost; update it".into())
+            }
+            e => Error::Msg(format!("refused: state unusable ({e:?})")),
+        })?;
         c.member.companion_connected(now, &mut c.rng);
         c.flush().await?;
         Ok(c)
@@ -919,10 +936,7 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
                 MemberOutput::Persist { key, value } => {
                     let r = match record_file(&key) {
                         None => Ok(()),
-                        Some(f) if value.is_empty() => {
-                            self.dir.remove(&f);
-                            Ok(())
-                        }
+                        Some(f) if value.is_empty() => self.dir.delete(&f),
                         Some(f) => self.dir.write(&f, &value),
                     };
                     let ok = r.is_ok();

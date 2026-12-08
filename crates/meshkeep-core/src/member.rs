@@ -40,7 +40,13 @@
 //! - **Dependencies.** A transmit waits for every unsaved record emitted
 //!   before it by the same machine: outbox transmits wait for outbox records
 //!   and the sender stream, a depot's sync transmits wait for that depot's
-//!   sync record. Transmits that depend on no unsaved record carry on.
+//!   sync record. Transmits that depend on no unsaved record carry on. So
+//!   while one outbox record cannot be saved, every later outbox transmit
+//!   waits (a later message's sequence on air would leave a gap if the
+//!   earlier one were lost); this holds only during a storage failure, which
+//!   is reported, and clears at the first successful retry.
+//! - **Newer records.** A record of a newer format is never written or
+//!   deleted, and [`Member::start`] refuses with `UnknownVersion`.
 //!
 //! Time and randomness are passed in on every call; nothing here reads a
 //! clock or waits.
@@ -363,6 +369,8 @@ pub struct Member {
     restored_stream: Option<SenderStream>,
     restored_messages: Vec<Vec<u8>>,
     stale: Vec<RecordKey>,
+    /// Records refused as a newer format. Never written or deleted.
+    newer: Vec<RecordKey>,
     syncs: Vec<MemberSync>,
     paths: PathBook,
     view: ChannelView,
@@ -440,6 +448,7 @@ impl Member {
             restored_stream: None,
             restored_messages: Vec::new(),
             stale: Vec::new(),
+            newer: Vec::new(),
             syncs,
             paths: PathBook::new(),
             view: ChannelView::new(),
@@ -464,14 +473,24 @@ impl Member {
 
     /// Gives back one stored record, before [`Member::start`].
     ///
-    /// A record of a newer format is `UnknownVersion` and a damaged one a
-    /// length or `Invalid` error: the host keeps such a record and the
-    /// member starts without it. A sync record for a depot no longer pinned
-    /// is accepted and deleted at start.
+    /// A record of a newer format is `UnknownVersion`: the host keeps it,
+    /// the member never writes or deletes its key, and [`Member::start`]
+    /// then refuses with `UnknownVersion`, so the host can show that the
+    /// stored state belongs to a newer version. A damaged record is a length
+    /// or `Invalid` error and the member starts without it. A sync record for
+    /// a depot no longer pinned is accepted and deleted at start.
     pub fn restore(&mut self, key: &RecordKey, value: &[u8]) -> Result<(), Error> {
         if self.started {
             return Err(Error::Invalid("restore after start"));
         }
+        let r = self.restore_inner(key, value);
+        if r == Err(Error::UnknownVersion) && !self.newer.contains(key) {
+            self.newer.push(*key);
+        }
+        r
+    }
+
+    fn restore_inner(&mut self, key: &RecordKey, value: &[u8]) -> Result<(), Error> {
         match key.class {
             CLASS_STREAM => {
                 self.restored_stream = Some(decode_stream(value)?);
@@ -505,9 +524,17 @@ impl Member {
     /// Starts the machines from the restored records and arms every timer
     /// from `now`. With no stream record a new sender stream is made and
     /// persisted.
+    ///
+    /// Refused with `UnknownVersion`, writing nothing, when any record given
+    /// to [`Member::restore`] was of a newer format: running without it
+    /// would write over state a newer version made (a stream record the
+    /// member cannot read, for one, could make it reuse sequence numbers).
     pub fn start(&mut self, now: Now, rng: &mut impl RngCore) -> Result<(), Error> {
         if self.started {
             return Err(Error::Invalid("started twice"));
+        }
+        if !self.newer.is_empty() {
+            return Err(Error::UnknownVersion);
         }
         let stream = match self.restored_stream {
             Some(s) => s,
@@ -754,7 +781,12 @@ impl Member {
             return;
         };
         if ok {
-            if self.fault && !self.failed.iter().any(|(f, _)| self.faulted(f)) {
+            let still = self.failed.iter().any(|(f, _)| self.faulted(f))
+                || self
+                    .outputs
+                    .iter()
+                    .any(|o| matches!(o, Out::Persist(f) if self.faulted(f)));
+            if self.fault && !still {
                 self.fault = false;
                 self.emit(MemberEvent::StorageRecovered);
             }
@@ -1158,6 +1190,10 @@ impl Member {
     }
 
     fn persist(&mut self, key: RecordKey, value: Vec<u8>, group: Group) {
+        // Unreachable once started (start refuses), kept as a guard.
+        if self.newer.contains(&key) {
+            return;
+        }
         let mut rec = Rec {
             key,
             value,
@@ -1182,6 +1218,8 @@ impl Member {
         self.outputs.push_back(Out::Persist(rec));
     }
 
+    /// Past [`MAX_TX`] the oldest is dropped. A dropped outbox packet is
+    /// never reported `transmitted`; the outbox's own timers resend it.
     fn push_tx(&mut self, group: Group, raw: heapless::Vec<u8, 256>, handle: Option<u32>) {
         let seq = self.next_seq();
         if self.tx.len() >= MAX_TX {
@@ -1197,7 +1235,12 @@ impl Member {
     }
 
     /// A transmit waits for every unsaved record its machine emitted before
-    /// it.
+    /// it. Not gated: an epoch handed between the outbox and a depot's sync
+    /// before the sync record holding it is saved (after a crash the epoch
+    /// is learned again from the next list or status), and transmits from a
+    /// nested call (a `Deliver` fed back to every sync) emitted ahead of a
+    /// record later in the outer batch; no such transmit depends on that
+    /// record today.
     fn blocked(&self, t: &Tx) -> bool {
         let waits = |r: &Rec| r.group == t.group && r.gate < t.seq;
         self.failed.iter().any(|(r, _)| waits(r))
