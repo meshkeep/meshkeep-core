@@ -1,0 +1,1721 @@
+//! Member sync: one member's sync with one pinned depot (meshkeep-spec
+//! `docs/state-machines.md` section 2, with "Depot identity and the store
+//! epoch", "Announce", "Request freshness" and "Order and feedback" from
+//! `docs/wire-format.md`).
+//!
+//! One [`MemberSync`] runs per pinned depot. It is sans-IO: every call takes
+//! the monotonic time and the random source, and [`MemberSync::next_deadline`]
+//! says when to call again. The [`PathBook`] is shared with the outbox and the
+//! other depots' machines, so it is passed in on every call.
+//!
+//! What it holds per depot: confirmed epochs (current last), the send counter
+//! of the last accepted announcement, the largest depot time learned
+//! ([`DepotTime`], RAM only), the list cursor, the prefixes it knows it holds
+//! and those it lacks. Paths live in the [`PathBook`].
+//!
+//! **Epochs.** An announcement never confirms an epoch. One from an epoch not
+//! yet confirmed triggers a list with a fresh tag, at most once per 10
+//! minutes, stamped with that announcement's depot time; only a MACed list or
+//! status answering one of this member's own tags confirms a new epoch. An
+//! epoch confirmed earlier and since replaced is ignored. The outbox follows
+//! the same rule for a code 1 status answering one of its check tags and
+//! reports the epoch with `OutboxOutput::EpochConfirmed`, which the host
+//! passes here as [`SyncInput::EpochConfirmed`], so the epochs this machine
+//! persists stay the one record of what the member has confirmed.
+//!
+//! **Depot time.** Requests are stamped with exactly the largest depot time
+//! learned from MAC-verified announcements in the current confirmed epoch and
+//! from statuses answering this member's tags, or 0 when none is held or it
+//! was learned over 2 hours ago by the local clock. A confirmed new epoch
+//! replaces the value with the reply's. A list carries no depot time, so a
+//! list that confirms an epoch replaces it with the time the confirming list
+//! was stamped with, which that depot reported and has now answered.
+//!
+//! **Persistence.** [`SyncOutput::Persist`] carries the record (confirmed
+//! epochs, cursor, last accepted send counter) when an epoch is confirmed
+//! and when a sync ends in `Idle` with something changed. Never per packet or
+//! timer. [`MemberSync::restore`] starts from it in `Unknown`, with no depot
+//! time, so the first request is stamped 0.
+//!
+//! **Bounds.** At most [`MAX_EPOCHS`] confirmed epochs, [`MAX_KNOWN`] held
+//! packets and [`MAX_ATTEMPTS`] attempt prefixes (oldest forgotten first),
+//! [`MAX_LACKING`] lacking prefixes (a list
+//! page is asked for only when a whole page fits), one request in flight, and
+//! with `feature = "raptorq"` one push batch at a time and a small cache of
+//! recent payloads to pre-fill its source symbols.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use rand_core::RngCore;
+
+use crate::channel;
+use crate::error::Error;
+use crate::identity::packet_hash;
+use crate::keys::{LinkKeys, MemberKeys};
+use crate::link::request::{MAX_GET_PREFIXES, MAX_LIST_ENTRIES, MAX_REPLY_PATH, SINCE_ALIGN};
+use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};
+use crate::message::attempt_prefixes;
+use crate::paths::PathBook;
+use crate::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
+use crate::record;
+use crate::time::Millis;
+use crate::types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
+
+/// A depot time learned longer ago than this, by the local clock, is not
+/// used: requests are stamped 0 (wire format, Request freshness).
+pub const DEPOT_TIME_TTL: Millis = 2 * 3_600_000;
+/// Confirmed epochs remembered per depot, current last.
+pub const MAX_EPOCHS: usize = 8;
+/// Held packet prefixes remembered (the packet heard and its attempt 0).
+/// The oldest is forgotten first.
+pub const MAX_KNOWN: usize = 1024;
+/// Prefixes of attempts 1 to 15 of recently held packets, so a resend of a
+/// held message is not taken as lacking: 64 packets' worth. Resends follow
+/// a message soon, so only recent ones matter. The oldest is forgotten first.
+pub const MAX_ATTEMPTS: usize = 1024;
+/// Most prefixes lacking at once. A list page (32) is asked for only when it
+/// fits.
+pub const MAX_LACKING: usize = 128;
+/// More than this many lacking: ask for an area push instead of gets.
+pub const PUSH_ABOVE: usize = 8;
+/// Gets of one prefix answered without it before it is given up.
+const MAX_GET_TRIES: u8 = 3;
+/// Rounds of an area push before falling back to gets.
+#[cfg(feature = "raptorq")]
+const MAX_ROUNDS: u8 = 3;
+/// Recent payloads kept to pre-fill a push batch's source symbols.
+#[cfg(feature = "raptorq")]
+const PAYLOAD_CACHE: usize = 32;
+const RECORD_VERSION: u8 = 1;
+/// Version (1), depot (4), epoch count (1), cursor (4), counter flag (1) and
+/// counter (4), plus 2 bytes per epoch.
+const RECORD_FIXED: usize = 15;
+
+/// Timer values (state machines, "Shared timers"). A struct so a simulator
+/// can vary them; [`Default`] gives the spec values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SyncTimers {
+    /// `REQ_WAIT`: from a request to giving up on its replies.
+    pub req_wait: Millis,
+    /// `FETCH_BACKOFF`: random wait before a get, lower and upper bound.
+    pub fetch_backoff_min: Millis,
+    pub fetch_backoff_max: Millis,
+    /// `RECONNECT_WAIT`: after a reconnect, wait this long for an
+    /// announcement before listing.
+    pub reconnect_wait: Millis,
+    /// `CATCHUP_LORA`: most packets a late joiner lists over LoRa unasked.
+    pub catchup_lora: u32,
+    /// Backoff after a failure or code 2: first value and ceiling.
+    pub backoff_min: Millis,
+    pub backoff_max: Millis,
+    /// Least gap between two confirming lists to one depot.
+    pub confirm_gap: Millis,
+    /// Connected this long with no announcement from the depot: list.
+    pub quiet: Millis,
+    /// Random wait before a need, lower and upper bound.
+    pub need_min: Millis,
+    pub need_max: Millis,
+}
+
+impl Default for SyncTimers {
+    fn default() -> Self {
+        Self {
+            req_wait: 30_000,
+            fetch_backoff_min: 2_000,
+            fetch_backoff_max: 10_000,
+            reconnect_wait: 120_000,
+            catchup_lora: 64,
+            backoff_min: 120_000,
+            backoff_max: 1_800_000,
+            confirm_gap: 600_000,
+            quiet: 1_800_000,
+            need_min: 2_000,
+            need_max: 10_000,
+        }
+    }
+}
+
+/// The largest depot time learned from one depot in its current confirmed
+/// epoch, and when it was learned by the local clock. RAM only.
+///
+/// Shared by member sync and the outbox, so both stamp requests the same way
+/// (wire format, Request freshness).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DepotTime {
+    value: Option<(u32, Millis)>,
+}
+
+impl DepotTime {
+    /// Keeps the larger of the value held and `t`. `refresh` also restarts
+    /// the value's age when `t` equals it: a status answering our own fresh
+    /// tag is current, a replayed announcement may not be.
+    pub fn learn(&mut self, now: Millis, t: u32, refresh: bool) {
+        match self.value {
+            Some((v, _)) if t < v || (t == v && !refresh) => {}
+            _ => self.value = Some((t, now)),
+        }
+    }
+
+    /// Takes `t` whatever is held: a new epoch's log may restart lower.
+    pub fn replace(&mut self, now: Millis, t: u32) {
+        self.value = Some((t, now));
+    }
+
+    /// Forgets the value.
+    pub fn clear(&mut self) {
+        self.value = None;
+    }
+
+    /// What to stamp a request with: exactly the value held, never
+    /// extrapolated, or 0 if there is none or it was learned over 2 hours
+    /// ago.
+    pub fn stamp(&self, now: Millis) -> u32 {
+        match self.value {
+            Some((v, at)) if now.saturating_sub(at) <= DEPOT_TIME_TTL => v,
+            _ => 0,
+        }
+    }
+
+    /// The value and when it was learned, for a simulator snapshot.
+    pub fn parts(&self) -> Option<(u32, Millis)> {
+        self.value
+    }
+
+    pub fn from_parts(value: Option<(u32, Millis)>) -> Self {
+        Self { value }
+    }
+}
+
+/// What member sync is told.
+#[derive(Clone, Copy, Debug)]
+pub enum SyncInput<'a> {
+    /// Any raw packet the radio decoded. Announcements, statuses, lists,
+    /// replays, push traffic and other members' needs from this depot are
+    /// used, and channel packets mark what the member holds.
+    RawHeard { raw: &'a RawPacket },
+    /// The companion connected or rebooted.
+    CompanionConnected,
+    /// The member holds this packet (from anywhere the host knows of).
+    PacketHeld { hash: PacketHash },
+    /// A sequence gap within 32 in a stream.
+    SequenceGap { stream: ([u8; 4], u16) },
+    /// The user asks for older history from this depot.
+    FetchOlder { depot: DepotId },
+    /// The outbox confirmed an epoch of this depot from a code 1 status
+    /// answering one of its tags, with that status's depot time.
+    EpochConfirmed { epoch: StoreEpoch, depot_time: u32 },
+    /// A timer may be due.
+    Tick,
+}
+
+/// What member sync asks of its host, in order.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SyncOutput {
+    /// Put this raw packet on air.
+    Transmit { raw: heapless::Vec<u8, 256> },
+    /// A channel packet payload recovered from a replay or a push, its outer
+    /// MAC, trailer and inner tag checked. Handle it as a received packet.
+    Deliver { payload: heapless::Vec<u8, 184> },
+    /// A new epoch is confirmed for the depot: tell the outbox.
+    EpochConfirmed { depot: DepotId, epoch: StoreEpoch },
+    /// Up to date with the depot as of `now`.
+    CheckedAt { depot: DepotId, now: Millis },
+    /// An accepted announcement and the prefixes it lists.
+    Announcement {
+        depot: DepotId,
+        prefixes: Vec<Prefix>,
+    },
+    /// Store this record durably, replacing the last.
+    Persist { value: Vec<u8> },
+}
+
+/// The machine's state as in the spec's table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncState {
+    Unknown,
+    Idle,
+    Reconnecting,
+    Listing,
+    Fetching,
+    Pushing,
+    Backoff,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Resume {
+    Listing,
+    Fetching,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Unknown,
+    Idle,
+    Reconnecting {
+        until: Millis,
+    },
+    Listing,
+    Fetching,
+    /// Only with `feature = "raptorq"`; without it lacking packets are got.
+    #[cfg_attr(not(feature = "raptorq"), allow(dead_code))]
+    Pushing,
+    Backoff {
+        until: Millis,
+        resume: Resume,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Purpose {
+    /// A list sent to confirm an epoch heard in an announcement.
+    Confirm,
+    List,
+    Get,
+    #[cfg(feature = "raptorq")]
+    Push,
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    tag: [u8; 4],
+    epoch: StoreEpoch,
+    path: Path,
+    purpose: Purpose,
+    op: Op,
+    sent_at: Millis,
+    stamp: u32,
+    /// Already resent once after a code 1 status.
+    refreshed: bool,
+    /// Some reply (a replay) came back for it.
+    answered: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Lack {
+    prefix: Prefix,
+    /// Arrival index, when a list named it.
+    index: Option<u32>,
+    /// `FETCH_BACKOFF`: no get before this.
+    due: Millis,
+    /// Gets answered without it.
+    tries: u8,
+}
+
+#[cfg(feature = "raptorq")]
+struct PushRound {
+    decoder: Option<crate::fec::push::BatchDecoder>,
+    /// Needs sent or suppressed.
+    rounds: u8,
+    /// When to decide on the next need.
+    need_at: Option<Millis>,
+    /// A need for this batch with a count at least ours was heard.
+    suppressed: bool,
+    /// Give up waiting for symbols after a need.
+    wait_until: Option<Millis>,
+}
+
+/// One member's sync with one pinned depot.
+pub struct MemberSync {
+    keys: MemberKeys,
+    link: LinkKeys,
+    depot: DepotId,
+    timers: SyncTimers,
+    phase: Phase,
+    epochs: heapless::Vec<StoreEpoch, MAX_EPOCHS>,
+    seen: Option<u32>,
+    time: DepotTime,
+    cursor: u32,
+    /// Newest index of the last MAC-verified announcement, with its epoch.
+    newest: Option<(StoreEpoch, u32)>,
+    confirm_at: Option<Millis>,
+    /// Start of the quiet period: the last accepted announcement, or the
+    /// last list it triggered.
+    quiet_from: Option<Millis>,
+    pending: Option<Pending>,
+    backoff: Millis,
+    known: VecDeque<Prefix>,
+    attempts: VecDeque<Prefix>,
+    lacking: Vec<Lack>,
+    /// When the last lacking prefix was learned, and its backoff.
+    lack_due: Option<(Millis, Millis)>,
+    /// The next list starts here (exclusive).
+    list_pos: u32,
+    /// Pages remain after the last list reply.
+    list_more: bool,
+    /// Listing older history: stop once `through` reaches this.
+    older_stop: Option<u32>,
+    /// An area push failed in this fetch; use gets until nothing lacks.
+    push_failed: bool,
+    persisted: Vec<u8>,
+    #[cfg(feature = "raptorq")]
+    push: Option<PushRound>,
+    #[cfg(feature = "raptorq")]
+    cache: VecDeque<heapless::Vec<u8, 184>>,
+}
+
+/// Adds `p` to a bounded FIFO set, forgetting the oldest when full.
+fn remember(set: &mut VecDeque<Prefix>, p: Prefix, cap: usize) {
+    if !set.contains(&p) {
+        if set.len() >= cap {
+            set.pop_front();
+        }
+        set.push_back(p);
+    }
+}
+
+fn round_since(i: u32) -> u32 {
+    i - i % SINCE_ALIGN
+}
+
+fn between(rng: &mut impl RngCore, lo: Millis, hi: Millis) -> Millis {
+    if hi <= lo {
+        lo
+    } else {
+        lo + rng.next_u64() % (hi - lo + 1)
+    }
+}
+
+/// `base` plus a uniformly random 0 to 25% of it.
+fn jitter(rng: &mut impl RngCore, base: Millis) -> Millis {
+    base.saturating_add(between(rng, 0, base / 4))
+}
+
+impl MemberSync {
+    pub fn new(keys: MemberKeys, depot: DepotId, timers: SyncTimers) -> Self {
+        let link = keys.link(depot);
+        Self {
+            keys,
+            link,
+            depot,
+            timers,
+            phase: Phase::Unknown,
+            epochs: heapless::Vec::new(),
+            seen: None,
+            time: DepotTime::default(),
+            cursor: 0,
+            newest: None,
+            confirm_at: None,
+            quiet_from: None,
+            pending: None,
+            backoff: 0,
+            known: VecDeque::new(),
+            attempts: VecDeque::new(),
+            lacking: Vec::new(),
+            lack_due: None,
+            list_pos: 0,
+            list_more: false,
+            older_stop: None,
+            push_failed: false,
+            persisted: Vec::new(),
+            #[cfg(feature = "raptorq")]
+            push: None,
+            #[cfg(feature = "raptorq")]
+            cache: VecDeque::new(),
+        }
+    }
+
+    /// Starts from a record [`SyncOutput::Persist`] carried. The state is
+    /// `Unknown` until an announcement is accepted; no depot time is held.
+    ///
+    /// A newer format is [`Error::UnknownVersion`]; a record for another
+    /// depot or a damaged one is [`Error::Invalid`] or a length error.
+    pub fn restore(
+        keys: MemberKeys,
+        depot: DepotId,
+        timers: SyncTimers,
+        value: &[u8],
+    ) -> Result<Self, Error> {
+        let (&version, rest) = value.split_first().ok_or(Error::Truncated)?;
+        if version > RECORD_VERSION {
+            return Err(Error::UnknownVersion);
+        }
+        if version == 0 {
+            return Err(Error::Invalid("record version"));
+        }
+        if rest.len() < RECORD_FIXED - 1 {
+            return Err(Error::Truncated);
+        }
+        if rest[..4] != depot.0 {
+            return Err(Error::Invalid("record names another depot"));
+        }
+        let n = usize::from(rest[4]);
+        if n > MAX_EPOCHS {
+            return Err(Error::Invalid("epoch count"));
+        }
+        if rest.len() != RECORD_FIXED - 1 + 2 * n {
+            return Err(Error::BadLength);
+        }
+        let mut s = Self::new(keys, depot, timers);
+        let mut at = 5;
+        for _ in 0..n {
+            let e = StoreEpoch(u16::from_le_bytes([rest[at], rest[at + 1]]));
+            at += 2;
+            if s.epochs.contains(&e) {
+                return Err(Error::Invalid("epoch repeated"));
+            }
+            // n is at most MAX_EPOCHS.
+            let _ = s.epochs.push(e);
+        }
+        s.cursor = u32::from_le_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]]);
+        at += 4;
+        let counter = u32::from_le_bytes([rest[at + 1], rest[at + 2], rest[at + 3], rest[at + 4]]);
+        s.seen = match rest[at] {
+            0 => None,
+            1 => Some(counter),
+            _ => return Err(Error::Invalid("counter flag")),
+        };
+        s.list_pos = s.cursor;
+        s.persisted = value.to_vec();
+        Ok(s)
+    }
+
+    /// The record: format version, depot, confirmed epochs (current last),
+    /// cursor, and the last accepted send counter.
+    pub fn record(&self) -> Vec<u8> {
+        let mut w = Vec::with_capacity(RECORD_FIXED + 2 * self.epochs.len());
+        w.push(RECORD_VERSION);
+        w.extend_from_slice(&self.depot.0);
+        w.push(self.epochs.len() as u8);
+        for e in &self.epochs {
+            w.extend_from_slice(&e.0.to_le_bytes());
+        }
+        w.extend_from_slice(&self.cursor.to_le_bytes());
+        w.push(u8::from(self.seen.is_some()));
+        w.extend_from_slice(&self.seen.unwrap_or(0).to_le_bytes());
+        w
+    }
+
+    pub fn depot(&self) -> DepotId {
+        self.depot
+    }
+
+    /// Confirmed epochs, oldest first; the last is current. The outbox
+    /// starts from these.
+    pub fn epochs(&self) -> &[StoreEpoch] {
+        &self.epochs
+    }
+
+    pub fn cursor(&self) -> u32 {
+        self.cursor
+    }
+
+    /// What a request sent now would be stamped with.
+    pub fn stamp(&self, now: Millis) -> u32 {
+        self.time.stamp(now)
+    }
+
+    pub fn state(&self) -> SyncState {
+        match self.phase {
+            Phase::Unknown => SyncState::Unknown,
+            Phase::Idle => SyncState::Idle,
+            Phase::Reconnecting { .. } => SyncState::Reconnecting,
+            Phase::Listing => SyncState::Listing,
+            Phase::Fetching => SyncState::Fetching,
+            Phase::Pushing => SyncState::Pushing,
+            Phase::Backoff { .. } => SyncState::Backoff,
+        }
+    }
+
+    /// Prefixes still lacking.
+    pub fn lacking(&self) -> impl Iterator<Item = Prefix> + '_ {
+        self.lacking.iter().map(|l| l.prefix)
+    }
+
+    pub fn handle(
+        &mut self,
+        now: Millis,
+        input: SyncInput,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+    ) -> Vec<SyncOutput> {
+        let mut out = Vec::new();
+        if self.quiet_from.is_none() {
+            self.quiet_from = Some(now);
+        }
+        match input {
+            SyncInput::RawHeard { raw } => self.on_raw(now, raw, paths, rng, &mut out),
+            SyncInput::CompanionConnected => {
+                if self.phase == Phase::Idle {
+                    self.phase = Phase::Reconnecting {
+                        until: now.saturating_add(self.timers.reconnect_wait),
+                    };
+                }
+            }
+            SyncInput::PacketHeld { hash } => {
+                self.note_held(&[hash.prefix()]);
+            }
+            SyncInput::SequenceGap { .. } => {
+                if self.phase == Phase::Idle {
+                    self.start_list(now, paths, rng, &mut out);
+                }
+            }
+            SyncInput::FetchOlder { depot } => {
+                if depot == self.depot
+                    && matches!(self.phase, Phase::Idle | Phase::Unknown)
+                    && self.current().is_some()
+                {
+                    self.older_stop = Some(self.cursor);
+                    self.list_pos = 0;
+                    self.list_page(now, paths, rng, &mut out);
+                }
+            }
+            SyncInput::EpochConfirmed { epoch, depot_time } => {
+                if !self.epochs.contains(&epoch) {
+                    self.confirm_epoch(now, epoch, depot_time, false, &mut out);
+                    self.pending = None;
+                    self.start_list(now, paths, rng, &mut out);
+                }
+            }
+            SyncInput::Tick => {}
+        }
+        self.run(now, paths, rng, &mut out);
+        out
+    }
+
+    pub fn next_deadline(&self) -> Option<Millis> {
+        let mut next: Option<Millis> = None;
+        let mut take = |t: Millis| next = Some(next.map_or(t, |n| n.min(t)));
+        if let Some(p) = &self.pending {
+            take(p.sent_at.saturating_add(self.timers.req_wait));
+        }
+        match self.phase {
+            Phase::Reconnecting { until } | Phase::Backoff { until, .. } => take(until),
+            Phase::Idle => {
+                if self.current().is_some()
+                    && let Some(q) = self.quiet_from
+                {
+                    take(q.saturating_add(self.timers.quiet));
+                }
+            }
+            Phase::Fetching if self.pending.is_none() => {
+                if let Some(d) = self.lacking.iter().map(|l| l.due).min() {
+                    take(d);
+                }
+            }
+            #[cfg(feature = "raptorq")]
+            Phase::Pushing => {
+                if let Some(p) = &self.push {
+                    if let Some(t) = p.need_at {
+                        take(t);
+                    }
+                    if let Some(t) = p.wait_until {
+                        take(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+        next
+    }
+
+    // ---- timers ----
+
+    fn run(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if let Some(p) = &self.pending
+            && now >= p.sent_at.saturating_add(self.timers.req_wait)
+        {
+            let p = self.pending.take();
+            if let Some(p) = p {
+                self.request_expired(now, p, paths, rng, out);
+            }
+        }
+        match self.phase {
+            Phase::Reconnecting { until } if now >= until => self.start_list(now, paths, rng, out),
+            Phase::Backoff { until, resume } if now >= until => {
+                self.resume(now, resume, paths, rng, out)
+            }
+            Phase::Idle => {
+                if self.current().is_some()
+                    && self
+                        .quiet_from
+                        .is_some_and(|q| now >= q.saturating_add(self.timers.quiet))
+                {
+                    self.start_list(now, paths, rng, out);
+                }
+            }
+            Phase::Fetching if self.pending.is_none() => self.fetch_step(now, paths, rng, out),
+            #[cfg(feature = "raptorq")]
+            Phase::Pushing => self.push_timers(now, paths, rng, out),
+            _ => {}
+        }
+    }
+
+    fn request_expired(
+        &mut self,
+        now: Millis,
+        p: Pending,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if p.answered {
+            // Some replays came: the path works. What did not arrive is
+            // lacking again, after a fresh backoff.
+            self.requeue(now, &p, rng);
+            self.settle(now, paths, rng, out);
+            return;
+        }
+        paths.unanswered(self.depot, &p.path);
+        let resume = match p.purpose {
+            Purpose::Confirm | Purpose::List => Resume::Listing,
+            Purpose::Get => {
+                self.requeue(now, &p, rng);
+                Resume::Fetching
+            }
+            #[cfg(feature = "raptorq")]
+            Purpose::Push => {
+                self.push = None;
+                Resume::Fetching
+            }
+        };
+        self.enter_backoff(now, resume, rng);
+    }
+
+    /// Prefixes a get asked for and did not receive get a new backoff.
+    fn requeue(&mut self, now: Millis, p: &Pending, rng: &mut impl RngCore) {
+        if let Op::Get { prefixes } = &p.op {
+            for l in &mut self.lacking {
+                if prefixes.contains(&l.prefix) {
+                    l.due = now.saturating_add(between(
+                        rng,
+                        self.timers.fetch_backoff_min,
+                        self.timers.fetch_backoff_max,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn enter_backoff(&mut self, now: Millis, resume: Resume, rng: &mut impl RngCore) {
+        self.backoff = if self.backoff == 0 {
+            self.timers.backoff_min
+        } else {
+            self.backoff.saturating_mul(2).min(self.timers.backoff_max)
+        };
+        self.phase = Phase::Backoff {
+            until: now.saturating_add(jitter(rng, self.backoff)),
+            resume,
+        };
+    }
+
+    fn resume(
+        &mut self,
+        now: Millis,
+        resume: Resume,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.current().is_none() {
+            self.phase = Phase::Unknown;
+            return;
+        }
+        match resume {
+            Resume::Listing => self.start_list(now, paths, rng, out),
+            Resume::Fetching => {
+                self.phase = Phase::Fetching;
+                for l in &mut self.lacking {
+                    l.due = l.due.min(now);
+                }
+                self.fetch_step(now, paths, rng, out);
+            }
+        }
+    }
+
+    // ---- requests ----
+
+    fn current(&self) -> Option<StoreEpoch> {
+        self.epochs.last().copied()
+    }
+
+    /// Seals and transmits a request along the best path. `None` when no
+    /// path to the depot is known or it is too long to name.
+    fn transmit_request(
+        &mut self,
+        epoch: StoreEpoch,
+        op: &Op,
+        stamp: u32,
+        paths: &PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) -> Option<([u8; 4], Path)> {
+        let path = paths.best(self.depot)?;
+        if path.bytes().len() > MAX_REPLY_PATH {
+            return None;
+        }
+        let mut tag = [0u8; 4];
+        rng.fill_bytes(&mut tag);
+        let req = Request {
+            tag,
+            depot_time: stamp,
+            reply_path: path.clone(),
+            op: op.clone(),
+        };
+        let payload = req.seal(&self.link, self.depot, epoch).ok()?;
+        let raw = RawPacket {
+            route: Route::Direct,
+            payload_type: PT_RAW_CUSTOM,
+            path: path.clone(),
+            payload: payload.iter().copied().collect(),
+        };
+        let raw = raw.encode().ok()?;
+        out.push(SyncOutput::Transmit { raw });
+        Some((tag, path))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send(
+        &mut self,
+        now: Millis,
+        epoch: StoreEpoch,
+        op: Op,
+        purpose: Purpose,
+        stamp: u32,
+        refreshed: bool,
+        paths: &PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) -> bool {
+        let Some((tag, path)) = self.transmit_request(epoch, &op, stamp, paths, rng, out) else {
+            return false;
+        };
+        self.pending = Some(Pending {
+            tag,
+            epoch,
+            path,
+            purpose,
+            op,
+            sent_at: now,
+            stamp,
+            refreshed,
+            answered: false,
+        });
+        true
+    }
+
+    /// Where a list from cursor 0 starts: `CATCHUP_LORA` below the newest
+    /// index, saturating, rounded down to 16.
+    fn catchup_since(&self, newest: u32) -> u32 {
+        round_since(newest.saturating_sub(self.timers.catchup_lora))
+    }
+
+    fn start_list(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        self.older_stop = None;
+        self.list_pos = if self.cursor == 0 {
+            match (self.newest, self.current()) {
+                (Some((e, n)), Some(c)) if e == c => self.catchup_since(n),
+                _ => 0,
+            }
+        } else {
+            self.cursor
+        };
+        self.list_page(now, paths, rng, out);
+    }
+
+    fn list_page(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        self.quiet_from = Some(now);
+        let Some(epoch) = self.current() else {
+            self.phase = Phase::Unknown;
+            return;
+        };
+        if self.pending.is_some() {
+            self.phase = Phase::Listing;
+            return;
+        }
+        let op = Op::List {
+            since: round_since(self.list_pos),
+            max: MAX_LIST_ENTRIES,
+        };
+        let stamp = self.time.stamp(now);
+        if self.send(now, epoch, op, Purpose::List, stamp, false, paths, rng, out) {
+            self.phase = Phase::Listing;
+        } else {
+            // No path: wait for an announcement to learn one.
+            self.phase = Phase::Unknown;
+        }
+    }
+
+    fn fetch_step(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        if self.lacking.is_empty() {
+            self.settle(now, paths, rng, out);
+            return;
+        }
+        if !self.lacking.iter().any(|l| l.due <= now) {
+            return;
+        }
+        let Some(epoch) = self.current() else {
+            self.phase = Phase::Unknown;
+            return;
+        };
+        #[cfg(feature = "raptorq")]
+        if self.lacking.len() > PUSH_ABOVE && !self.push_failed {
+            let first = self.lacking.iter().map(|l| l.index).min().flatten();
+            let all_indexed = self.lacking.iter().all(|l| l.index.is_some());
+            if let (true, Some(first)) = (all_indexed, first) {
+                let op = Op::Push {
+                    since: round_since(first.saturating_sub(1)),
+                    lacking: u8::try_from(self.lacking.len()).unwrap_or(u8::MAX),
+                };
+                let stamp = self.time.stamp(now);
+                if self.send(now, epoch, op, Purpose::Push, stamp, false, paths, rng, out) {
+                    self.phase = Phase::Pushing;
+                    self.push = Some(PushRound {
+                        decoder: None,
+                        rounds: 0,
+                        need_at: None,
+                        suppressed: false,
+                        wait_until: None,
+                    });
+                } else {
+                    self.phase = Phase::Unknown;
+                }
+                return;
+            }
+        }
+        self.lacking.retain(|l| l.tries < MAX_GET_TRIES);
+        let mut prefixes: heapless::Vec<Prefix, MAX_GET_PREFIXES> = heapless::Vec::new();
+        for l in &self.lacking {
+            if l.due <= now && prefixes.push(l.prefix).is_err() {
+                break;
+            }
+        }
+        if prefixes.is_empty() {
+            self.settle(now, paths, rng, out);
+            return;
+        }
+        let stamp = self.time.stamp(now);
+        let op = Op::Get { prefixes };
+        if self.send(now, epoch, op, Purpose::Get, stamp, false, paths, rng, out) {
+            self.phase = Phase::Fetching;
+        } else {
+            self.phase = Phase::Unknown;
+        }
+    }
+
+    /// Nothing in flight: fetch what lacks, list on, or rest in `Idle`.
+    fn settle(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        if !self.lacking.is_empty() {
+            self.phase = Phase::Fetching;
+            self.fetch_step(now, paths, rng, out);
+        } else if self.list_more {
+            self.list_more = false;
+            self.phase = Phase::Listing;
+            self.list_page(now, paths, rng, out);
+        } else {
+            self.push_failed = false;
+            self.enter_idle(now, out);
+        }
+    }
+
+    fn enter_idle(&mut self, now: Millis, out: &mut Vec<SyncOutput>) {
+        self.phase = Phase::Idle;
+        self.older_stop = None;
+        out.push(SyncOutput::CheckedAt {
+            depot: self.depot,
+            now,
+        });
+        self.persist(out);
+    }
+
+    fn persist(&mut self, out: &mut Vec<SyncOutput>) {
+        let value = self.record();
+        if value != self.persisted {
+            self.persisted = value.clone();
+            out.push(SyncOutput::Persist { value });
+        }
+    }
+
+    fn confirm_epoch(
+        &mut self,
+        now: Millis,
+        epoch: StoreEpoch,
+        depot_time: u32,
+        tell: bool,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.epochs.is_full() {
+            self.epochs.remove(0);
+        }
+        // Room was made above.
+        let _ = self.epochs.push(epoch);
+        self.seen = None;
+        self.time.replace(now, depot_time);
+        self.cursor = 0;
+        self.list_pos = 0;
+        self.list_more = false;
+        self.older_stop = None;
+        self.lacking.clear();
+        self.push_failed = false;
+        self.backoff = 0;
+        #[cfg(feature = "raptorq")]
+        {
+            self.push = None;
+        }
+        if tell {
+            out.push(SyncOutput::EpochConfirmed {
+                depot: self.depot,
+                epoch,
+            });
+        }
+        self.persist(out);
+    }
+
+    // ---- held and lacking ----
+
+    fn is_known(&self, p: &Prefix) -> bool {
+        self.known.contains(p) || self.attempts.contains(p)
+    }
+
+    fn note_held(&mut self, prefixes: &[Prefix]) {
+        for p in prefixes {
+            remember(&mut self.known, *p, MAX_KNOWN);
+        }
+        self.lacking.retain(|l| !prefixes.contains(&l.prefix));
+    }
+
+    fn add_lack(&mut self, now: Millis, p: Prefix, index: Option<u32>, rng: &mut impl RngCore) {
+        if self.is_known(&p) {
+            return;
+        }
+        if let Some(l) = self.lacking.iter_mut().find(|l| l.prefix == p) {
+            l.index = l.index.or(index);
+            return;
+        }
+        if self.lacking.len() >= MAX_LACKING {
+            return;
+        }
+        // Prefixes learned together share one backoff, so one get asks for
+        // them all.
+        let due = match self.lack_due {
+            Some((at, due)) if at == now => due,
+            _ => {
+                let due = now.saturating_add(between(
+                    rng,
+                    self.timers.fetch_backoff_min,
+                    self.timers.fetch_backoff_max,
+                ));
+                self.lack_due = Some((now, due));
+                due
+            }
+        };
+        self.lacking.push(Lack {
+            prefix: p,
+            index,
+            due,
+            tries: 0,
+        });
+    }
+
+    /// Opens a channel packet payload: outer MAC, trailer, then inner tag (a
+    /// record of an unknown version, whose tag cannot be checked, still
+    /// passes on its outer MAC and trailer). Returns its packet hash and the
+    /// prefixes of all 16 attempts, or `None` if it is not ours.
+    fn verify_payload(&self, payload: &[u8]) -> Option<(Prefix, [Prefix; 16])> {
+        let rec = channel::open(&self.keys, payload).ok()?;
+        record::open(&self.keys, &rec).ok()?;
+        let attempts = attempt_prefixes(&self.keys, &rec).ok()?;
+        Some((packet_hash(PT_GRP_DATA, payload).prefix(), attempts))
+    }
+
+    /// A verified payload is held: note it and every attempt of it.
+    fn hold_payload(&mut self, payload: &[u8], own: Prefix, attempts: &[Prefix; 16]) {
+        self.note_held(&[own, attempts[0]]);
+        for a in &attempts[1..] {
+            if *a != own {
+                remember(&mut self.attempts, *a, MAX_ATTEMPTS);
+            }
+        }
+        self.lacking.retain(|l| !attempts.contains(&l.prefix));
+        #[cfg(feature = "raptorq")]
+        {
+            if self.cache.len() >= PAYLOAD_CACHE {
+                self.cache.pop_front();
+            }
+            self.cache.push_back(payload.iter().copied().collect());
+        }
+        #[cfg(not(feature = "raptorq"))]
+        let _ = payload;
+    }
+
+    /// A recovered payload: deliver it if it was lacking.
+    fn recovered(&mut self, payload: &[u8], out: &mut Vec<SyncOutput>) -> bool {
+        let Some((own, attempts)) = self.verify_payload(payload) else {
+            return false;
+        };
+        let wanted = self.lacking.iter().any(|l| l.prefix == own);
+        if !wanted {
+            return false;
+        }
+        self.hold_payload(payload, own, &attempts);
+        out.push(SyncOutput::Deliver {
+            payload: payload.iter().copied().collect(),
+        });
+        true
+    }
+
+    // ---- received packets ----
+
+    fn on_raw(
+        &mut self,
+        now: Millis,
+        raw: &RawPacket,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if raw.payload_type == PT_GRP_DATA {
+            if let Some((own, attempts)) = self.verify_payload(&raw.payload) {
+                self.hold_payload(&raw.payload, own, &attempts);
+            }
+            return;
+        }
+        if raw.payload_type != PT_RAW_CUSTOM {
+            return;
+        }
+        let Ok(hdr) = link::peek(&raw.payload) else {
+            return;
+        };
+        if hdr.depot != self.depot {
+            return;
+        }
+        match hdr.kind {
+            LinkKind::Announce => {
+                let Ok((hdr, body)) = link::open(&self.link, &raw.payload, 0, true) else {
+                    return;
+                };
+                let Ok(ann) = Announce::decode_body(&body) else {
+                    return;
+                };
+                self.on_announce(now, hdr, &ann, &raw.path, paths, rng, out);
+            }
+            LinkKind::Status => {
+                let Ok((hdr, body)) = link::open(&self.link, &raw.payload, 0, true) else {
+                    return;
+                };
+                let Ok(status) = Status::decode_body(&body) else {
+                    return;
+                };
+                self.on_status(now, hdr, status, paths, rng, out);
+            }
+            LinkKind::List => {
+                let Ok((hdr, body)) = link::open(&self.link, &raw.payload, 0, true) else {
+                    return;
+                };
+                let Ok(list) = List::decode_body(&body) else {
+                    return;
+                };
+                self.on_list(now, hdr, &list, paths, rng, out);
+            }
+            LinkKind::Replay => self.on_replay(now, hdr, &raw.payload, paths, rng, out),
+            #[cfg(feature = "raptorq")]
+            LinkKind::Batch => {
+                let Ok((hdr, batch)) = link::open_batch(&self.link, &raw.payload) else {
+                    return;
+                };
+                self.on_batch(now, hdr, &batch, paths, rng, out);
+            }
+            #[cfg(feature = "raptorq")]
+            LinkKind::PushSymbol => {
+                let Ok((hdr, sym)) = link::open_push_symbol(&self.link, &raw.payload) else {
+                    return;
+                };
+                self.on_symbol(now, hdr, &sym, paths, rng, out);
+            }
+            #[cfg(feature = "raptorq")]
+            LinkKind::Request => {
+                let Ok((hdr, req)) = Request::open(&self.link, &raw.payload) else {
+                    return;
+                };
+                self.on_request_heard(hdr, &req);
+            }
+            #[cfg(not(feature = "raptorq"))]
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_announce(
+        &mut self,
+        now: Millis,
+        hdr: LinkHeader,
+        ann: &Announce,
+        remaining: &Path,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        paths.learn_from_announce(now, self.depot, &ann.via, remaining);
+        let epoch = hdr.epoch;
+        if self.epochs.contains(&epoch) && self.current() != Some(epoch) {
+            // Replaced earlier: never go back.
+            return;
+        }
+        self.newest = Some((epoch, ann.newest_index));
+        if self.current() != Some(epoch) {
+            self.confirm_from(now, epoch, ann, paths, rng, out);
+            return;
+        }
+        // Depot time counts from any announcement in the current confirmed
+        // epoch whose MAC verifies, replayed or not: only the larger value
+        // is kept.
+        self.time.learn(now, ann.depot_time, false);
+        let counter = u32::from_le_bytes(hdr.n);
+        if self.seen.is_some_and(|s| counter <= s) {
+            return;
+        }
+        self.seen = Some(counter);
+        self.quiet_from = Some(now);
+        out.push(SyncOutput::Announcement {
+            depot: self.depot,
+            prefixes: ann.prefixes.iter().copied().collect(),
+        });
+        for p in &ann.prefixes {
+            self.add_lack(now, *p, None, rng);
+        }
+        let above = ann.newest_index > self.cursor;
+        match self.phase {
+            Phase::Unknown | Phase::Idle => {
+                if above {
+                    self.start_list(now, paths, rng, out);
+                } else if !self.lacking.is_empty() {
+                    self.phase = Phase::Fetching;
+                } else {
+                    self.phase = Phase::Idle;
+                }
+            }
+            Phase::Reconnecting { .. } => {
+                if above {
+                    self.start_list(now, paths, rng, out);
+                } else if !self.lacking.is_empty() {
+                    self.phase = Phase::Fetching;
+                } else {
+                    self.enter_idle(now, out);
+                }
+            }
+            Phase::Listing | Phase::Fetching | Phase::Pushing | Phase::Backoff { .. } => {
+                if above {
+                    self.list_more = true;
+                }
+            }
+        }
+    }
+
+    /// An announcement from an epoch not confirmed: list with a fresh tag, at
+    /// most once per depot per `confirm_gap`, stamped with its depot time.
+    /// Nothing else changes until the reply.
+    fn confirm_from(
+        &mut self,
+        now: Millis,
+        epoch: StoreEpoch,
+        ann: &Announce,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.pending.is_some()
+            || self
+                .confirm_at
+                .is_some_and(|t| now.saturating_sub(t) < self.timers.confirm_gap)
+        {
+            return;
+        }
+        let op = Op::List {
+            since: self.catchup_since(ann.newest_index),
+            max: MAX_LIST_ENTRIES,
+        };
+        if self.send(
+            now,
+            epoch,
+            op,
+            Purpose::Confirm,
+            ann.depot_time,
+            false,
+            paths,
+            rng,
+            out,
+        ) {
+            self.confirm_at = Some(now);
+            self.phase = Phase::Listing;
+        }
+    }
+
+    /// How a MACed reply to our tag names its epoch. `Some(true)` for a new
+    /// epoch (now confirmed), `Some(false)` for the current one, `None` for
+    /// one replaced earlier, which is ignored.
+    fn reply_epoch(
+        &mut self,
+        now: Millis,
+        epoch: StoreEpoch,
+        depot_time: u32,
+        out: &mut Vec<SyncOutput>,
+    ) -> Option<bool> {
+        if self.current() == Some(epoch) {
+            return Some(false);
+        }
+        if self.epochs.contains(&epoch) {
+            return None;
+        }
+        self.confirm_epoch(now, epoch, depot_time, true, out);
+        Some(true)
+    }
+
+    fn take_pending(&mut self, tag: [u8; 4]) -> Option<Pending> {
+        match &self.pending {
+            Some(p) if p.tag == tag => self.pending.take(),
+            _ => None,
+        }
+    }
+
+    fn on_status(
+        &mut self,
+        now: Millis,
+        hdr: LinkHeader,
+        status: Status,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.pending.as_ref().is_none_or(|p| p.tag != hdr.n) {
+            return;
+        }
+        let Some(fresh) = self.reply_epoch(now, hdr.epoch, status.depot_time, out) else {
+            return;
+        };
+        let Some(p) = self.take_pending(hdr.n) else {
+            return;
+        };
+        paths.confirmed(now, self.depot, &p.path);
+        if fresh {
+            self.start_list(now, paths, rng, out);
+            return;
+        }
+        self.time.learn(now, status.depot_time, true);
+        match status.code {
+            StatusCode::Stale => {
+                if p.purpose == Purpose::Confirm {
+                    // The epoch we hold is current: nothing to confirm.
+                    self.settle_or_list(now, paths, rng, out);
+                } else if !p.refreshed {
+                    let purpose = p.purpose;
+                    if !self.send(
+                        now,
+                        p.epoch,
+                        p.op,
+                        purpose,
+                        status.depot_time,
+                        true,
+                        paths,
+                        rng,
+                        out,
+                    ) {
+                        self.phase = Phase::Unknown;
+                    }
+                } else {
+                    let resume = self.resume_for(p.purpose);
+                    self.enter_backoff(now, resume, rng);
+                }
+            }
+            StatusCode::OverLimit => {
+                if p.purpose == Purpose::Get {
+                    self.requeue(now, &p, rng);
+                }
+                let resume = self.resume_for(p.purpose);
+                self.enter_backoff(now, resume, rng);
+            }
+            StatusCode::Done | StatusCode::NotStoring => {
+                // Only a real answer ends the backoff run; codes 1 and 2
+                // keep doubling it.
+                self.backoff = 0;
+                if let Op::Get { prefixes } = &p.op {
+                    for (i, pre) in prefixes.iter().enumerate() {
+                        let held = i < usize::from(status.n) && status.bitmap & (1 << i) != 0;
+                        if held {
+                            // Its replay may still come; ask again later.
+                            if let Some(l) = self.lacking.iter_mut().find(|l| l.prefix == *pre) {
+                                l.tries = l.tries.saturating_add(1);
+                            }
+                        } else {
+                            // The depot does not hold it: nothing to fetch.
+                            self.lacking.retain(|l| l.prefix != *pre);
+                        }
+                    }
+                    self.requeue(now, &p, rng);
+                }
+                self.settle(now, paths, rng, out);
+            }
+        }
+    }
+
+    fn resume_for(&self, purpose: Purpose) -> Resume {
+        match purpose {
+            Purpose::Confirm | Purpose::List => Resume::Listing,
+            _ => Resume::Fetching,
+        }
+    }
+
+    /// After a confirming list changed nothing: carry on where we were.
+    fn settle_or_list(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.current().is_some() {
+            self.settle(now, paths, rng, out);
+        } else {
+            self.phase = Phase::Unknown;
+        }
+    }
+
+    fn on_list(
+        &mut self,
+        now: Millis,
+        hdr: LinkHeader,
+        list: &List,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        let Some(stamp) = self
+            .pending
+            .as_ref()
+            .filter(|p| p.tag == hdr.n && matches!(p.purpose, Purpose::List | Purpose::Confirm))
+            .map(|p| p.stamp)
+        else {
+            return;
+        };
+        // A list has no depot time: a confirming one takes the time the
+        // request was stamped with, which the depot just answered.
+        if self.reply_epoch(now, hdr.epoch, stamp, out).is_none() {
+            return;
+        }
+        let Some(p) = self.take_pending(hdr.n) else {
+            return;
+        };
+        paths.confirmed(now, self.depot, &p.path);
+        self.backoff = 0;
+
+        let n = list.prefixes.len() as u32;
+        for (i, pre) in list.prefixes.iter().enumerate() {
+            let index = list.through.checked_sub(n - 1 - i as u32);
+            self.add_lack(now, *pre, index, rng);
+        }
+        self.cursor = self.cursor.max(list.through);
+        let mut more = list.more;
+        if let Some(stop) = self.older_stop {
+            self.list_pos = list.through.max(self.list_pos);
+            if list.through >= stop {
+                more = false;
+                self.older_stop = None;
+            }
+        } else {
+            self.list_pos = self.cursor;
+        }
+        if more && self.lacking.len() + usize::from(MAX_LIST_ENTRIES) <= MAX_LACKING {
+            self.phase = Phase::Listing;
+            self.list_page(now, paths, rng, out);
+            return;
+        }
+        self.list_more = more;
+        self.settle(now, paths, rng, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_replay(
+        &mut self,
+        now: Millis,
+        hdr: LinkHeader,
+        bytes: &[u8],
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        if self.lacking.is_empty() {
+            return;
+        }
+        let wanted: Vec<Prefix> = self.lacking.iter().map(|l| l.prefix).collect();
+        let Ok(payload) = link::open_replay(&self.link, bytes, &wanted) else {
+            return;
+        };
+        if !self.recovered(&payload, out) {
+            return;
+        }
+        let ours = self.pending.as_ref().is_some_and(|p| p.tag == hdr.n);
+        if !ours {
+            return;
+        }
+        let mut done = false;
+        if let Some(p) = &mut self.pending {
+            if !p.answered {
+                p.answered = true;
+                paths.confirmed(now, self.depot, &p.path);
+                self.backoff = 0;
+            }
+            if let Op::Get { prefixes } = &p.op {
+                done = !prefixes
+                    .iter()
+                    .any(|pre| self.lacking.iter().any(|l| l.prefix == *pre));
+            }
+        }
+        if done {
+            self.pending = None;
+            self.settle(now, paths, rng, out);
+        }
+    }
+
+    // ---- area push ----
+
+    #[cfg(feature = "raptorq")]
+    fn on_batch(
+        &mut self,
+        now: Millis,
+        hdr: LinkHeader,
+        batch: &crate::link::Batch,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        use crate::fec::push::BatchDecoder;
+        if self.current() != Some(hdr.epoch) {
+            return;
+        }
+        let relevant = batch
+            .prefixes
+            .iter()
+            .any(|p| self.lacking.iter().any(|l| l.prefix == *p));
+        if !relevant {
+            return;
+        }
+        if let Some(p) = &self.push
+            && p.decoder
+                .as_ref()
+                .is_some_and(|d| d.batch_id() == batch.batch_id)
+        {
+            return;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.purpose == Purpose::Push)
+        {
+            if let Some(p) = self.pending.take() {
+                paths.confirmed(now, self.depot, &p.path);
+            }
+            self.backoff = 0;
+        } else if self.pending.is_some() {
+            // A get or list is in flight; carry on with it.
+            return;
+        }
+        let cache = &self.cache;
+        let decoder = BatchDecoder::with_batch(batch, |pre| {
+            cache
+                .iter()
+                .find(|c| packet_hash(PT_GRP_DATA, c).prefix() == *pre)
+                .map(|c| c.to_vec())
+        });
+        self.phase = Phase::Pushing;
+        self.push = Some(PushRound {
+            decoder: Some(decoder),
+            rounds: 0,
+            need_at: Some(now.saturating_add(between(
+                rng,
+                self.timers.need_min,
+                self.timers.need_max,
+            ))),
+            suppressed: false,
+            wait_until: None,
+        });
+        self.try_decode(now, paths, rng, out);
+    }
+
+    #[cfg(feature = "raptorq")]
+    fn on_symbol(
+        &mut self,
+        now: Millis,
+        hdr: LinkHeader,
+        sym: &crate::link::PushSymbol,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        use crate::fec::push::BatchDecoder;
+        if self.current() != Some(hdr.epoch) || self.phase != Phase::Pushing {
+            return;
+        }
+        let Some(round) = &mut self.push else {
+            return;
+        };
+        let dec = round
+            .decoder
+            .get_or_insert_with(|| BatchDecoder::from_symbol(sym.batch_id, sym.k, sym.t));
+        if dec.batch_id() != sym.batch_id {
+            return;
+        }
+        dec.add_symbol(sym.esi, &sym.symbol);
+        if round.need_at.is_none() {
+            round.need_at =
+                Some(now.saturating_add(between(rng, self.timers.need_min, self.timers.need_max)));
+            round.wait_until = None;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.purpose == Purpose::Push)
+        {
+            if let Some(p) = self.pending.take() {
+                paths.confirmed(now, self.depot, &p.path);
+            }
+            self.backoff = 0;
+        }
+        self.try_decode(now, paths, rng, out);
+    }
+
+    #[cfg(feature = "raptorq")]
+    fn on_request_heard(&mut self, hdr: LinkHeader, req: &Request) {
+        let Op::Need {
+            batch_id, count, ..
+        } = req.op
+        else {
+            return;
+        };
+        if self.pending.as_ref().is_some_and(|p| p.tag == hdr.n) {
+            return;
+        }
+        if let Some(round) = &mut self.push
+            && let Some(dec) = &round.decoder
+            && dec.batch_id() == batch_id
+            && round.need_at.is_some()
+            && count >= dec.needed()
+        {
+            round.suppressed = true;
+        }
+    }
+
+    #[cfg(feature = "raptorq")]
+    fn try_decode(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        let decoded = self
+            .push
+            .as_mut()
+            .and_then(|r| r.decoder.as_mut())
+            .and_then(|d| d.decode());
+        let Some(payloads) = decoded else {
+            return;
+        };
+        for payload in payloads {
+            self.recovered(&payload, out);
+        }
+        self.push = None;
+        self.settle(now, paths, rng, out);
+    }
+
+    #[cfg(feature = "raptorq")]
+    fn push_timers(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        let Some(round) = &mut self.push else {
+            if self.pending.is_none() {
+                self.settle(now, paths, rng, out);
+            }
+            return;
+        };
+        if round.wait_until.is_some_and(|t| now >= t) {
+            // No symbols after a need: fall back to gets.
+            self.push_fallback(now, paths, rng, out);
+            return;
+        }
+        let Some(at) = round.need_at else {
+            return;
+        };
+        if now < at {
+            return;
+        }
+        if round.rounds >= MAX_ROUNDS {
+            self.push_fallback(now, paths, rng, out);
+            return;
+        }
+        round.rounds += 1;
+        round.need_at = None;
+        round.wait_until = Some(now.saturating_add(self.timers.req_wait));
+        let suppressed = core::mem::take(&mut round.suppressed);
+        let need = round.decoder.as_ref().map(|d| Op::Need {
+            batch_id: d.batch_id(),
+            count: d.needed().max(1),
+            missing: d.missing_bitmap(),
+        });
+        if suppressed {
+            return;
+        }
+        let (Some(op), Some(epoch)) = (need, self.current()) else {
+            return;
+        };
+        let stamp = self.time.stamp(now);
+        let _ = self.transmit_request(epoch, &op, stamp, paths, rng, out);
+    }
+
+    #[cfg(feature = "raptorq")]
+    fn push_fallback(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        self.push = None;
+        self.push_failed = true;
+        for l in &mut self.lacking {
+            l.due = l.due.min(now);
+        }
+        self.settle(now, paths, rng, out);
+    }
+}
+
+#[cfg(test)]
+mod tests;

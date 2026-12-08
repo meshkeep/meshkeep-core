@@ -25,6 +25,8 @@ pub mod outbox;
 pub mod paths;
 pub mod raw;
 pub mod record;
+#[cfg(feature = "alloc")]
+pub mod sync;
 pub mod time;
 pub mod types;
 #[cfg(feature = "alloc")]
