@@ -23,13 +23,17 @@ use crate::keys::LinkKeys;
 use crate::types::{DepotId, StoreEpoch};
 
 pub mod announce;
+pub mod batch;
 pub mod list;
+pub mod push_symbol;
 pub mod replay;
 pub mod request;
 pub mod status;
 
 pub use announce::Announce;
+pub use batch::{Batch, open_batch, seal_batch};
 pub use list::List;
+pub use push_symbol::{PushSymbol, open_push_symbol, seal_push_symbol};
 pub use replay::{open_replay, seal_replay};
 pub use request::{Op, Request};
 pub use status::{Status, StatusCode};

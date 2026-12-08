@@ -1,0 +1,659 @@
+//! Area push batches (wire format section 6, "Area push").
+//!
+//! A batch is K stored packets of one channel, K at most 32, coded as one
+//! RFC 6330 object with T = 1 + the largest stored payload, Z = N = Al = 1
+//! and F = K T. Source symbol i is `length (1) || stored payload i || zero
+//! padding to T`. A listener that holds packet i already knows source symbol
+//! i.
+//!
+//! All RaptorQ goes through [`super::Encoder`] and [`super::Decoder`], the
+//! full object-level interface (ADR 0028).
+
+use alloc::vec::Vec;
+
+use super::{Decoder, Encoder, Oti, Symbol};
+use crate::error::Error;
+use crate::identity::packet_hash;
+use crate::link::batch::{MAX_K, MAX_T, MIN_T, check_k_t};
+use crate::link::{Batch, PushSymbol};
+use crate::raw::PT_GRP_DATA;
+use crate::types::Prefix;
+
+/// Longest stored payload in a batch: T at most 148, less the length byte.
+pub const MAX_PAYLOAD: usize = MAX_T - 1;
+
+/// Largest ESI a push symbol carries (16 bits).
+const MAX_ESI: u32 = u16::MAX as u32;
+
+/// Most distinct repair symbols a decoder keeps. A depot sends at most
+/// `count + 2` repairs, then `max(count) + 1` per round for 3 rounds, all
+/// bounded by K at most 32, so this is far above any honest total. It bounds
+/// memory against symbols nobody authenticates.
+const MAX_REPAIRS_KEPT: usize = 256;
+
+fn oti(k: u8, t: u8) -> Result<Oti, Error> {
+    check_k_t(k, t)?;
+    Oti::new(u64::from(k) * u64::from(t), u16::from(t), 1, 1, 1)
+}
+
+fn prefix_of(payload: &[u8]) -> Prefix {
+    packet_hash(PT_GRP_DATA, payload).prefix()
+}
+
+/// Source symbol bytes: length, payload, zero padding to `t`.
+fn source_bytes(payload: &[u8], t: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(t);
+    out.push(payload.len() as u8);
+    out.extend_from_slice(payload);
+    out.resize(t, 0);
+    out
+}
+
+/// Encodes a batch of stored packets.
+pub struct BatchEncoder {
+    k: u8,
+    t: u8,
+    inner: Encoder,
+    /// The K source symbols, concatenated.
+    object: Vec<u8>,
+    /// Repair symbols handed out so far; the next repair has ESI K + this.
+    issued: u32,
+}
+
+impl BatchEncoder {
+    /// `stored_payloads` are the K stored packets in source order. K is 1 to
+    /// 32 and each payload 1 to 147 bytes; anything else is
+    /// [`Error::Invalid`]. T is 1 + the longest payload.
+    ///
+    /// Returns the encoder and the [`Batch`] to send as a link kind 6 packet.
+    pub fn new(batch_id: u16, stored_payloads: &[&[u8]]) -> Result<(Self, Batch), Error> {
+        let k = stored_payloads.len();
+        if k == 0 || k > MAX_K {
+            return Err(Error::Invalid("batch K out of range"));
+        }
+        let mut longest = 0;
+        for payload in stored_payloads {
+            if payload.is_empty() {
+                return Err(Error::Invalid("empty stored payload"));
+            }
+            longest = longest.max(payload.len());
+        }
+        if longest > MAX_PAYLOAD {
+            return Err(Error::TooLong);
+        }
+        let t = longest + 1;
+        debug_assert!(t >= MIN_T);
+
+        let mut object = Vec::with_capacity(k * t);
+        let mut prefixes = heapless::Vec::new();
+        for payload in stored_payloads {
+            object.extend_from_slice(&source_bytes(payload, t));
+            // K is at most 32.
+            prefixes.push(prefix_of(payload)).unwrap();
+        }
+        let (k8, t8) = (k as u8, t as u8);
+        let inner = Encoder::new(&object, oti(k8, t8)?)?;
+        let batch = Batch {
+            batch_id,
+            k: k8,
+            t: t8,
+            prefixes,
+        };
+        Ok((
+            Self {
+                k: k8,
+                t: t8,
+                inner,
+                object,
+                issued: 0,
+            },
+            batch,
+        ))
+    }
+
+    /// Source symbol `esi` (below K), as a push symbol carries it. An ESI of
+    /// K or more gives an empty vector; use [`Self::repair_symbols`].
+    pub fn source_symbol(&self, esi: u16) -> Vec<u8> {
+        let t = usize::from(self.t);
+        let at = usize::from(esi) * t;
+        match self.object.get(at..at + t) {
+            Some(bytes) if esi < u16::from(self.k) => bytes.to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The next `count` repair symbols with their ESIs, K upwards. A call
+    /// continues where the last stopped. Stops at ESI 65535, so it can return
+    /// fewer than `count`.
+    pub fn repair_symbols(&mut self, count: u8) -> Vec<(u16, Vec<u8>)> {
+        let room = (MAX_ESI + 1 - u32::from(self.k)).saturating_sub(self.issued);
+        let count = u32::from(count).min(room);
+        if count == 0 {
+            return Vec::new();
+        }
+        let Ok(all) = self.inner.symbols(self.issued + count) else {
+            return Vec::new();
+        };
+        let first = u32::from(self.k) + self.issued;
+        let out: Vec<(u16, Vec<u8>)> = all
+            .into_iter()
+            .filter(|s| s.esi >= first)
+            .map(|s| (s.esi as u16, s.data))
+            .collect();
+        self.issued += out.len() as u32;
+        out
+    }
+}
+
+/// Decodes a batch on the listener's side.
+pub struct BatchDecoder {
+    batch_id: u16,
+    k: u8,
+    t: u8,
+    /// Prefixes from the batch packet, when it was heard.
+    prefixes: Option<heapless::Vec<Prefix, MAX_K>>,
+    /// Source symbols known, by index.
+    sources: Vec<Option<Vec<u8>>>,
+    /// Repair symbols received, distinct by ESI.
+    repairs: Vec<(u16, Vec<u8>)>,
+    done: Option<Vec<Vec<u8>>>,
+}
+
+impl BatchDecoder {
+    /// With the batch packet: pre-fills the source symbol of every prefix the
+    /// listener holds. `held` returns the stored payload for a prefix. A
+    /// payload whose hash does not start with the prefix, or that is too long
+    /// for T, is ignored. A batch with K or T out of range gives a decoder
+    /// that never decodes.
+    pub fn with_batch(batch: &Batch, held: impl Fn(&Prefix) -> Option<Vec<u8>>) -> Self {
+        let mut dec = Self::new(batch.batch_id, batch.k, batch.t);
+        dec.prefixes = Some(batch.prefixes.clone());
+        for (i, prefix) in batch.prefixes.iter().enumerate().take(dec.sources.len()) {
+            if let Some(payload) = held(prefix)
+                && !payload.is_empty()
+                && payload.len() < usize::from(batch.t)
+                && prefix_of(&payload) == *prefix
+            {
+                dec.sources[i] = Some(source_bytes(&payload, usize::from(batch.t)));
+            }
+        }
+        dec
+    }
+
+    /// Without the batch packet: K and T from the first symbol.
+    pub fn from_symbol(batch_id: u16, k: u8, t: u8) -> Self {
+        Self::new(batch_id, k, t)
+    }
+
+    fn new(batch_id: u16, k: u8, t: u8) -> Self {
+        let valid = check_k_t(k, t).is_ok();
+        Self {
+            batch_id,
+            k,
+            t,
+            prefixes: None,
+            sources: alloc::vec![None; if valid { usize::from(k) } else { 0 }],
+            repairs: Vec::new(),
+            done: None,
+        }
+    }
+
+    pub fn batch_id(&self) -> u16 {
+        self.batch_id
+    }
+
+    /// Adds one symbol heard as a push symbol. Anything wrong is ignored: a
+    /// wrong length, a source symbol whose length byte exceeds T - 1, an ESI
+    /// already held, or more repairs than the decoder keeps.
+    pub fn add_symbol(&mut self, esi: u16, symbol: &[u8]) {
+        if self.sources.is_empty() || symbol.len() != usize::from(self.t) {
+            return;
+        }
+        if usize::from(esi) < self.sources.len() {
+            let slot = &mut self.sources[usize::from(esi)];
+            if slot.is_none() && usize::from(symbol[0]) < usize::from(self.t) {
+                *slot = Some(symbol.to_vec());
+            }
+        } else if self.repairs.len() < MAX_REPAIRS_KEPT && !self.repairs.iter().any(|r| r.0 == esi)
+        {
+            self.repairs.push((esi, symbol.to_vec()));
+        }
+    }
+
+    /// Source symbols known, plus repairs held.
+    fn held_symbols(&self) -> usize {
+        self.sources.iter().flatten().count() + self.repairs.len()
+    }
+
+    /// Bit i set when source symbol i is not held (a 32-bit little-endian
+    /// bitmap on air, as in a need op). Zero without the batch packet: the
+    /// listener then does not know what it holds.
+    pub fn missing_bitmap(&self) -> u32 {
+        if self.prefixes.is_none() {
+            return 0;
+        }
+        let mut map = 0u32;
+        for (i, slot) in self.sources.iter().enumerate() {
+            if slot.is_none() {
+                map |= 1 << i;
+            }
+        }
+        map
+    }
+
+    /// The count for a need op. With the batch packet, the symbols still
+    /// lacking: K less the source and repair symbols held. Without it, K + 2.
+    /// An invalid K gives 0.
+    pub fn needed(&self) -> u8 {
+        if self.sources.is_empty() {
+            return 0;
+        }
+        if self.prefixes.is_none() {
+            return self.k.saturating_add(2);
+        }
+        (self.sources.len().saturating_sub(self.held_symbols())) as u8
+    }
+
+    /// Tries to decode. Returns the stored payloads in source order once the
+    /// batch is recovered. With the batch packet, a payload whose hash does
+    /// not start with its prefix is dropped from the result, so the result can
+    /// be shorter than K and then no longer lines up with the prefixes.
+    pub fn decode(&mut self) -> Option<Vec<Vec<u8>>> {
+        if self.done.is_none() {
+            self.done = self.try_decode();
+        }
+        self.done.clone()
+    }
+
+    fn try_decode(&self) -> Option<Vec<Vec<u8>>> {
+        if self.sources.is_empty() || self.held_symbols() < self.sources.len() {
+            return None;
+        }
+        let k = usize::from(self.k);
+        let t = usize::from(self.t);
+        let mut dec = Decoder::new(oti(self.k, self.t).ok()?);
+        let source = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (i as u32, s)));
+        let repair = self.repairs.iter().map(|(e, s)| (u32::from(*e), s));
+        let mut object = None;
+        for (esi, data) in source.chain(repair) {
+            let sym = Symbol {
+                sbn: 0,
+                esi,
+                data: data.clone(),
+            };
+            if let Ok(Some(done)) = dec.push(sym) {
+                object = Some(done.to_vec());
+                break;
+            }
+        }
+        let object = object?;
+        if object.len() != k * t {
+            return None;
+        }
+        let mut out = Vec::with_capacity(k);
+        for (i, sym) in object.chunks_exact(t).enumerate() {
+            let len = usize::from(sym[0]);
+            if len == 0 || len >= t {
+                continue;
+            }
+            let payload = &sym[1..=len];
+            if let Some(prefixes) = &self.prefixes
+                && prefixes.get(i) != Some(&prefix_of(payload))
+            {
+                continue;
+            }
+            out.push(payload.to_vec());
+        }
+        Some(out)
+    }
+}
+
+/// A push symbol for `esi` of this encoder, for sealing as link kind 7.
+pub fn push_symbol(batch: &Batch, esi: u16, symbol: Vec<u8>) -> Option<PushSymbol> {
+    let mut sym = heapless::Vec::new();
+    sym.extend_from_slice(&symbol).ok()?;
+    Some(PushSymbol {
+        batch_id: batch.batch_id,
+        esi,
+        k: batch.k,
+        t: batch.t,
+        symbol: sym,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{ChannelSecret, LinkKeys, MemberKeys};
+    use crate::link::{open_batch, open_push_symbol, seal_batch, seal_push_symbol};
+    use crate::types::{DepotId, StoreEpoch};
+    use alloc::vec;
+
+    const DEPOT: DepotId = DepotId([1, 2, 3, 4]);
+    const EPOCH: StoreEpoch = StoreEpoch(0x1234);
+    const SEND_COUNTER: u32 = 0x0003_0102;
+    const BATCH_ID: u16 = 0x0102;
+
+    // Expected values from tools/crosscheck/push.py: prefixes and link packets
+    // from the wire format, repair symbols from the plain RFC 6330 encoder
+    // in conformance/rfc6330/reference.
+    const PREFIXES: [&str; 3] = ["ad699698", "59d0b18b", "c1257a67"];
+    const SOURCE: [&str; 3] = [
+        "2800070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11",
+        "1901080f161d242b323940474e555c636a71787f868d949ba2a9000000000000000000000000000000",
+        "21020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe200000000000000",
+    ];
+    const REPAIR: [&str; 3] = [
+        "f9f6ae62960280af9703dce8da0050addb0159b69206183793079843fdd90556acd2e7eef5fc030a11",
+        "f46715fc8eb5b543e5de3ab29f633795f4087a503f049761546f3b5789bf18ec7e3fb65d7d964aa181",
+        "9f4579f8703d8714f8b53746e33035196bb884796a27bc2fe2af5c14a9eef3086206f764cc5fe370d8",
+    ];
+    const BATCH_PACKET: &str =
+        "6b1601020304341202010300ec4fa9f932b1616d0acc728f40f76b5b8969524c306102a9";
+    const SOURCE_PACKET: &str = "6b1701020304341202010100e1fad5dc280b1da62da769d2386c4943f45dda6c9cef2b02d58c2f2f5760db658f33c9cbe4971560a04e81";
+    const REPAIR_PACKET: &str = "6b170102030434120201030039d5037052b739792a8b80e9491b6ed6cf9b194b7b7338492ca36b9dffea8d0f311a6f9c2f217682a90a2d";
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn keys() -> LinkKeys {
+        let secret = ChannelSecret(core::array::from_fn(|i| i as u8));
+        MemberKeys::derive(&secret).link(DEPOT)
+    }
+
+    /// The three payloads tools/crosscheck/push.py pins.
+    fn payloads() -> Vec<Vec<u8>> {
+        [40usize, 25, 33]
+            .iter()
+            .enumerate()
+            .map(|(j, &n)| (0..n).map(|i| ((7 * i + j) & 0xff) as u8).collect())
+            .collect()
+    }
+
+    fn refs(p: &[Vec<u8>]) -> Vec<&[u8]> {
+        p.iter().map(|v| v.as_slice()).collect()
+    }
+
+    fn encoder(p: &[Vec<u8>]) -> (BatchEncoder, Batch) {
+        BatchEncoder::new(BATCH_ID, &refs(p)).unwrap()
+    }
+
+    /// Deterministic payloads for the large cases: a fixed LCG seed.
+    fn lcg_payloads(k: usize, len: usize) -> Vec<Vec<u8>> {
+        let mut s: u32 = 0x1234_5678;
+        (0..k)
+            .map(|i| {
+                // One payload is the full length, so T is as asked.
+                let n = if i == 0 { len } else { 1 + (i * 37) % len };
+                (0..n)
+                    .map(|_| {
+                        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (s >> 24) as u8
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn k3_vector_matches_python_crosscheck() {
+        let p = payloads();
+        let (mut enc, batch) = encoder(&p);
+        assert_eq!((batch.batch_id, batch.k, batch.t), (BATCH_ID, 3, 41));
+        for (i, want) in PREFIXES.iter().enumerate() {
+            assert_eq!(batch.prefixes[i].0.to_vec(), hex(want), "prefix {i}");
+        }
+        for (i, want) in SOURCE.iter().enumerate() {
+            assert_eq!(enc.source_symbol(i as u16), hex(want), "source {i}");
+        }
+        let repairs = enc.repair_symbols(3);
+        for (i, want) in REPAIR.iter().enumerate() {
+            assert_eq!(repairs[i].0, 3 + i as u16);
+            assert_eq!(repairs[i].1, hex(want), "repair {i}");
+        }
+
+        let keys = keys();
+        let batch_packet = seal_batch(&keys, DEPOT, EPOCH, SEND_COUNTER, &batch, 0).unwrap();
+        assert_eq!(batch_packet.as_slice(), hex(BATCH_PACKET).as_slice());
+        assert_eq!(batch_packet.len(), 24 + 4 * 3);
+        let (hdr, opened) = open_batch(&keys, &batch_packet).unwrap();
+        assert_eq!(opened, batch);
+        assert_eq!(hdr.n, SEND_COUNTER.to_le_bytes());
+
+        let sym = push_symbol(&batch, 1, enc.source_symbol(1)).unwrap();
+        let packet = seal_push_symbol(&keys, DEPOT, EPOCH, &sym, 0).unwrap();
+        assert_eq!(packet.as_slice(), hex(SOURCE_PACKET).as_slice());
+        assert_eq!(packet.len(), 14 + 41);
+        assert_eq!(open_push_symbol(&keys, &packet).unwrap().1, sym);
+
+        let sym = push_symbol(&batch, 3, repairs[0].1.clone()).unwrap();
+        let packet = seal_push_symbol(&keys, DEPOT, EPOCH, &sym, 0).unwrap();
+        assert_eq!(packet.as_slice(), hex(REPAIR_PACKET).as_slice());
+        assert_eq!(open_push_symbol(&keys, &packet).unwrap().1, sym);
+    }
+
+    #[test]
+    fn repair_symbols_continue_where_they_stopped() {
+        let p = payloads();
+        let (mut a, _) = encoder(&p);
+        let (mut b, _) = encoder(&p);
+        let mut two = a.repair_symbols(2);
+        two.extend(a.repair_symbols(2));
+        assert_eq!(two, b.repair_symbols(4));
+        assert_eq!(two[3].0, 6);
+    }
+
+    #[test]
+    fn one_stored_packet_missing_decodes_from_its_source_symbol() {
+        let p = payloads();
+        let (enc, batch) = encoder(&p);
+        let held = |prefix: &Prefix| {
+            (*prefix != batch.prefixes[1])
+                .then(|| p.iter().find(|v| prefix_of(v) == *prefix).cloned().unwrap())
+        };
+        let mut dec = BatchDecoder::with_batch(&batch, held);
+        assert_eq!(dec.missing_bitmap(), 0b010);
+        assert_eq!(dec.needed(), 1);
+        assert_eq!(dec.decode(), None);
+        dec.add_symbol(1, &enc.source_symbol(1));
+        assert_eq!(dec.missing_bitmap(), 0);
+        assert_eq!(dec.needed(), 0);
+        assert_eq!(dec.decode(), Some(p));
+    }
+
+    #[test]
+    fn one_stored_packet_missing_decodes_from_a_repair_symbol() {
+        let p = payloads();
+        let (mut enc, batch) = encoder(&p);
+        let held = |prefix: &Prefix| {
+            (*prefix != batch.prefixes[2])
+                .then(|| p.iter().find(|v| prefix_of(v) == *prefix).cloned().unwrap())
+        };
+        let mut dec = BatchDecoder::with_batch(&batch, held);
+        assert_eq!(dec.missing_bitmap(), 0b100);
+        for (esi, sym) in enc.repair_symbols(1) {
+            dec.add_symbol(esi, &sym);
+        }
+        assert_eq!(dec.decode(), Some(p));
+    }
+
+    #[test]
+    fn batch_packet_missing_needs_k_plus_2_and_decodes_from_any_k() {
+        let p = payloads();
+        let (mut enc, _) = encoder(&p);
+        let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
+        assert_eq!(dec.needed(), 5);
+        assert_eq!(dec.missing_bitmap(), 0);
+        let repairs = enc.repair_symbols(5);
+        dec.add_symbol(0, &enc.source_symbol(0));
+        dec.add_symbol(repairs[0].0, &repairs[0].1);
+        assert_eq!(dec.decode(), None);
+        dec.add_symbol(repairs[3].0, &repairs[3].1);
+        assert_eq!(dec.decode(), Some(p.clone()));
+
+        // Repairs alone decode too.
+        let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
+        for (esi, sym) in &repairs[..3] {
+            dec.add_symbol(*esi, sym);
+        }
+        assert_eq!(dec.decode(), Some(p));
+    }
+
+    #[test]
+    fn k32_t148_decodes_with_five_missing_and_count_plus_2_repairs() {
+        let p = lcg_payloads(32, 147);
+        let (mut enc, batch) = encoder(&p);
+        assert_eq!((batch.k, batch.t), (32, 148));
+        let missing = [3usize, 9, 10, 20, 31];
+        let held = |prefix: &Prefix| {
+            let i = batch.prefixes.iter().position(|x| x == prefix).unwrap();
+            (!missing.contains(&i)).then(|| p[i].clone())
+        };
+        let mut dec = BatchDecoder::with_batch(&batch, held);
+        assert_eq!(dec.needed(), 5);
+        assert_eq!(dec.missing_bitmap().count_ones(), 5);
+        let repairs = enc.repair_symbols(dec.needed() + 2);
+        assert_eq!(repairs.len(), 7);
+        for (esi, sym) in &repairs {
+            dec.add_symbol(*esi, sym);
+        }
+        assert_eq!(dec.decode(), Some(p));
+    }
+
+    #[test]
+    fn sizes_on_air() {
+        let keys = keys();
+        for k in 1..=32usize {
+            let p = lcg_payloads(k, 10);
+            let (_, batch) = encoder(&p);
+            let packet = seal_batch(&keys, DEPOT, EPOCH, 5, &batch_with_id(&batch, 5), 0).unwrap();
+            assert_eq!(packet.len(), 24 + 4 * k, "K {k}");
+        }
+        for t in 2..=148usize {
+            let p = lcg_payloads(2, t - 1);
+            let (enc, batch) = encoder(&p);
+            assert_eq!(usize::from(batch.t), t);
+            let sym = push_symbol(&batch, 0, enc.source_symbol(0)).unwrap();
+            let packet = seal_push_symbol(&keys, DEPOT, EPOCH, &sym, 0).unwrap();
+            assert_eq!(packet.len(), 14 + t, "T {t}");
+        }
+        // 162 bytes along 10 path bytes fits; 11 does not.
+        let p = lcg_payloads(2, 147);
+        let (enc, batch) = encoder(&p);
+        let sym = push_symbol(&batch, 0, enc.source_symbol(0)).unwrap();
+        assert_eq!(
+            seal_push_symbol(&keys, DEPOT, EPOCH, &sym, 10)
+                .unwrap()
+                .len(),
+            162
+        );
+        assert_eq!(
+            seal_push_symbol(&keys, DEPOT, EPOCH, &sym, 11),
+            Err(Error::TooLong)
+        );
+    }
+
+    fn batch_with_id(batch: &Batch, id: u16) -> Batch {
+        Batch {
+            batch_id: id,
+            ..batch.clone()
+        }
+    }
+
+    #[test]
+    fn a_decoded_payload_that_does_not_match_its_prefix_is_dropped() {
+        let p = payloads();
+        let (enc, mut batch) = encoder(&p);
+        batch.prefixes[1] = Prefix([0xde, 0xad, 0xbe, 0xef]);
+        let mut dec = BatchDecoder::with_batch(&batch, |_| None);
+        for esi in 0..3 {
+            dec.add_symbol(esi, &enc.source_symbol(esi));
+        }
+        assert_eq!(dec.decode(), Some(vec![p[0].clone(), p[2].clone()]));
+
+        // A held payload that does not match its prefix is not trusted.
+        let held = |prefix: &Prefix| (*prefix == batch.prefixes[1]).then(|| p[0].clone());
+        let dec = BatchDecoder::with_batch(&batch, held);
+        assert_eq!(dec.missing_bitmap(), 0b111);
+    }
+
+    #[test]
+    fn a_forged_symbol_is_dropped_by_the_hash_check() {
+        let p = payloads();
+        let (enc, batch) = encoder(&p);
+        let mut dec = BatchDecoder::with_batch(&batch, |_| None);
+        let mut forged = enc.source_symbol(0);
+        forged[5] ^= 0xff;
+        dec.add_symbol(0, &forged);
+        dec.add_symbol(1, &enc.source_symbol(1));
+        dec.add_symbol(2, &enc.source_symbol(2));
+        assert_eq!(dec.decode(), Some(vec![p[1].clone(), p[2].clone()]));
+    }
+
+    #[test]
+    fn encoder_refuses_bad_batches() {
+        assert!(BatchEncoder::new(1, &[]).is_err());
+        let one: &[u8] = &[1];
+        let many = vec![one; 33];
+        assert!(BatchEncoder::new(1, &many).is_err());
+        let empty: &[u8] = &[];
+        assert!(BatchEncoder::new(1, &[one, empty]).is_err());
+        let long = [0u8; 148];
+        assert_eq!(BatchEncoder::new(1, &[&long]).err(), Some(Error::TooLong));
+        let ok = [0u8; 147];
+        assert!(BatchEncoder::new(1, &[&ok]).is_ok());
+        let (enc, _) = BatchEncoder::new(1, &[one]).unwrap();
+        assert!(enc.source_symbol(1).is_empty());
+        assert!(enc.source_symbol(u16::MAX).is_empty());
+    }
+
+    #[test]
+    fn repair_stops_at_esi_65535() {
+        let (mut enc, _) = BatchEncoder::new(1, &[&[1, 2][..]]).unwrap();
+        enc.issued = 65_532;
+        let r = enc.repair_symbols(10);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.last().unwrap().0, u16::MAX);
+        assert!(enc.repair_symbols(1).is_empty());
+    }
+
+    #[test]
+    fn hostile_input_is_ignored_and_memory_is_bounded() {
+        let p = payloads();
+        let (enc, _) = encoder(&p);
+        let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
+        dec.add_symbol(0, &[0u8; 40]);
+        dec.add_symbol(0, &[0u8; 42]);
+        dec.add_symbol(0, &[]);
+        // A length byte above T - 1 is not a source symbol.
+        dec.add_symbol(0, &[200u8; 41]);
+        assert_eq!(dec.held_symbols(), 0);
+        for esi in 3..=u16::MAX {
+            dec.add_symbol(esi, &[1u8; 41]);
+        }
+        assert_eq!(dec.repairs.len(), MAX_REPAIRS_KEPT);
+        // Duplicates do not count twice.
+        let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
+        dec.add_symbol(1, &enc.source_symbol(1));
+        dec.add_symbol(1, &enc.source_symbol(1));
+        dec.add_symbol(7, &[1u8; 41]);
+        dec.add_symbol(7, &[2u8; 41]);
+        assert_eq!(dec.held_symbols(), 2);
+
+        // Out of range K or T give a decoder that does nothing.
+        for (k, t) in [(0u8, 41u8), (33, 41), (3, 0), (3, 1), (3, 149), (255, 255)] {
+            let mut dec = BatchDecoder::from_symbol(1, k, t);
+            dec.add_symbol(0, &vec![0u8; usize::from(t)]);
+            assert_eq!(dec.needed(), 0);
+            assert_eq!(dec.missing_bitmap(), 0);
+            assert_eq!(dec.decode(), None);
+        }
+    }
+}
