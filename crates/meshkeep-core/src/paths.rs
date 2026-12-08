@@ -42,6 +42,15 @@ pub struct PathBook {
 
 /// The path to the depot for a member that heard the announcement, or `None` if the
 /// remaining path is not the tail of the via path (a malformed or mangled packet).
+/// The empty path always has hash size 1 (path_len 0x00), whatever size it was sent with.
+fn canonical(path: &Path) -> Path {
+    if path.hops() == 0 {
+        Path::from_wire(0, &[]).unwrap_or_else(|_| path.clone())
+    } else {
+        path.clone()
+    }
+}
+
 fn path_to_depot(via: &Path, remaining: &Path) -> Option<Path> {
     let rem = remaining.bytes();
     let all = via.bytes();
@@ -57,7 +66,7 @@ fn path_to_depot(via: &Path, remaining: &Path) -> Option<Path> {
     let len_byte = ((via.hash_size() - 1) << 6) | hops;
     Path::from_wire(len_byte, travelled)
         .ok()
-        .map(|p| p.reversed())
+        .map(|p| canonical(&p.reversed()))
 }
 
 impl PathBook {
@@ -118,8 +127,12 @@ impl PathBook {
                 .enumerate()
                 .min_by_key(|(_, e)| (e.confirmed, e.stamp, e.seq))
                 .map(|(i, _)| i);
-            if let Some(i) = worst {
-                d.entries.swap_remove(i);
+            match worst {
+                Some(i) if d.entries[i].confirmed && !confirmed => return,
+                Some(i) => {
+                    d.entries.swap_remove(i);
+                }
+                None => {}
             }
         }
         d.entries.push(Entry {
@@ -149,11 +162,12 @@ impl PathBook {
 
     /// A reply came back along `path`.
     pub fn confirmed(&mut self, now: Millis, depot: DepotId, path: &Path) {
-        self.insert(now, depot, path.clone(), true);
+        self.insert(now, depot, canonical(path), true);
     }
 
     /// A request along `path` went unanswered. The third drops the path.
     pub fn unanswered(&mut self, depot: DepotId, path: &Path) {
+        let path = &canonical(path);
         let Some(d) = self.depots.iter_mut().find(|d| d.id == depot) else {
             return;
         };
@@ -241,6 +255,36 @@ mod tests {
         b.learn_from_announce(10, D, &p(1, &[]), &p(1, &[]));
         assert!(b.has_any(D));
         assert_eq!(b.best(D), Some(p(1, &[])));
+    }
+
+    #[test]
+    fn in_earshot_is_one_zero_hop_entry_for_any_hash_size() {
+        for hs in 1u8..=3 {
+            let mut b = PathBook::new();
+            let zero = Path::from_wire(0, &[]).unwrap();
+            b.learn_from_announce(1, D, &p(hs, &[]), &p(hs, &[]));
+            b.learn_from_announce(2, D, &p(1, &[]), &p(1, &[]));
+            b.learn_from_announce(3, D, &p(3, &[]), &p(3, &[]));
+            assert_eq!(b.best(D), Some(zero.clone()));
+            assert_eq!(b.best(D).unwrap().path_len_byte(), 0x00);
+            assert_eq!(b.depots[0].entries.len(), 1);
+            for _ in 0..3 {
+                b.unanswered(D, &p(hs, &[]));
+            }
+            assert!(!b.has_any(D));
+            assert!(b.all_stale(D));
+        }
+    }
+
+    #[test]
+    fn candidate_never_evicts_confirmed() {
+        let mut b = PathBook::new();
+        for i in 0..MAX_PATHS_PER_DEPOT as u8 {
+            b.confirmed(i as Millis, D, &p(1, &[i]));
+        }
+        b.learn_from_announce(99, D, &p(1, &[200]), &p(1, &[]));
+        assert_eq!(b.depots[0].entries.len(), MAX_PATHS_PER_DEPOT);
+        assert!(b.depots[0].entries.iter().all(|e| e.confirmed));
     }
 
     #[test]
