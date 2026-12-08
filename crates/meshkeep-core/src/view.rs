@@ -4,9 +4,17 @@
 //! "Message identity").
 //!
 //! The view is sans-IO and holds no clock: the caller passes the time a
-//! record was first received, in Unix seconds. Message identity and conflict
-//! detection come from [`MessageIndex`]; sender state comes from the
-//! [`Outbox`].
+//! record was first received, in Unix seconds. Identity is the slot
+//! `(prefix, epoch, sequence)` plus digest, as [`MessageId`]; a slot holding
+//! two digests is a conflict. Own messages enter with
+//! [`ChannelView::insert_own`] when queued, and their state follows the
+//! [`Outbox`] outputs fed to [`ChannelView::apply`], so Discarded and
+//! Retired are shown.
+//!
+//! Memory. The view keeps at most [`MAX_SLOTS`] sequences. Past that it drops
+//! the oldest by first receipt, never a message still live in the outbox,
+//! raises the stream's floor so no false gap appears below it, and shows
+//! "earlier messages on the depot".
 //!
 //! Ordering. Each stream is shown in sequence order from 0, a missing
 //! sequence as a gap marker. Across streams an item sorts by its sender
@@ -33,16 +41,20 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::message::{MessageId, MessageIndex};
-use crate::outbox::{Outbox, OutboxState};
+use crate::message::MessageId;
+use crate::outbox::{OutboxOutput, OutboxState};
 use crate::record::{Content, Opened, RecordHeader};
 
 /// A sender timestamp is trusted when within this many seconds of the time
 /// the member first received the message.
 pub const SKEW_SECS: u32 = 600;
 
-/// The longest run of missing sequences shown as a gap.
-const MAX_GAP: u32 = 32;
+/// The receiver chases this many sequences below the highest seen; older
+/// missing ones are unknown until a depot lists them.
+const GAP_WINDOW: u32 = 32;
+
+/// Sequences held per channel.
+pub const MAX_SLOTS: usize = 1024;
 
 /// A stream: sender prefix and epoch.
 pub type StreamKey = ([u8; 4], u16);
@@ -83,6 +95,8 @@ impl ViewItem {
             ViewItem::Unreadable { .. } => Some("a message this version cannot read"),
             ViewItem::EarlierOnDepot => Some("earlier messages on the depot"),
             ViewItem::UnknownMissing { .. } => Some("messages missing"),
+            ViewItem::Gap { expired: true, .. } => Some("expired"),
+            ViewItem::Gap { .. } => Some("missing"),
             ViewItem::Conflict { .. } => Some("conflict"),
             _ => None,
         }
@@ -121,6 +135,8 @@ struct Slot {
     /// Something held that is not shown: a coded piece awaiting decode, or an
     /// invite update.
     present: bool,
+    /// When the slot was first filled, for the memory rule.
+    seen: u32,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -128,19 +144,30 @@ struct Stream {
     slots: BTreeMap<u32, Slot>,
     /// Gaps ending at or below this sequence are expired.
     expired_through: Option<u32>,
+    /// Sequences below this were dropped to bound memory: not gaps.
+    floor: u32,
 }
 
 /// The view of one channel.
 #[derive(Clone, Default, Debug)]
 pub struct ChannelView {
     streams: BTreeMap<StreamKey, Stream>,
-    index: MessageIndex,
     earlier_on_depot: bool,
+    trimmed: bool,
+    limit: Option<usize>,
 }
 
 impl ChannelView {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A view that keeps at most `limit` sequences instead of [`MAX_SLOTS`].
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: Some(limit),
+            ..Self::default()
+        }
     }
 
     /// Adds a record opened from a packet, first received at `received`
@@ -152,15 +179,20 @@ impl ChannelView {
         match opened {
             Opened::Known { hdr, content, tag } => match content {
                 Content::Text(text) => {
-                    self.add_message(hdr, *tag, text.as_str(), received);
+                    self.add_message(hdr, *tag, text.as_str(), received, None);
                 }
                 Content::Coded { .. } | Content::InviteUpdate(_) => {
-                    self.slot(hdr).present = true;
+                    if let Some(slot) = self.slot(hdr, received) {
+                        slot.present = true;
+                    }
+                    self.trim();
                 }
             },
             Opened::Unreadable { hdr } => {
-                let slot = self.slot(hdr);
-                slot.unreadable.get_or_insert((hdr.timestamp, received));
+                if let Some(slot) = self.slot(hdr, received) {
+                    slot.unreadable.get_or_insert((hdr.timestamp, received));
+                }
+                self.trim();
             }
         }
     }
@@ -174,7 +206,31 @@ impl ChannelView {
         text: &str,
         received: u32,
     ) {
-        self.add_message(hdr, digest, text, received);
+        self.add_message(hdr, digest, text, received, None);
+    }
+
+    /// Adds one of this member's own messages when it is queued, so it shows
+    /// before it is heard back. `hdr` has the sender's prefix, epoch,
+    /// sequence and clock; `digest` is the message digest (the tag).
+    pub fn insert_own(&mut self, id: &MessageId, sender_ts: u32, text: &str, received: u32) {
+        let hdr = RecordHeader {
+            version: 1,
+            kind: 1,
+            attempt: 0,
+            sender_prefix: id.sender_prefix,
+            sender_epoch: id.sender_epoch,
+            sequence: id.sequence,
+            timestamp: sender_ts,
+        };
+        self.add_message(&hdr, id.digest, text, received, Some(OutboxState::Queued));
+    }
+
+    /// Takes a state change from the outbox, including Discarded and
+    /// Retired, which the outbox reports once and then forgets.
+    pub fn apply(&mut self, output: &OutboxOutput) {
+        if let OutboxOutput::State { message, state } = output {
+            self.set_state(message, Some(*state));
+        }
     }
 
     /// Marks gaps of `stream` that end at or below `through` as expired. The
@@ -197,70 +253,55 @@ impl ChannelView {
         }
     }
 
-    /// Takes the state of every message the outbox holds.
-    pub fn refresh_states(&mut self, outbox: &Outbox) {
-        let ids: Vec<MessageId> = self
-            .streams
-            .iter()
-            .flat_map(|(&(p, ep), s)| {
-                s.slots.iter().flat_map(move |(&seq, slot)| {
-                    slot.messages.keys().map(move |&d| MessageId {
-                        sender_prefix: p,
-                        sender_epoch: ep,
-                        sequence: seq,
-                        digest: d,
-                    })
-                })
-            })
-            .collect();
-        for id in ids {
-            if let Some(state) = outbox.state(&id) {
-                self.set_state(&id, Some(state));
-            }
-        }
-    }
-
     /// The channel in display order.
     pub fn items(&self) -> Vec<ViewItem> {
         // (key, stream, order within stream, item)
         let mut all: Vec<(u32, StreamKey, usize, ViewItem)> = Vec::new();
         for (&stream, s) in &self.streams {
-            let mut local: Vec<(Option<u32>, ViewItem)> = Vec::new();
+            let mut local: Vec<(Option<u32>, u32, ViewItem)> = Vec::new();
             let mut prev: Option<u32> = None;
-            let mut next = 0u32;
+            let mut next = s.floor;
+            let highest = s.slots.keys().next_back().copied().unwrap_or(0);
             for (&seq, slot) in &s.slots {
                 if seq > next {
                     let to = seq - 1;
-                    let item = if to - next + 1 > MAX_GAP {
-                        ViewItem::UnknownMissing { stream }
-                    } else {
-                        ViewItem::Gap {
+                    // The receiver chases only the window below the highest
+                    // sequence; older missing ones are unknown.
+                    let window = highest.saturating_sub(GAP_WINDOW);
+                    if next < window {
+                        local.push((prev, slot.seen, ViewItem::UnknownMissing { stream }));
+                    }
+                    let from = next.max(window);
+                    if from <= to {
+                        let item = ViewItem::Gap {
                             stream,
-                            from: next,
+                            from,
                             to,
                             expired: s.expired_through.is_some_and(|t| to <= t),
-                        }
-                    };
-                    local.push((prev, item));
+                        };
+                        local.push((prev, slot.seen, item));
+                    }
                 }
-                next = seq.wrapping_add(1);
+                next = next.max(seq.saturating_add(1));
                 self.slot_items(stream, seq, slot, &mut prev, &mut local);
             }
             // A gap before any shown item takes the key of what follows.
             let mut following = None;
-            for (k, _) in local.iter_mut().rev() {
+            for (k, _, _) in local.iter_mut().rev() {
                 match k {
                     Some(v) => following = Some(*v),
                     None => *k = following,
                 }
             }
-            for (i, (k, item)) in local.into_iter().enumerate() {
-                all.push((k.unwrap_or(0), stream, i, item));
+            // Nothing visible around a gap: key it by the receipt of the
+            // sequence that revealed it.
+            for (i, (k, seen, item)) in local.into_iter().enumerate() {
+                all.push((k.unwrap_or(seen), stream, i, item));
             }
         }
         all.sort_by_key(|a| (a.0, a.1, a.2));
         let mut out = Vec::with_capacity(all.len() + 1);
-        if self.earlier_on_depot {
+        if self.earlier_on_depot || self.trimmed {
             out.push(ViewItem::EarlierOnDepot);
         }
         out.extend(all.into_iter().map(|(_, _, _, item)| item));
@@ -273,7 +314,7 @@ impl ChannelView {
         seq: u32,
         slot: &Slot,
         prev: &mut Option<u32>,
-        out: &mut Vec<(Option<u32>, ViewItem)>,
+        out: &mut Vec<(Option<u32>, u32, ViewItem)>,
     ) {
         let mut own: Option<u32> = slot.messages.values().map(Entry::key).min();
         if let Some((ts, rx)) = slot.unreadable {
@@ -291,11 +332,10 @@ impl ChannelView {
             sequence: seq,
             digest: d,
         };
-        // Held in the index too, so its verdict matches the digests shown.
-        debug_assert!(digests.iter().all(|&d| self.index.contains(&id(d))));
         for &d in digests.iter().skip(1) {
             out.push((
                 Some(k),
+                slot.seen,
                 ViewItem::Conflict {
                     a: id(digests[0]),
                     b: id(d),
@@ -306,6 +346,7 @@ impl ChannelView {
             let e = &slot.messages[&d];
             out.push((
                 Some(k),
+                slot.seen,
                 ViewItem::Message {
                     id: id(d),
                     text: e.text.clone(),
@@ -318,6 +359,7 @@ impl ChannelView {
         if slot.unreadable.is_some() {
             out.push((
                 Some(k),
+                slot.seen,
                 ViewItem::Unreadable {
                     stream,
                     sequence: seq,
@@ -326,13 +368,20 @@ impl ChannelView {
         }
     }
 
-    fn slot(&mut self, hdr: &RecordHeader) -> &mut Slot {
-        self.streams
+    /// The slot for a header, created if new; `None` for a sequence below
+    /// the stream's floor.
+    fn slot(&mut self, hdr: &RecordHeader, received: u32) -> Option<&mut Slot> {
+        let s = self
+            .streams
             .entry((hdr.sender_prefix, hdr.sender_epoch))
-            .or_default()
-            .slots
-            .entry(hdr.sequence)
-            .or_default()
+            .or_default();
+        if hdr.sequence < s.floor {
+            return None;
+        }
+        Some(s.slots.entry(hdr.sequence).or_insert_with(|| Slot {
+            seen: received,
+            ..Slot::default()
+        }))
     }
 
     fn entry_mut(&mut self, id: &MessageId) -> Option<&mut Entry> {
@@ -344,15 +393,71 @@ impl ChannelView {
             .get_mut(&id.digest)
     }
 
-    fn add_message(&mut self, hdr: &RecordHeader, digest: [u8; 8], text: &str, received: u32) {
-        self.index.insert(MessageId::from_header(hdr, digest));
-        let slot = self.slot(hdr);
-        slot.messages.entry(digest).or_insert_with(|| Entry {
-            text: String::from(text),
-            sender_ts: hdr.timestamp,
-            received,
-            state: None,
-        });
+    fn add_message(
+        &mut self,
+        hdr: &RecordHeader,
+        digest: [u8; 8],
+        text: &str,
+        received: u32,
+        state: Option<OutboxState>,
+    ) {
+        if let Some(slot) = self.slot(hdr, received) {
+            slot.messages.entry(digest).or_insert_with(|| Entry {
+                text: String::from(text),
+                sender_ts: hdr.timestamp,
+                received,
+                state,
+            });
+        }
+        self.trim();
+    }
+
+    /// Drops the oldest sequences once over the limit, keeping any message
+    /// still live in the outbox.
+    fn trim(&mut self) {
+        let limit = self.limit.unwrap_or(MAX_SLOTS);
+        let total: usize = self.streams.values().map(|s| s.slots.len()).sum();
+        if total <= limit {
+            return;
+        }
+        let mut order: Vec<(u32, StreamKey, u32)> = self
+            .streams
+            .iter()
+            .flat_map(|(&k, s)| {
+                s.slots
+                    .iter()
+                    .filter(|(_, slot)| !slot.live())
+                    .map(move |(&seq, slot)| (slot.seen, k, seq))
+            })
+            .collect();
+        order.sort();
+        for (_, key, seq) in order.into_iter().take(total - limit) {
+            if let Some(s) = self.streams.get_mut(&key) {
+                s.slots.remove(&seq);
+                s.floor = s.floor.max(seq.saturating_add(1));
+                self.trimmed = true;
+            }
+        }
+        self.streams
+            .retain(|_, s| !s.slots.is_empty() || s.expired_through.is_some());
+    }
+}
+
+impl Slot {
+    /// Holds a message the outbox is still working on.
+    fn live(&self) -> bool {
+        self.messages.values().any(|e| {
+            matches!(
+                e.state,
+                Some(
+                    OutboxState::Queued
+                        | OutboxState::Sent
+                        | OutboxState::Waiting
+                        | OutboxState::Checking
+                        | OutboxState::Held
+                )
+            )
+        })
     }
 }
 
@@ -619,5 +724,68 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn lone_pending_slot_gap_is_keyed_by_its_receipt() {
+        let mut v = ChannelView::new();
+        v.insert_record(&text(B, 0, 5000, 9, "later"), 5000);
+        let piece = Opened::Known {
+            hdr: RecordHeader {
+                kind: 2,
+                ..hdr(A, 3, 100)
+            },
+            content: Content::Coded {
+                f: 200,
+                esi: 0,
+                digest: [9; 8],
+                symbol: [0; 90],
+            },
+            tag: [0; 8],
+        };
+        v.insert_record(&piece, 100);
+        assert_eq!(texts(&v), vec!["gap0-2", "later"]);
+        v.insert_record(&text(B, 1, 50, 8, "x"), 90);
+        // The gap (keyed 100) sorts among messages by time, not first.
+        assert_eq!(texts(&v)[0], "gap0-2");
+        v.insert_record(&text(B, 2, 50, 7, "y"), 50);
+        v.insert_record(&text(A, 4, 100, 4, "z"), 100);
+        let t = texts(&v);
+        assert!(
+            t.iter().position(|x| x == "gap0-2").unwrap()
+                < t.iter().position(|x| x == "z").unwrap()
+        );
+    }
+
+    #[test]
+    fn memory_is_bounded_and_live_messages_stay() {
+        let mut v = ChannelView::with_limit(3);
+        let own = MessageId {
+            sender_prefix: B,
+            sender_epoch: 7,
+            sequence: 0,
+            digest: [1; 8],
+        };
+        v.insert_own(&own, 10, "mine", 10);
+        for q in 0..6u32 {
+            v.insert_record(&text(A, q, 100 + q, q as u8, "m"), 100 + q);
+        }
+        let items = v.items();
+        let msgs = items
+            .iter()
+            .filter(|i| matches!(i, ViewItem::Message { .. }))
+            .count();
+        assert_eq!(msgs, 3);
+        assert_eq!(items[0], ViewItem::EarlierOnDepot);
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, ViewItem::Message { text, .. } if text == "mine"))
+        );
+        // No false gap for what was dropped.
+        assert!(!items.iter().any(|i| matches!(i, ViewItem::Gap { .. })));
+        // A late copy of a dropped sequence is ignored.
+        v.insert_record(&text(A, 0, 100, 0, "m"), 999);
+        assert_eq!(v.items().len(), items.len());
     }
 }
