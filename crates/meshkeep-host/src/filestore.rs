@@ -1,0 +1,1579 @@
+//! File-backed depot store: the log of docs/depot-store.md on one
+//! preallocated file that stands in for a block device.
+//!
+//! The format is the one the firmware uses (segment headers, packet and
+//! checkpoint records, CRCs bound to store ID and segment sequence), so a
+//! store copied off a card reads here. Every append is one write followed by
+//! `sync`; recovery classifies a torn tail (discarded in the same epoch)
+//! apart from damage to a durable record (a new log, so every channel needs a
+//! new epoch).
+//!
+//! Channel slots, epochs, arrival indices and send ceilings are recovered
+//! from the log itself: the newest checkpoint lists the channels. The host
+//! keeps no separate keyed record for the store.
+//!
+//! Randomness is injected: the store ID of a new log comes from the caller's
+//! `ids` function. Times are the depot's running time; the log keeps whole
+//! seconds, so arrival times are truncated to a second.
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::Path as FsPath;
+
+use meshkeep_core::depot::store::{
+    Dropped, Fault, MAX_CHANNELS, MAX_LIST, MAX_PAYLOAD, MIN_SEGMENT_BYTES, Recovery, SEND_RESERVE,
+    Slot, Store, StoreError,
+};
+use meshkeep_core::{Millis, PacketHash, Path, Prefix, StoreEpoch};
+
+const MAGIC: &[u8; 4] = b"MKST";
+const FORMAT_VERSION: u8 = 1;
+const HEADER_BYTES: u32 = 20;
+/// Largest record, before rounding up to the program unit.
+const MAX_APPEND: u32 = 1024;
+const KIND_PACKET: u8 = 1;
+const KIND_CHECKPOINT: u8 = 2;
+/// Framing bytes: length (2), kind (1) and CRC (4).
+const FRAME: usize = 7;
+const PACKET_FIXED: usize = 20;
+const CHECKPOINT_FIXED: usize = 13;
+const CHANNEL_BYTES: usize = 107;
+const HOUR_COUNTERS: usize = 96;
+/// Running time between checkpoints, in seconds.
+const CHECKPOINT_SECS: u32 = 600;
+
+// ---------------------------------------------------------------------------
+// Device
+
+/// Block device the log sits on: byte addressed, synchronous.
+pub trait Device {
+    fn read(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<()>;
+    fn write(&mut self, pos: u64, data: &[u8]) -> io::Result<()>;
+    /// Returns once everything written so far is durable.
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+/// One preallocated file, read and written by offset.
+pub struct FileDevice {
+    file: File,
+}
+
+impl FileDevice {
+    /// Opens or creates the file and extends it with zeros to `len` bytes.
+    pub fn open(path: &FsPath, len: u64) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if file.metadata()?.len() < len {
+            file.set_len(len)?;
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Device for FileDevice {
+    fn read(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.file.read_exact_at(buf, pos)
+    }
+
+    fn write(&mut self, pos: u64, data: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(data, pos)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+}
+
+/// A device in RAM that logs every write, for tests that cut power at each
+/// write boundary.
+#[derive(Clone, Default)]
+pub struct MemDevice {
+    pub data: Vec<u8>,
+    /// Every write since creation: position and bytes.
+    pub writes: Vec<(u64, Vec<u8>)>,
+}
+
+impl MemDevice {
+    pub fn new(len: usize) -> Self {
+        Self {
+            data: vec![0; len],
+            writes: Vec::new(),
+        }
+    }
+
+    pub fn from_image(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            writes: Vec::new(),
+        }
+    }
+}
+
+impl Device for MemDevice {
+    fn read(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<()> {
+        let pos = pos as usize;
+        let src = self
+            .data
+            .get(pos..pos + buf.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn write(&mut self, pos: u64, data: &[u8]) -> io::Result<()> {
+        let at = pos as usize;
+        let dst = self
+            .data
+            .get_mut(at..at + data.len())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        dst.copy_from_slice(data);
+        self.writes.push((pos, data.to_vec()));
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+
+/// Size of the file and of its segments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Config {
+    /// Segment size: a power of two, at least 4096.
+    pub block_size: u32,
+    pub block_count: u32,
+    /// Program unit: a power of two, 1 to 4096, at most `block_size / 16`.
+    pub prog_size: u32,
+}
+
+impl Config {
+    /// The host default: 64 KB segments, 4096-byte program unit.
+    pub fn host(block_count: u32) -> Self {
+        Self {
+            block_size: 65536,
+            block_count,
+            prog_size: 4096,
+        }
+    }
+
+    fn reserve(&self) -> u32 {
+        (self.block_count / 20).max(2)
+    }
+
+    fn validate(&self) -> Result<(), StoreError> {
+        let ok = self.block_size.is_power_of_two()
+            && self.block_size >= MIN_SEGMENT_BYTES
+            && self.prog_size.is_power_of_two()
+            && self.prog_size <= 4096
+            && self.prog_size <= self.block_size / 16
+            && self.block_count >= self.reserve() + 3;
+        if ok {
+            Ok(())
+        } else {
+            Err(StoreError::Geometry)
+        }
+    }
+
+    fn file_len(&self) -> u64 {
+        self.block_size as u64 * self.block_count as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format
+
+const fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+}
+
+static CRC_TABLE: [u32; 256] = crc_table();
+
+/// CRC-32 (IEEE 802.3, as zlib) over the concatenation of `parts`.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut c = !0u32;
+    for part in parts {
+        for &b in *part {
+            c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+        }
+    }
+    !c
+}
+
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+fn hash_word(hash: &PacketHash) -> u32 {
+    le32(&hash.0)
+}
+
+/// A framed record: length, kind, body, CRC bound to store ID and sequence.
+fn frame(store_id: u32, seq: u32, kind: u8, body: &[u8]) -> Vec<u8> {
+    let len = FRAME + body.len();
+    let mut v = Vec::with_capacity(len);
+    v.extend_from_slice(&(len as u16).to_le_bytes());
+    v.push(kind);
+    v.extend_from_slice(body);
+    let crc = crc32(&[&store_id.to_le_bytes(), &seq.to_le_bytes(), &v]);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+/// One packet record as the index holds it.
+#[derive(Clone, Copy)]
+struct Ent {
+    slot: Slot,
+    epoch: u16,
+    index: u32,
+    arrival_s: u32,
+    hash: PacketHash,
+    /// Offset of the record in its segment, and its unpadded length.
+    off: u32,
+    len: u32,
+}
+
+struct CpChan {
+    slot: Slot,
+    epoch: u16,
+    newest: u32,
+    ceiling: u32,
+}
+
+struct Cp {
+    time: u32,
+    tail: u32,
+    gap: u32,
+    chans: Vec<CpChan>,
+}
+
+enum Item {
+    Packet(Ent),
+    Checkpoint(Cp),
+}
+
+/// Reads and checks the record at `off`; `None` is "not a valid record".
+fn read_item(buf: &[u8], off: usize, store_id: u32, seq: u32) -> Option<(Item, usize)> {
+    let len = le16(buf.get(off..off + 2)?) as usize;
+    if !(FRAME..=MAX_APPEND as usize).contains(&len) {
+        return None;
+    }
+    let rec = buf.get(off..off + len)?;
+    let kind = rec[2];
+    if kind != KIND_PACKET && kind != KIND_CHECKPOINT {
+        return None;
+    }
+    let crc = le32(&rec[len - 4..]);
+    if crc32(&[&store_id.to_le_bytes(), &seq.to_le_bytes(), &rec[..len - 4]]) != crc {
+        return None;
+    }
+    let body = &rec[3..len - 4];
+    let item = if kind == KIND_PACKET {
+        if body.len() < PACKET_FIXED {
+            return None;
+        }
+        let path_len = body[19];
+        let hash_size = (path_len >> 6) as usize + 1;
+        if hash_size == 4 || body.len() < PACKET_FIXED + (path_len & 63) as usize * hash_size {
+            return None;
+        }
+        let mut h = [0u8; 8];
+        h.copy_from_slice(&body[11..19]);
+        Item::Packet(Ent {
+            slot: body[0],
+            epoch: le16(&body[1..3]),
+            index: le32(&body[3..7]),
+            arrival_s: le32(&body[7..11]),
+            hash: PacketHash(h),
+            off: off as u32,
+            len: len as u32,
+        })
+    } else {
+        if body.len() < CHECKPOINT_FIXED {
+            return None;
+        }
+        let n = body[0] as usize;
+        if body.len() != CHECKPOINT_FIXED + CHANNEL_BYTES * n {
+            return None;
+        }
+        let chans = (0..n)
+            .map(|i| {
+                let c = &body[CHECKPOINT_FIXED + CHANNEL_BYTES * i..];
+                CpChan {
+                    slot: c[0],
+                    epoch: le16(&c[1..3]),
+                    newest: le32(&c[3..7]),
+                    ceiling: le32(&c[7..11]),
+                }
+            })
+            .collect();
+        Item::Checkpoint(Cp {
+            time: le32(&body[1..5]),
+            tail: le32(&body[5..9]),
+            gap: le32(&body[9..13]),
+            chans,
+        })
+    };
+    Some((item, len))
+}
+
+struct Walk {
+    cps: Vec<Cp>,
+    ents: Vec<Ent>,
+    /// Offset just past the last valid record.
+    end: u32,
+    /// False when a durable record was damaged.
+    ok: bool,
+}
+
+// ---------------------------------------------------------------------------
+// State
+
+struct Seg {
+    block: u32,
+    seq: u32,
+    /// Offset just past the last valid record: where the next one goes.
+    used: u32,
+    /// A write failed here: nothing more is appended.
+    sealed: bool,
+    recs: Vec<Ent>,
+}
+
+struct Chan {
+    slot: Slot,
+    epoch: u16,
+    newest: u32,
+    ceiling: u32,
+    full: bool,
+    held: u32,
+    fp: u32,
+}
+
+/// A segment's first checkpoint: tail, gap and the channels it lists.
+type FirstCp = (u32, u32, Vec<(Slot, u16)>);
+
+struct State {
+    store_id: u32,
+    live: VecDeque<Seg>,
+    chans: Vec<Chan>,
+    last_now_s: u32,
+    last_cp_s: u32,
+}
+
+enum Loaded {
+    Intact(State),
+    /// No usable log. `slots` are the channels the newest checkpoint listed.
+    NewLog {
+        slots: Vec<Slot>,
+        max_seq: u32,
+    },
+}
+
+enum Payload<'a> {
+    /// A packet body.
+    Packet(&'a [u8]),
+    /// A checkpoint, with one channel's ceiling replaced.
+    Checkpoint(Option<(Slot, u32)>),
+}
+
+fn round_up(n: u32, unit: u32) -> u32 {
+    n.div_ceil(unit) * unit
+}
+
+/// The file-backed store. See the module documentation.
+pub struct FileStore<D: Device = FileDevice> {
+    dev: D,
+    cfg: Config,
+    reserve: u32,
+    header_len: u32,
+    ids: Box<dyn FnMut() -> u32>,
+    store_id: u32,
+    live: VecDeque<Seg>,
+    chans: Vec<Chan>,
+    /// Blocks that failed a write or erase, until the next recovery.
+    retired: Vec<u32>,
+    /// Blocks evicted but not yet released by a durable checkpoint.
+    pending_free: Vec<u32>,
+    dropped: Vec<Dropped>,
+    fault: Option<Fault>,
+    /// A checkpoint has been written since the start.
+    resumed: bool,
+    last_now_s: u32,
+    last_cp_s: u32,
+    fail_writes_all: bool,
+    fail_writes_next: u32,
+    fail_reads_all: bool,
+    fail_reads_next: u32,
+    fail_syncs_next: u32,
+    fail_writes_skip: u32,
+    fail_syncs_skip: u32,
+}
+
+impl FileStore<FileDevice> {
+    /// Opens the store file, creating and sizing it if needed, and recovers.
+    /// `ids` supplies the store ID of any new log. The returned `Recovery` is
+    /// `NewLog` when the file held no usable log: every channel is then gone
+    /// and must be provisioned again with a new epoch.
+    pub fn open(
+        path: &FsPath,
+        cfg: Config,
+        ids: Box<dyn FnMut() -> u32>,
+    ) -> io::Result<(Self, Recovery)> {
+        cfg.validate()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad store geometry"))?;
+        let dev = FileDevice::open(path, cfg.file_len())?;
+        Self::open_device(dev, cfg, ids)
+            .map_err(|e| io::Error::other(format!("store recovery failed: {e:?}")))
+    }
+}
+
+impl<D: Device> FileStore<D> {
+    pub fn open_device(
+        dev: D,
+        cfg: Config,
+        ids: Box<dyn FnMut() -> u32>,
+    ) -> Result<(Self, Recovery), StoreError> {
+        cfg.validate()?;
+        let mut s = Self {
+            dev,
+            cfg,
+            reserve: cfg.reserve(),
+            header_len: round_up(HEADER_BYTES, cfg.prog_size),
+            ids,
+            store_id: 0,
+            live: VecDeque::new(),
+            chans: Vec::new(),
+            retired: Vec::new(),
+            pending_free: Vec::new(),
+            dropped: Vec::new(),
+            fault: None,
+            resumed: false,
+            last_now_s: 0,
+            last_cp_s: 0,
+            fail_writes_all: false,
+            fail_writes_next: 0,
+            fail_reads_all: false,
+            fail_reads_next: 0,
+            fail_syncs_next: 0,
+            fail_writes_skip: 0,
+            fail_syncs_skip: 0,
+        };
+        let rec = s.reload()?;
+        Ok((s, rec))
+    }
+
+    pub fn device(&self) -> &D {
+        &self.dev
+    }
+
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+
+    pub fn into_device(self) -> D {
+        self.dev
+    }
+
+    /// While set, every device write fails.
+    pub fn set_fail_writes(&mut self, fail: bool) {
+        self.fail_writes_all = fail;
+    }
+
+    /// The next `n` device writes fail.
+    pub fn fail_next_writes(&mut self, n: u32) {
+        self.fail_writes_next = n;
+    }
+
+    /// The next `n` syncs fail after their data was written.
+    pub fn fail_next_syncs(&mut self, n: u32) {
+        self.fail_syncs_next = n;
+    }
+
+    /// After `skip` more syncs, the next `n` fail.
+    pub fn fail_syncs_after(&mut self, skip: u32, n: u32) {
+        self.fail_syncs_skip = skip;
+        self.fail_syncs_next = n;
+    }
+
+    /// After `skip` more device writes, the next `n` fail.
+    pub fn fail_writes_after(&mut self, skip: u32, n: u32) {
+        self.fail_writes_skip = skip;
+        self.fail_writes_next = n;
+    }
+
+    pub fn set_fail_reads(&mut self, fail: bool) {
+        self.fail_reads_all = fail;
+    }
+
+    /// The next `n` device reads fail.
+    pub fn fail_next_reads(&mut self, n: u32) {
+        self.fail_reads_next = n;
+    }
+
+    pub fn reserve(&self) -> u32 {
+        self.reserve
+    }
+
+    /// Segments in the live log.
+    pub fn live_segments(&self) -> u32 {
+        self.live.len() as u32
+    }
+
+    /// Block and offset where the next record goes.
+    pub fn head_position(&self) -> Option<(u32, u32)> {
+        self.live.back().map(|s| (s.block, s.used))
+    }
+
+    /// Byte position in the file of a block offset.
+    pub fn file_pos(&self, block: u32, off: u32) -> u64 {
+        block as u64 * self.cfg.block_size as u64 + off as u64
+    }
+
+    // -- device access ------------------------------------------------------
+
+    fn dev_write(&mut self, block: u32, off: u32, data: &[u8]) -> bool {
+        if self.fail_writes_all {
+            return false;
+        }
+        if self.fail_writes_skip > 0 {
+            self.fail_writes_skip -= 1;
+        } else if self.fail_writes_next > 0 {
+            self.fail_writes_next -= 1;
+            return false;
+        }
+        let pos = self.file_pos(block, off);
+        self.dev.write(pos, data).is_ok()
+    }
+
+    fn dev_sync(&mut self) -> bool {
+        if self.fail_syncs_skip > 0 {
+            self.fail_syncs_skip -= 1;
+        } else if self.fail_syncs_next > 0 {
+            self.fail_syncs_next -= 1;
+            return false;
+        }
+        self.dev.sync().is_ok()
+    }
+
+    fn read_once(&mut self, block: u32, off: u32, buf: &mut [u8]) -> bool {
+        if self.fail_reads_all {
+            return false;
+        }
+        if self.fail_reads_next > 0 {
+            self.fail_reads_next -= 1;
+            return false;
+        }
+        let pos = self.file_pos(block, off);
+        self.dev.read(pos, buf).is_ok()
+    }
+
+    /// A device read, retried once.
+    fn read_retry(&mut self, block: u32, off: u32, buf: &mut [u8]) -> Result<(), StoreError> {
+        if self.read_once(block, off, buf) || self.read_once(block, off, buf) {
+            Ok(())
+        } else {
+            Err(StoreError::Read)
+        }
+    }
+
+    fn read_block(&mut self, block: u32) -> Result<Vec<u8>, StoreError> {
+        let mut buf = vec![0u8; self.cfg.block_size as usize];
+        self.read_retry(block, 0, &mut buf)?;
+        Ok(buf)
+    }
+
+    // -- recovery -----------------------------------------------------------
+
+    fn parse_header(&self, h: &[u8]) -> Option<(u32, u32)> {
+        if &h[0..4] != MAGIC
+            || h[4] != FORMAT_VERSION
+            || h[5] != self.cfg.block_size.trailing_zeros() as u8
+            || h[6] != self.cfg.prog_size.trailing_zeros() as u8
+            || h[7] != 0
+            || crc32(&[&h[..16]]) != le32(&h[16..20])
+        {
+            return None;
+        }
+        Some((le32(&h[8..12]), le32(&h[12..16])))
+    }
+
+    fn header_bytes(&self, store_id: u32, seq: u32) -> Vec<u8> {
+        let mut h = Vec::with_capacity(self.header_len as usize);
+        h.extend_from_slice(MAGIC);
+        h.push(FORMAT_VERSION);
+        h.push(self.cfg.block_size.trailing_zeros() as u8);
+        h.push(self.cfg.prog_size.trailing_zeros() as u8);
+        h.push(0);
+        h.extend_from_slice(&store_id.to_le_bytes());
+        h.extend_from_slice(&seq.to_le_bytes());
+        let crc = crc32(&[&h]);
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.resize(self.header_len as usize, 0xFF);
+        h
+    }
+
+    /// Walks the records of a segment (depot-store.md, Recovery step 3).
+    fn walk(&self, buf: &[u8], store_id: u32, seq: u32) -> Walk {
+        let prog = self.cfg.prog_size as usize;
+        let size = buf.len();
+        let mut w = Walk {
+            cps: Vec::new(),
+            ents: Vec::new(),
+            end: self.header_len,
+            ok: true,
+        };
+        let mut off = self.header_len as usize;
+        let mut first = true;
+        'walk: loop {
+            if off < size
+                && let Some((item, len)) = read_item(buf, off, store_id, seq)
+            {
+                match item {
+                    Item::Packet(e) if !first => w.ents.push(e),
+                    Item::Checkpoint(c) => w.cps.push(c),
+                    Item::Packet(_) => {
+                        // A segment must start with a checkpoint.
+                        w.ok = false;
+                        return w;
+                    }
+                }
+                first = false;
+                off += round_up(len as u32, self.cfg.prog_size) as usize;
+                w.end = off as u32;
+                continue;
+            }
+            if first {
+                w.ok = false;
+                return w;
+            }
+            // Invalid at `off`: look past it for a resume checkpoint whose
+            // gap names this offset; any other valid record means a durable
+            // record was damaged.
+            let e = off;
+            let mut o = e + prog;
+            while o < size {
+                if let Some((item, len)) = read_item(buf, o, store_id, seq) {
+                    match item {
+                        Item::Checkpoint(c) if c.gap as usize == e => {
+                            w.cps.push(c);
+                            off = o + round_up(len as u32, self.cfg.prog_size) as usize;
+                            w.end = off as u32;
+                            continue 'walk;
+                        }
+                        _ => {
+                            w.ok = false;
+                            return w;
+                        }
+                    }
+                }
+                o += prog;
+            }
+            w.end = e as u32;
+            return w;
+        }
+    }
+
+    fn reload(&mut self) -> Result<Recovery, StoreError> {
+        match self.load()? {
+            Loaded::Intact(st) => {
+                self.store_id = st.store_id;
+                self.live = st.live;
+                self.chans = st.chans;
+                self.last_now_s = st.last_now_s;
+                self.last_cp_s = st.last_cp_s;
+                self.retired.clear();
+                self.pending_free.clear();
+                self.resumed = false;
+                Ok(Recovery::Intact)
+            }
+            Loaded::NewLog { slots, max_seq } => {
+                self.create_log(max_seq)?;
+                Ok(Recovery::NewLog(slots))
+            }
+        }
+    }
+
+    fn load(&mut self) -> Result<Loaded, StoreError> {
+        let count = self.cfg.block_count;
+        let mut headers: Vec<(u32, u32, u32)> = Vec::new(); // seq, block, store id
+        let mut max_seq = 0;
+        let mut hb = [0u8; HEADER_BYTES as usize];
+        for b in 0..count {
+            self.read_retry(b, 0, &mut hb)?;
+            if let Some((sid, seq)) = self.parse_header(&hb) {
+                headers.push((seq, b, sid));
+                // A sequence at the top of the range cannot be followed; it
+                // is not counted, so a new log still gets a valid sequence.
+                if seq != u32::MAX {
+                    max_seq = max_seq.max(seq);
+                }
+            }
+        }
+        headers.sort_unstable_by_key(|h| std::cmp::Reverse(h.0));
+        let new_log = |slots, max_seq| Ok(Loaded::NewLog { slots, max_seq });
+        let slots_of = |w: &Walk| -> Vec<Slot> {
+            w.cps
+                .last()
+                .map(|c| c.chans.iter().map(|c| c.slot).collect())
+                .unwrap_or_default()
+        };
+
+        // Head: the highest sequence whose first record is a valid checkpoint.
+        let mut found = None;
+        for &(seq, block, sid) in &headers {
+            let buf = self.read_block(block)?;
+            if let Some((Item::Checkpoint(_), _)) =
+                read_item(&buf, self.header_len as usize, sid, seq)
+            {
+                found = Some((seq, block, sid, buf));
+                break;
+            }
+        }
+        let Some((head_seq, head_block, sid, head_buf)) = found else {
+            return new_log(Vec::new(), max_seq);
+        };
+        let head_walk = self.walk(&head_buf, sid, head_seq);
+        drop(head_buf);
+        if !head_walk.ok {
+            return new_log(slots_of(&head_walk), max_seq);
+        }
+        let Some(last_cp) = head_walk.cps.last() else {
+            return new_log(Vec::new(), max_seq);
+        };
+        let tail = last_cp.tail;
+        let slots = slots_of(&head_walk);
+        if tail == 0 || tail > head_seq {
+            return new_log(slots, max_seq);
+        }
+
+        // Every sequence from the tail to the head, exactly once.
+        let mut run: Vec<(u32, u32)> = headers
+            .iter()
+            .filter(|h| h.2 == sid && h.0 >= tail && h.0 <= head_seq)
+            .map(|h| (h.0, h.1))
+            .collect();
+        run.sort_unstable();
+        let want = (head_seq - tail) as usize + 1;
+        if run.len() != want
+            || run
+                .iter()
+                .enumerate()
+                .any(|(i, &(seq, _))| seq != tail + i as u32)
+        {
+            return new_log(slots, max_seq);
+        }
+
+        let newest_cp = head_walk.cps.last().expect("checked above");
+        let mut chans: Vec<Chan> = newest_cp
+            .chans
+            .iter()
+            .map(|c| Chan {
+                slot: c.slot,
+                epoch: c.epoch,
+                newest: c.newest,
+                ceiling: 0,
+                full: false,
+                held: 0,
+                fp: 0,
+            })
+            .collect();
+        let last_cp_s = newest_cp.time;
+        let mut last_now_s = newest_cp.time;
+
+        let mut live = VecDeque::new();
+        let mut firsts: Vec<FirstCp> = Vec::new();
+        let mut prev_end: Option<u32> = None;
+        let mut head_walk = Some(head_walk);
+        for &(seq, block) in &run {
+            let w = if seq == head_seq {
+                head_walk.take().expect("head walked once")
+            } else {
+                let buf = self.read_block(block)?;
+                let w = self.walk(&buf, sid, seq);
+                if !w.ok {
+                    return new_log(slots, max_seq);
+                }
+                w
+            };
+            let Some(first) = w.cps.first() else {
+                return new_log(slots, max_seq);
+            };
+            if let Some(end) = prev_end
+                && end != first.gap
+            {
+                return new_log(slots, max_seq);
+            }
+            firsts.push((
+                first.tail,
+                first.gap,
+                first.chans.iter().map(|c| (c.slot, c.epoch)).collect(),
+            ));
+            for cp in &w.cps {
+                for c in &cp.chans {
+                    if let Some(ch) = chans
+                        .iter_mut()
+                        .find(|ch| ch.slot == c.slot && ch.epoch == c.epoch)
+                    {
+                        ch.ceiling = ch.ceiling.max(c.ceiling);
+                    }
+                }
+            }
+            for e in &w.ents {
+                last_now_s = last_now_s.max(e.arrival_s);
+                if let Some(ch) = chans
+                    .iter_mut()
+                    .find(|ch| ch.slot == e.slot && ch.epoch == e.epoch)
+                {
+                    ch.newest = ch.newest.max(e.index);
+                    ch.held += 1;
+                    ch.fp ^= hash_word(&e.hash);
+                }
+            }
+            prev_end = Some(w.end);
+            live.push_back(Seg {
+                block,
+                seq,
+                used: w.end,
+                sealed: false,
+                recs: w.ents,
+            });
+        }
+        debug_assert_eq!(live.back().map(|s| s.block), Some(head_block));
+
+        // FULL: an eviction happened while the channel existed. The oldest
+        // live segment not being the log's first (its checkpoint has a gap)
+        // says evictions happened before it opened; a rise of the tail in a
+        // later segment's first checkpoint says one happened at its opening.
+        for (k, f) in firsts.iter().enumerate() {
+            let evicted = if k == 0 {
+                f.1 != 0
+            } else {
+                f.0 > firsts[k - 1].0
+            };
+            if evicted {
+                for ch in &mut chans {
+                    if f.2.contains(&(ch.slot, ch.epoch)) {
+                        ch.full = true;
+                    }
+                }
+            }
+        }
+
+        Ok(Loaded::Intact(State {
+            store_id: sid,
+            live,
+            chans,
+            last_now_s,
+            last_cp_s,
+        }))
+    }
+
+    /// Starts a new log in block 0: new store ID, sequence above any found,
+    /// no channels.
+    fn create_log(&mut self, max_seq: u32) -> Result<(), StoreError> {
+        let sid = (self.ids)();
+        let seq = max_seq.checked_add(1).ok_or(StoreError::Geometry)?;
+        self.store_id = sid;
+        self.chans.clear();
+        self.live.clear();
+        self.retired.clear();
+        self.pending_free.clear();
+        self.last_now_s = 0;
+        self.last_cp_s = 0;
+        self.resumed = true;
+        if !self.write_segment(0, sid, seq, seq, 0) {
+            self.fault = Some(Fault::Write);
+            return Err(StoreError::Write);
+        }
+        self.live.push_back(Seg {
+            block: 0,
+            seq,
+            used: self.header_len + self.cp_padded(),
+            sealed: false,
+            recs: Vec::new(),
+        });
+        Ok(())
+    }
+
+    // -- writing ------------------------------------------------------------
+
+    fn cp_len(&self) -> u32 {
+        (FRAME + CHECKPOINT_FIXED + CHANNEL_BYTES * self.chans.len()) as u32
+    }
+
+    fn cp_padded(&self) -> u32 {
+        round_up(self.cp_len(), self.cfg.prog_size)
+    }
+
+    fn cp_body(&self, tail: u32, gap: u32, over: Option<(Slot, u32)>) -> Vec<u8> {
+        let mut b = Vec::with_capacity(CHECKPOINT_FIXED + CHANNEL_BYTES * self.chans.len());
+        b.push(self.chans.len() as u8);
+        b.extend_from_slice(&self.last_now_s.to_le_bytes());
+        b.extend_from_slice(&tail.to_le_bytes());
+        b.extend_from_slice(&gap.to_le_bytes());
+        for c in &self.chans {
+            let ceiling = match over {
+                Some((slot, v)) if slot == c.slot => v,
+                _ => c.ceiling,
+            };
+            b.push(c.slot);
+            b.extend_from_slice(&c.epoch.to_le_bytes());
+            b.extend_from_slice(&c.newest.to_le_bytes());
+            b.extend_from_slice(&ceiling.to_le_bytes());
+            // Hour-boundary counters: the host depot does not keep them.
+            b.extend_from_slice(&[0u8; HOUR_COUNTERS]);
+        }
+        b
+    }
+
+    /// Writes a segment header and its first checkpoint, then syncs.
+    fn write_segment(&mut self, block: u32, sid: u32, seq: u32, tail: u32, gap: u32) -> bool {
+        let header = self.header_bytes(sid, seq);
+        let mut cp = frame(sid, seq, KIND_CHECKPOINT, &self.cp_body(tail, gap, None));
+        cp.resize(self.cp_padded() as usize, 0xFF);
+        let hl = self.header_len;
+        self.dev_write(block, 0, &header) && self.dev_write(block, hl, &cp) && self.dev_sync()
+    }
+
+    /// Writes one record at the head and syncs. Returns its offset.
+    fn emit(&mut self, kind: u8, body: &[u8]) -> Option<u32> {
+        let head = self.live.back()?;
+        let (block, seq, off) = (head.block, head.seq, head.used);
+        let mut rec = frame(self.store_id, seq, kind, body);
+        rec.resize(
+            round_up(rec.len() as u32, self.cfg.prog_size) as usize,
+            0xFF,
+        );
+        if !self.dev_write(block, off, &rec) || !self.dev_sync() {
+            return None;
+        }
+        self.live.back_mut()?.used += rec.len() as u32;
+        Some(off)
+    }
+
+    fn free_blocks(&self) -> u32 {
+        let dead = self
+            .retired
+            .iter()
+            .filter(|b| !self.live.iter().any(|s| s.block == **b))
+            .count() as u32;
+        self.cfg
+            .block_count
+            .saturating_sub(self.live.len() as u32 + dead)
+    }
+
+    fn usable_blocks(&self) -> u32 {
+        self.cfg
+            .block_count
+            .saturating_sub(self.retired.len() as u32)
+    }
+
+    /// The next free block in ring order after the head, skipping blocks
+    /// evicted but not yet released by a durable checkpoint.
+    fn pick_block(&self) -> Option<u32> {
+        let from = self.live.back().map_or(0, |s| s.block);
+        (1..=self.cfg.block_count)
+            .map(|i| (from + i) % self.cfg.block_count)
+            .find(|b| {
+                !self.live.iter().any(|s| s.block == *b)
+                    && !self.retired.contains(b)
+                    && !self.pending_free.contains(b)
+            })
+    }
+
+    /// Evicts the tail segment: every record in it stops being held and
+    /// every channel becomes `FULL`.
+    fn evict_tail(&mut self) {
+        let Some(seg) = self.live.pop_front() else {
+            return;
+        };
+        if !self.retired.contains(&seg.block) {
+            self.pending_free.push(seg.block);
+        }
+        for e in &seg.recs {
+            if let Some(c) = self
+                .chans
+                .iter_mut()
+                .find(|c| c.slot == e.slot && c.epoch == e.epoch)
+            {
+                c.held = c.held.saturating_sub(1);
+                c.fp ^= hash_word(&e.hash);
+                self.dropped.push(Dropped {
+                    slot: e.slot,
+                    epoch: StoreEpoch(e.epoch),
+                    index: e.index,
+                    hash: e.hash,
+                });
+            }
+        }
+        for c in &mut self.chans {
+            c.full = true;
+        }
+    }
+
+    /// Opens a new head segment, evicting first so the reserve stays free.
+    fn begin_segment(&mut self) -> Result<(), StoreError> {
+        let block = loop {
+            let pick = self.pick_block();
+            if self.free_blocks().saturating_sub(1) >= self.reserve
+                && let Some(b) = pick
+            {
+                break b;
+            }
+            if self.live.len() <= 1 {
+                return Err(StoreError::Full);
+            }
+            self.evict_tail();
+        };
+        let (seq, gap) = match self.live.back() {
+            Some(s) => (s.seq.checked_add(1).ok_or(StoreError::Full)?, s.used),
+            None => (1, 0),
+        };
+        let tail = self.live.front().map_or(seq, |s| s.seq);
+        let sid = self.store_id;
+        if !self.write_segment(block, sid, seq, tail, gap) {
+            // Whatever landed must not read as a segment, or its sequence
+            // would repeat when the next attempt reuses it.
+            let zeros = vec![0u8; self.header_len as usize];
+            if !(self.dev_write(block, 0, &zeros) && self.dev_sync()) {
+                self.fault = Some(Fault::Write);
+            }
+            self.retired.push(block);
+            return Err(StoreError::Write);
+        }
+        self.live.push_back(Seg {
+            block,
+            seq,
+            used: self.header_len + self.cp_padded(),
+            sealed: false,
+            recs: Vec::new(),
+        });
+        // The checkpoint just written carries the new tail.
+        self.pending_free.clear();
+        self.resumed = true;
+        self.last_cp_s = self.last_now_s;
+        Ok(())
+    }
+
+    /// A write or sync failed at the head's end. The record may have landed
+    /// in whole or part, so it is blanked: the next segment's gap names this
+    /// offset as the end of the head's records. If even that fails, the store
+    /// faults and recovery decides what is on the device.
+    fn seal_head(&mut self) -> bool {
+        let Some(h) = self.live.back_mut() else {
+            return false;
+        };
+        h.sealed = true;
+        let (b, used) = (h.block, h.used);
+        if !self.retired.contains(&b) {
+            self.retired.push(b);
+        }
+        let zeros = vec![0u8; self.cfg.prog_size as usize];
+        self.dev_write(b, used, &zeros) && self.dev_sync()
+    }
+
+    /// Writes a record at the head, in a fresh segment if it does not fit.
+    /// A failed write retires the head and is repeated once in a fresh
+    /// segment; a second failure faults the store. Returns the offset.
+    fn place(&mut self, p: Payload) -> Result<u32, StoreError> {
+        for attempt in 0..2 {
+            let cp_cost = self.cp_padded();
+            let (kind, need) = match &p {
+                Payload::Packet(b) => (
+                    KIND_PACKET,
+                    round_up((FRAME + b.len()) as u32, self.cfg.prog_size),
+                ),
+                Payload::Checkpoint(_) => (KIND_CHECKPOINT, cp_cost),
+            };
+            // After a start the first write is a resume checkpoint; the head
+            // must hold it and the record that follows.
+            let resume_first = !self.resumed && kind == KIND_PACKET;
+            let total = if resume_first { cp_cost + need } else { need };
+            let fits = self
+                .live
+                .back()
+                .is_some_and(|s| !s.sealed && s.used + total <= self.cfg.block_size);
+            if !fits {
+                match self.begin_segment() {
+                    Ok(()) => {}
+                    Err(StoreError::Full) => {
+                        self.fault = Some(Fault::Full);
+                        return Err(StoreError::Full);
+                    }
+                    Err(_) => {
+                        if self.fault.is_some() {
+                            return Err(StoreError::Write);
+                        }
+                        if attempt == 1 || self.usable_blocks() < self.reserve + 2 {
+                            self.fault = Some(Fault::Write);
+                            return Err(StoreError::Write);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let tail = self.live.front().map_or(0, |s| s.seq);
+            let mut done = true;
+            if !self.resumed && kind == KIND_PACKET {
+                let gap = self.live.back().map_or(0, |s| s.used);
+                let body = self.cp_body(tail, gap, None);
+                done = self.emit(KIND_CHECKPOINT, &body).is_some();
+                if done {
+                    self.resumed = true;
+                    self.last_cp_s = self.last_now_s;
+                }
+            }
+            let off = if !done {
+                None
+            } else {
+                match &p {
+                    Payload::Packet(b) => self.emit(KIND_PACKET, b),
+                    Payload::Checkpoint(over) => {
+                        let gap = if self.resumed {
+                            0
+                        } else {
+                            self.live.back().map_or(0, |s| s.used)
+                        };
+                        let body = self.cp_body(tail, gap, *over);
+                        let off = self.emit(KIND_CHECKPOINT, &body);
+                        if off.is_some() {
+                            self.resumed = true;
+                            self.last_cp_s = self.last_now_s;
+                        }
+                        off
+                    }
+                }
+            };
+            if let Some(off) = off {
+                return Ok(off);
+            }
+            if !self.seal_head() {
+                self.fault = Some(Fault::Write);
+                return Err(StoreError::Write);
+            }
+            if attempt == 1 || self.usable_blocks() < self.reserve + 2 {
+                self.fault = Some(Fault::Write);
+                return Err(StoreError::Write);
+            }
+        }
+        self.fault = Some(Fault::Write);
+        Err(StoreError::Write)
+    }
+
+    // -- helpers ------------------------------------------------------------
+
+    fn check_ready(&self) -> Result<(), StoreError> {
+        if self.fault.is_some() {
+            Err(StoreError::Stuck)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn chan(&self, slot: Slot) -> Option<&Chan> {
+        self.chans.iter().find(|c| c.slot == slot)
+    }
+
+    fn chan_mut(&mut self, slot: Slot) -> Result<&mut Chan, StoreError> {
+        self.chans
+            .iter_mut()
+            .find(|c| c.slot == slot)
+            .ok_or(StoreError::UnknownChannel)
+    }
+
+    fn live_ents(&self, slot: Slot) -> impl Iterator<Item = (&Seg, &Ent)> + '_ {
+        let epoch = self.chan(slot).map(|c| c.epoch);
+        self.live
+            .iter()
+            .flat_map(|s| s.recs.iter().map(move |e| (s, e)))
+            .filter(move |(_, e)| e.slot == slot && Some(e.epoch) == epoch)
+    }
+
+    fn carried(&self, slot: Slot, epoch: StoreEpoch) -> bool {
+        self.live
+            .iter()
+            .flat_map(|s| s.recs.iter())
+            .any(|e| e.slot == slot && e.epoch == epoch.0)
+    }
+
+    /// Writes a checkpoint for a provisioning change; undoes `undo` if the
+    /// write fails.
+    fn checkpoint_or_undo(&mut self, undo: impl FnOnce(&mut Self)) -> Result<(), StoreError> {
+        match self.place(Payload::Checkpoint(None)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                undo(self);
+                Err(e)
+            }
+        }
+    }
+
+    /// Reads and checks a packet record; on a damaged record, `Ok(None)`.
+    fn read_record(
+        &mut self,
+        block: u32,
+        seq: u32,
+        e: &Ent,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut buf = vec![0u8; e.len as usize];
+        for _ in 0..2 {
+            self.read_retry(block, e.off, &mut buf)?;
+            if let Some((Item::Packet(_), _)) = read_item(&buf, 0, self.store_id, seq) {
+                return Ok(Some(buf));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<D: Device> Store for FileStore<D> {
+    fn add_channel(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
+        self.check_ready()?;
+        if self.chan(slot).is_some() || self.chans.len() >= MAX_CHANNELS {
+            return Err(StoreError::ChannelLimit);
+        }
+        if self.carried(slot, epoch) {
+            return Err(StoreError::EpochInUse);
+        }
+        self.chans.push(Chan {
+            slot,
+            epoch: epoch.0,
+            newest: 0,
+            ceiling: 0,
+            full: false,
+            held: 0,
+            fp: 0,
+        });
+        self.checkpoint_or_undo(|s| {
+            s.chans.pop();
+        })
+    }
+
+    fn remove_channel(&mut self, slot: Slot) -> Result<(), StoreError> {
+        self.check_ready()?;
+        let at = self
+            .chans
+            .iter()
+            .position(|c| c.slot == slot)
+            .ok_or(StoreError::UnknownChannel)?;
+        let removed = self.chans.remove(at);
+        self.checkpoint_or_undo(|s| s.chans.insert(at, removed))
+    }
+
+    fn reset_epoch(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
+        self.check_ready()?;
+        let carried = self.carried(slot, epoch);
+        let at = self
+            .chans
+            .iter()
+            .position(|c| c.slot == slot)
+            .ok_or(StoreError::UnknownChannel)?;
+        if self.chans[at].epoch == epoch.0 || carried {
+            return Err(StoreError::EpochInUse);
+        }
+        let old = std::mem::replace(
+            &mut self.chans[at],
+            Chan {
+                slot,
+                epoch: epoch.0,
+                newest: 0,
+                ceiling: 0,
+                full: false,
+                held: 0,
+                fp: 0,
+            },
+        );
+        self.checkpoint_or_undo(|s| s.chans[at] = old)
+    }
+
+    fn epoch(&self, slot: Slot) -> Option<StoreEpoch> {
+        self.chan(slot).map(|c| StoreEpoch(c.epoch))
+    }
+
+    fn contains(&mut self, slot: Slot, hash: &PacketHash) -> Result<bool, StoreError> {
+        self.check_ready()?;
+        self.chan_mut(slot)?;
+        // The index holds full hashes, so no read is needed.
+        Ok(self.live_ents(slot).any(|(_, e)| e.hash == *hash))
+    }
+
+    fn append(
+        &mut self,
+        slot: Slot,
+        hash: PacketHash,
+        payload: &[u8],
+        path: &Path,
+        now: Millis,
+    ) -> Result<u32, StoreError> {
+        self.check_ready()?;
+        let epoch = self.chan_mut(slot)?.epoch;
+        if payload.len() > MAX_PAYLOAD {
+            return Err(StoreError::TooLong);
+        }
+        if self.live_ents(slot).any(|(_, e)| e.hash == hash) {
+            return Err(StoreError::Duplicate);
+        }
+        let index = self
+            .chan(slot)
+            .and_then(|c| c.newest.checked_add(1))
+            .ok_or(StoreError::IndexExhausted)?;
+        let now_s = u32::try_from(now / 1000).unwrap_or(u32::MAX);
+        self.last_now_s = self.last_now_s.max(now_s);
+        if self.last_now_s >= self.last_cp_s.saturating_add(CHECKPOINT_SECS) {
+            self.place(Payload::Checkpoint(None))?;
+        }
+        let mut body = Vec::with_capacity(PACKET_FIXED + path.bytes().len() + payload.len());
+        body.push(slot);
+        body.extend_from_slice(&epoch.to_le_bytes());
+        body.extend_from_slice(&index.to_le_bytes());
+        body.extend_from_slice(&now_s.to_le_bytes());
+        body.extend_from_slice(&hash.0);
+        body.push(path.path_len_byte());
+        body.extend_from_slice(path.bytes());
+        body.extend_from_slice(payload);
+        if FRAME + body.len() > MAX_APPEND as usize {
+            return Err(StoreError::TooLong);
+        }
+        let off = self.place(Payload::Packet(&body))?;
+        if let Some(head) = self.live.back_mut() {
+            head.recs.push(Ent {
+                slot,
+                epoch,
+                index,
+                arrival_s: now_s,
+                hash,
+                off,
+                len: (FRAME + body.len()) as u32,
+            });
+        }
+        let c = self.chan_mut(slot)?;
+        c.newest = index;
+        c.held += 1;
+        c.fp ^= hash_word(&hash);
+        Ok(index)
+    }
+
+    fn get_by_prefix(
+        &mut self,
+        slot: Slot,
+        prefix: &Prefix,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, StoreError> {
+        self.check_ready()?;
+        self.chan_mut(slot)?;
+        let found = self
+            .live_ents(slot)
+            .find(|(_, e)| e.hash.prefix() == *prefix)
+            .map(|(s, e)| (s.block, s.seq, *e));
+        let Some((block, seq, e)) = found else {
+            return Ok(None);
+        };
+        let rec = match self.read_record(block, seq, &e) {
+            Ok(r) => r,
+            Err(err) => {
+                self.fault = Some(Fault::Read);
+                return Err(err);
+            }
+        };
+        let Some(rec) = rec else {
+            // Damaged after a retried read. In the tail segment the record
+            // is about to be evicted anyway.
+            if self.live.len() > 1 && self.live.front().is_some_and(|s| s.seq == seq) {
+                self.evict_tail();
+                return Ok(None);
+            }
+            self.fault = Some(Fault::Corrupt);
+            return Err(StoreError::Corrupt);
+        };
+        let body = &rec[3..rec.len() - 4];
+        let path_len = body[19];
+        let p = (path_len & 63) as usize * ((path_len >> 6) as usize + 1);
+        let payload = &body[PACKET_FIXED + p..];
+        let Some(out) = buf.get_mut(..payload.len()) else {
+            return Err(StoreError::TooLong);
+        };
+        out.copy_from_slice(payload);
+        Ok(Some(payload.len()))
+    }
+
+    fn list_since(
+        &mut self,
+        slot: Slot,
+        since: u32,
+        max: u8,
+    ) -> Result<(Vec<(u32, Prefix)>, bool), StoreError> {
+        self.check_ready()?;
+        self.chan_mut(slot)?;
+        let max = max.min(MAX_LIST) as usize;
+        let mut it = self.live_ents(slot).filter(|(_, e)| e.index > since);
+        let out: Vec<(u32, Prefix)> = it
+            .by_ref()
+            .take(max)
+            .map(|(_, e)| (e.index, e.hash.prefix()))
+            .collect();
+        let more = it.next().is_some();
+        Ok((out, more))
+    }
+
+    fn newest_index(&self, slot: Slot) -> u32 {
+        self.chan(slot).map_or(0, |c| c.newest)
+    }
+
+    fn held(&self, slot: Slot) -> u32 {
+        self.chan(slot).map_or(0, |c| c.held)
+    }
+
+    fn oldest_arrival(&self, slot: Slot) -> Option<Millis> {
+        self.live_ents(slot)
+            .next()
+            .map(|(_, e)| e.arrival_s as Millis * 1000)
+    }
+
+    fn fingerprint(&self, slot: Slot) -> u32 {
+        self.chan(slot).map_or(0, |c| c.fp)
+    }
+
+    fn is_full(&self, slot: Slot) -> bool {
+        self.chan(slot).is_some_and(|c| c.full)
+    }
+
+    fn usage_permille(&self) -> u16 {
+        let dead = self
+            .retired
+            .iter()
+            .filter(|b| !self.live.iter().any(|s| s.block == **b))
+            .count() as u64;
+        let used = self.live.len() as u64 + dead;
+        (used * 1000 / self.cfg.block_count as u64).min(1000) as u16
+    }
+
+    fn drain_evictions(&mut self) -> Vec<Dropped> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    fn send_ceiling(&self, slot: Slot) -> u32 {
+        self.chan(slot).map_or(0, |c| c.ceiling)
+    }
+
+    fn raise_send_ceiling(&mut self, slot: Slot) -> Result<u32, StoreError> {
+        self.check_ready()?;
+        let new = self
+            .chan_mut(slot)?
+            .ceiling
+            .checked_add(SEND_RESERVE)
+            .ok_or(StoreError::CounterExhausted)?;
+        // Two checkpoints carrying the new ceiling, one after the other; it
+        // is used only once both are durable.
+        self.place(Payload::Checkpoint(Some((slot, new))))?;
+        self.place(Payload::Checkpoint(Some((slot, new))))?;
+        self.chan_mut(slot)?.ceiling = new;
+        Ok(new)
+    }
+
+    fn fault(&self) -> Option<Fault> {
+        self.fault
+    }
+
+    fn recover(&mut self) -> Result<Recovery, StoreError> {
+        if self.fault.is_none() {
+            return Ok(Recovery::Intact);
+        }
+        let rec = self.reload().inspect_err(|e| {
+            self.fault = Some(match e {
+                StoreError::Read => Fault::Read,
+                _ => Fault::Write,
+            });
+        })?;
+        self.fault = None;
+        Ok(rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_matches_zlib() {
+        assert_eq!(crc32(&[b"123456789"]), 0xCBF4_3926);
+        assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn geometry_is_validated() {
+        let ok = Config {
+            block_size: 4096,
+            block_count: 8,
+            prog_size: 64,
+        };
+        assert!(ok.validate().is_ok());
+        assert!(
+            Config {
+                block_size: 3000,
+                ..ok
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                block_size: 2048,
+                ..ok
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                prog_size: 4096,
+                ..ok
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                prog_size: 48,
+                ..ok
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Config {
+                block_count: 4,
+                ..ok
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
