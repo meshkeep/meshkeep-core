@@ -1798,4 +1798,29 @@ mod view_feed {
         feed(&mut v, &h.restart(&[]));
         assert_eq!(shown(&v), Some(OutboxState::Discarded));
     }
+
+    #[test]
+    fn evicted_everywhere_is_shown_expired() {
+        let (mut h, mut d1, mut d2, id) = stored_at_both();
+        let mut v = ChannelView::new();
+        v.insert_own(&id, h.wall(), "hello", h.wall());
+        v.set_state(&id, Some(OutboxState::Stored(2)));
+        h.advance(3 * 60 * MIN);
+        d1.oldest_age = 6;
+        let out = h.heard(&d1.announce_via(&empty_path(), &empty_path(), &[]));
+        d1.held.clear();
+        let st = d1.answer(&out, StatusCode::Done).unwrap();
+        feed(&mut v, &h.heard(&st));
+        d2.oldest_age = 6;
+        let out = h.heard(&d2.announce_via(&empty_path(), &empty_path(), &[]));
+        let st = d2.answer(&out, StatusCode::Done).unwrap();
+        feed(&mut v, &h.heard(&st));
+        assert_eq!(shown(&v), Some(OutboxState::Stored(1)));
+        h.advance(h.timers.check_max);
+        let out = h.heard(&d2.announce_via(&empty_path(), &empty_path(), &[]));
+        d2.held.clear();
+        let st = d2.answer(&out, StatusCode::Done).unwrap();
+        feed(&mut v, &h.heard(&st));
+        assert_eq!(shown(&v), Some(OutboxState::Retired { expired: true }));
+    }
 }

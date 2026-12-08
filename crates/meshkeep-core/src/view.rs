@@ -14,7 +14,8 @@
 //! Memory. The view keeps at most [`MAX_SLOTS`] sequences. Past that it drops
 //! the oldest by first receipt, never a message still live in the outbox,
 //! raises the stream's floor so no false gap appears below it, and shows
-//! "earlier messages on the depot".
+//! "earlier messages on the depot", which then stays on. A missing
+//! sequence dropped this way is kept as one "messages missing" marker.
 //!
 //! Ordering. Each stream is shown in sequence order from 0, a missing
 //! sequence as a gap marker. Across streams an item sorts by its sender
@@ -55,6 +56,7 @@ const GAP_WINDOW: u32 = 32;
 
 /// Sequences held per channel.
 pub const MAX_SLOTS: usize = 1024;
+const _: () = assert!(crate::outbox::MAX_MESSAGES < MAX_SLOTS);
 
 /// A stream: sender prefix and epoch.
 pub type StreamKey = ([u8; 4], u16);
@@ -146,6 +148,8 @@ struct Stream {
     expired_through: Option<u32>,
     /// Sequences below this were dropped to bound memory: not gaps.
     floor: u32,
+    /// A gap fell below the floor: shown as one summary marker.
+    lost_missing: bool,
 }
 
 /// The view of one channel.
@@ -261,6 +265,10 @@ impl ChannelView {
             let mut local: Vec<(Option<u32>, u32, ViewItem)> = Vec::new();
             let mut prev: Option<u32> = None;
             let mut next = s.floor;
+            if s.lost_missing {
+                let seen = s.slots.values().next().map_or(0, |x| x.seen);
+                local.push((None, seen, ViewItem::UnknownMissing { stream }));
+            }
             let highest = s.slots.keys().next_back().copied().unwrap_or(0);
             for (&seq, slot) in &s.slots {
                 if seq > next {
@@ -420,26 +428,34 @@ impl ChannelView {
         if total <= limit {
             return;
         }
-        let mut order: Vec<(u32, StreamKey, u32)> = self
-            .streams
-            .iter()
-            .flat_map(|(&k, s)| {
-                s.slots
-                    .iter()
-                    .filter(|(_, slot)| !slot.live())
-                    .map(move |(&seq, slot)| (slot.seen, k, seq))
-            })
-            .collect();
-        order.sort();
-        for (_, key, seq) in order.into_iter().take(total - limit) {
+        // Drop from the lowest sequence of a stream, so the floor stays below
+        // everything kept. The stream whose lowest slot is oldest goes first.
+        let mut over = total - limit;
+        while over > 0 {
+            let victim = self
+                .streams
+                .iter()
+                .filter_map(|(&k, s)| {
+                    let (&seq, slot) = s.slots.iter().next()?;
+                    (!slot.live()).then_some((slot.seen, k, seq))
+                })
+                .min();
+            let Some((_, key, seq)) = victim else { break };
             if let Some(s) = self.streams.get_mut(&key) {
+                // A missing sequence dropped with its neighbours is kept as
+                // one "messages missing" marker, never hidden.
+                let span = u64::from(seq) - u64::from(s.floor) + 1;
+                if (s.slots.range(s.floor..=seq).count() as u64) < span {
+                    s.lost_missing = true;
+                }
                 s.slots.remove(&seq);
-                s.floor = s.floor.max(seq.saturating_add(1));
+                s.floor = seq.saturating_add(1);
                 self.trimmed = true;
             }
+            over -= 1;
         }
         self.streams
-            .retain(|_, s| !s.slots.is_empty() || s.expired_through.is_some());
+            .retain(|_, s| !s.slots.is_empty() || s.expired_through.is_some() || s.lost_missing);
     }
 }
 
@@ -787,5 +803,29 @@ mod tests {
         // A late copy of a dropped sequence is ignored.
         v.insert_record(&text(A, 0, 100, 0, "m"), 999);
         assert_eq!(v.items().len(), items.len());
+    }
+
+    #[test]
+    fn trimming_keeps_late_arrivals_and_gaps_visible() {
+        let mut v = ChannelView::with_limit(3);
+        for q in [5u32, 2, 3, 4] {
+            v.insert_record(&text(A, q, 100, q as u8, "m"), 100 + q);
+        }
+        // Lowest (2) dropped; the gap below it is summarised, not hidden.
+        let items = v.items();
+        assert!(items.contains(&ViewItem::UnknownMissing { stream: (A, 7) }));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|i| matches!(i, ViewItem::Message { .. }))
+                .count(),
+            3
+        );
+        // 3, 4 and 5 are kept, so a late arrival above the floor still lands.
+        v.insert_record(&text(B, 0, 100, 9, "o"), 50);
+        assert!(
+            v.items()
+                .contains(&ViewItem::UnknownMissing { stream: (A, 7) })
+        );
     }
 }
