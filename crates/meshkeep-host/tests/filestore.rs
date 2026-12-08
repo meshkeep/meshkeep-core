@@ -813,3 +813,177 @@ fn another_geometry_is_a_new_log() {
     assert!(matches!(rec, Recovery::NewLog(_)));
     assert_eq!(s.epoch(A), None);
 }
+
+// -- failed syncs and writes, hostile files -------------------------------------
+
+/// Appends 60 packets, with the device failing from the `skip`-th sync (or
+/// write) onwards for `n` operations. Returns the acknowledged packets and
+/// the store.
+fn run_with_failures(syncs: bool, skip: u32, n: u32) -> (MemStore, Vec<u16>) {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    if syncs {
+        s.fail_syncs_after(skip, n);
+    } else {
+        s.fail_writes_after(skip, n);
+    }
+    let mut acked = Vec::new();
+    for k in 1..=60u16 {
+        match put(&mut s, A, k, 100) {
+            Ok(_) => acked.push(k),
+            Err(_) => {
+                // The caller retries a faulted store every so often.
+                assert_eq!(s.recover(), Ok(Recovery::Intact));
+            }
+        }
+        if s.fault().is_some() {
+            assert_eq!(s.recover(), Ok(Recovery::Intact));
+        }
+    }
+    (s, acked)
+}
+
+fn check_restart_keeps(s: MemStore, acked: &[u16], at: &str) {
+    let (mut r, rec) = reopen(s);
+    assert_eq!(rec, Recovery::Intact, "{at}");
+    assert_eq!(r.epoch(A), Some(StoreEpoch(1)), "{at}");
+    let held = listed(&mut r, A);
+    let want: Vec<Prefix> = acked.iter().map(|&k| pref(k)).collect();
+    // Every acknowledged packet is held; a packet whose write was reported
+    // failed may also be (it landed), but nothing else.
+    for w in &want {
+        assert!(held.iter().any(|e| e.1 == *w), "{at}: lost {w:?}");
+    }
+    assert!(held.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{at}");
+    assert!(held.len() <= 60, "{at}");
+}
+
+#[test]
+fn a_failed_sync_leaves_the_store_recoverable() {
+    for k in 0..70 {
+        let (s, acked) = run_with_failures(true, k, 1);
+        check_restart_keeps(s, &acked, &format!("sync {k}"));
+        let (s, acked) = run_with_failures(true, k, 2);
+        check_restart_keeps(s, &acked, &format!("syncs {k}+2"));
+    }
+}
+
+#[test]
+fn a_failed_write_never_repeats_a_sequence_number() {
+    for k in 0..90 {
+        let (s, acked) = run_with_failures(false, k, 1);
+        check_restart_keeps(s, &acked, &format!("write {k}"));
+        let (s, acked) = run_with_failures(false, k, 2);
+        check_restart_keeps(s, &acked, &format!("writes {k}+2"));
+    }
+}
+
+fn headers_of(img: &[u8]) -> Vec<u32> {
+    (0..CFG.block_count as usize)
+        .filter(|b| &img[b * 4096..b * 4096 + 4] == b"MKST")
+        .map(|b| u32::from_le_bytes(img[b * 4096 + 12..b * 4096 + 16].try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn no_sequence_number_is_on_the_device_twice() {
+    for k in 0..90 {
+        let (s, _) = run_with_failures(false, k, 1);
+        let mut seqs = headers_of(&s.into_device().data);
+        seqs.sort_unstable();
+        let n = seqs.len();
+        seqs.dedup();
+        assert_eq!(seqs.len(), n, "write {k}");
+    }
+}
+
+/// A tiny deterministic generator for the fuzz seeds below.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+}
+
+fn open_never_panics(img: Vec<u8>) {
+    let r = FileStore::open_device(MemDevice::from_image(img), CFG, ids());
+    if let Ok((mut s, _)) = r {
+        // And the opened store is usable.
+        let _ = s.add_channel(A, StoreEpoch(0x77));
+        let _ = put(&mut s, A, 1, 10);
+        let _ = listed(&mut s, A);
+    }
+}
+
+#[test]
+fn opening_any_file_content_never_panics() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.add_channel(B, StoreEpoch(2)).unwrap();
+    for n in 1..=45u16 {
+        put(&mut s, if n % 2 == 0 { A } else { B }, n, 100).unwrap();
+    }
+    let good = s.into_device().data;
+    let mut rng = Lcg(0x4d4b_0001);
+    // Random bytes, zeros and ones.
+    open_never_panics(vec![0; LEN]);
+    open_never_panics(vec![0xFF; LEN]);
+    for _ in 0..40 {
+        open_never_panics((0..LEN).map(|_| rng.next() as u8).collect());
+    }
+    // A valid store with a few random bytes changed.
+    for _ in 0..400 {
+        let mut img = good.clone();
+        for _ in 0..1 + rng.next() % 6 {
+            let at = rng.next() as usize % LEN;
+            img[at] = rng.next() as u8;
+        }
+        open_never_panics(img);
+    }
+    // Every block header with a hostile sequence, tail or length, and a
+    // matching CRC where the CRC is the only check in the way.
+    let hostile = [0u32, 1, 0x7FFF_FFFF, 0xFFFF_FFFE, 0xFFFF_FFFF];
+    for b in 0..CFG.block_count as usize {
+        for &seq in &hostile {
+            let mut img = good.clone();
+            let h = &mut img[b * 4096..b * 4096 + 20];
+            h[12..16].copy_from_slice(&seq.to_le_bytes());
+            let crc = crc32_ieee(&h[..16]);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+            open_never_panics(img);
+        }
+    }
+    // A header at the top of the sequence range on an otherwise empty file.
+    let mut img = vec![0u8; LEN];
+    let mut h = Vec::new();
+    h.extend_from_slice(b"MKST");
+    h.extend_from_slice(&[1, 12, 8, 0]);
+    h.extend_from_slice(&7u32.to_le_bytes());
+    h.extend_from_slice(&u32::MAX.to_le_bytes());
+    let crc = crc32_ieee(&h);
+    h.extend_from_slice(&crc.to_le_bytes());
+    img[..20].copy_from_slice(&h);
+    let (s, rec) = FileStore::open_device(MemDevice::from_image(img), CFG, ids()).unwrap();
+    assert!(matches!(rec, Recovery::NewLog(_)));
+    assert_eq!(s.fault(), None);
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}

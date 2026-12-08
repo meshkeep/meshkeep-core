@@ -432,6 +432,9 @@ pub struct FileStore<D: Device = FileDevice> {
     fail_writes_next: u32,
     fail_reads_all: bool,
     fail_reads_next: u32,
+    fail_syncs_next: u32,
+    fail_writes_skip: u32,
+    fail_syncs_skip: u32,
 }
 
 impl FileStore<FileDevice> {
@@ -479,6 +482,9 @@ impl<D: Device> FileStore<D> {
             fail_writes_next: 0,
             fail_reads_all: false,
             fail_reads_next: 0,
+            fail_syncs_next: 0,
+            fail_writes_skip: 0,
+            fail_syncs_skip: 0,
         };
         let rec = s.reload()?;
         Ok((s, rec))
@@ -503,6 +509,23 @@ impl<D: Device> FileStore<D> {
 
     /// The next `n` device writes fail.
     pub fn fail_next_writes(&mut self, n: u32) {
+        self.fail_writes_next = n;
+    }
+
+    /// The next `n` syncs fail after their data was written.
+    pub fn fail_next_syncs(&mut self, n: u32) {
+        self.fail_syncs_next = n;
+    }
+
+    /// After `skip` more syncs, the next `n` fail.
+    pub fn fail_syncs_after(&mut self, skip: u32, n: u32) {
+        self.fail_syncs_skip = skip;
+        self.fail_syncs_next = n;
+    }
+
+    /// After `skip` more device writes, the next `n` fail.
+    pub fn fail_writes_after(&mut self, skip: u32, n: u32) {
+        self.fail_writes_skip = skip;
         self.fail_writes_next = n;
     }
 
@@ -540,7 +563,9 @@ impl<D: Device> FileStore<D> {
         if self.fail_writes_all {
             return false;
         }
-        if self.fail_writes_next > 0 {
+        if self.fail_writes_skip > 0 {
+            self.fail_writes_skip -= 1;
+        } else if self.fail_writes_next > 0 {
             self.fail_writes_next -= 1;
             return false;
         }
@@ -549,6 +574,12 @@ impl<D: Device> FileStore<D> {
     }
 
     fn dev_sync(&mut self) -> bool {
+        if self.fail_syncs_skip > 0 {
+            self.fail_syncs_skip -= 1;
+        } else if self.fail_syncs_next > 0 {
+            self.fail_syncs_next -= 1;
+            return false;
+        }
         self.dev.sync().is_ok()
     }
 
@@ -699,7 +730,11 @@ impl<D: Device> FileStore<D> {
             self.read_retry(b, 0, &mut hb)?;
             if let Some((sid, seq)) = self.parse_header(&hb) {
                 headers.push((seq, b, sid));
-                max_seq = max_seq.max(seq);
+                // A sequence at the top of the range cannot be followed; it
+                // is not counted, so a new log still gets a valid sequence.
+                if seq != u32::MAX {
+                    max_seq = max_seq.max(seq);
+                }
             }
         }
         headers.sort_unstable_by_key(|h| std::cmp::Reverse(h.0));
@@ -865,7 +900,7 @@ impl<D: Device> FileStore<D> {
     /// no channels.
     fn create_log(&mut self, max_seq: u32) -> Result<(), StoreError> {
         let sid = (self.ids)();
-        let seq = max_seq + 1;
+        let seq = max_seq.checked_add(1).ok_or(StoreError::Geometry)?;
         self.store_id = sid;
         self.chans.clear();
         self.live.clear();
@@ -989,7 +1024,7 @@ impl<D: Device> FileStore<D> {
                 .iter_mut()
                 .find(|c| c.slot == e.slot && c.epoch == e.epoch)
             {
-                c.held -= 1;
+                c.held = c.held.saturating_sub(1);
                 c.fp ^= hash_word(&e.hash);
                 self.dropped.push(Dropped {
                     slot: e.slot,
@@ -1018,10 +1053,19 @@ impl<D: Device> FileStore<D> {
             }
             self.evict_tail();
         };
-        let (seq, gap) = self.live.back().map_or((1, 0), |s| (s.seq + 1, s.used));
+        let (seq, gap) = match self.live.back() {
+            Some(s) => (s.seq.checked_add(1).ok_or(StoreError::Full)?, s.used),
+            None => (1, 0),
+        };
         let tail = self.live.front().map_or(seq, |s| s.seq);
         let sid = self.store_id;
         if !self.write_segment(block, sid, seq, tail, gap) {
+            // Whatever landed must not read as a segment, or its sequence
+            // would repeat when the next attempt reuses it.
+            let zeros = vec![0u8; self.header_len as usize];
+            if !(self.dev_write(block, 0, &zeros) && self.dev_sync()) {
+                self.fault = Some(Fault::Write);
+            }
             self.retired.push(block);
             return Err(StoreError::Write);
         }
@@ -1039,14 +1083,21 @@ impl<D: Device> FileStore<D> {
         Ok(())
     }
 
-    fn seal_head(&mut self) {
-        if let Some(h) = self.live.back_mut() {
-            h.sealed = true;
-            let b = h.block;
-            if !self.retired.contains(&b) {
-                self.retired.push(b);
-            }
+    /// A write or sync failed at the head's end. The record may have landed
+    /// in whole or part, so it is blanked: the next segment's gap names this
+    /// offset as the end of the head's records. If even that fails, the store
+    /// faults and recovery decides what is on the device.
+    fn seal_head(&mut self) -> bool {
+        let Some(h) = self.live.back_mut() else {
+            return false;
+        };
+        h.sealed = true;
+        let (b, used) = (h.block, h.used);
+        if !self.retired.contains(&b) {
+            self.retired.push(b);
         }
+        let zeros = vec![0u8; self.cfg.prog_size as usize];
+        self.dev_write(b, used, &zeros) && self.dev_sync()
     }
 
     /// Writes a record at the head, in a fresh segment if it does not fit.
@@ -1078,6 +1129,9 @@ impl<D: Device> FileStore<D> {
                         return Err(StoreError::Full);
                     }
                     Err(_) => {
+                        if self.fault.is_some() {
+                            return Err(StoreError::Write);
+                        }
                         if attempt == 1 || self.usable_blocks() < self.reserve + 2 {
                             self.fault = Some(Fault::Write);
                             return Err(StoreError::Write);
@@ -1121,7 +1175,10 @@ impl<D: Device> FileStore<D> {
             if let Some(off) = off {
                 return Ok(off);
             }
-            self.seal_head();
+            if !self.seal_head() {
+                self.fault = Some(Fault::Write);
+                return Err(StoreError::Write);
+            }
             if attempt == 1 || self.usable_blocks() < self.reserve + 2 {
                 self.fault = Some(Fault::Write);
                 return Err(StoreError::Write);
