@@ -7,12 +7,12 @@ repository.workspace = true
 description = "Meshkeep host depot: file-backed storage and a depot on a stock companion"
 
 [dependencies]
-meshkeep-core = { path = "../meshkeep-core", features = ["std"] }
+meshkeep-core = { path = "../meshkeep-core", features = ["std", "raptorq"] }
 meshkeep-companion = { path = "../meshkeep-companion" }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 tokio-serial = "5.4"
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
 heapless = { version = "0.8", default-features = false }
