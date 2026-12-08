@@ -76,16 +76,24 @@ fn payload(seq: u32) -> heapless::Vec<u8, 184> {
     message::attempt(&keys(), &rec, 0).unwrap().0
 }
 
-fn prefix_of(p: &[u8]) -> Prefix {
-    packet_hash(PT_GRP_DATA, p).prefix()
+/// The canonical form of a payload: what a depot stores and serves.
+fn canonical(p: &[u8]) -> heapless::Vec<u8, 184> {
+    let mut c: heapless::Vec<u8, 184> = p.iter().copied().collect();
+    canonicalize(&mut c);
+    c
 }
 
+fn prefix_of(p: &[u8]) -> Prefix {
+    content_hash(p).prefix()
+}
+
+/// The member's own flood of a payload, with its real outer MAC.
 fn flood(p: &[u8]) -> RawPacket {
     RawPacket {
         route: Route::Flood,
         payload_type: PT_GRP_DATA,
         path: Path::from_wire(0x40, &[]).unwrap(),
-        payload: p.iter().copied().collect(),
+        payload: channel::restore_mac(&keys(), p).unwrap(),
     }
 }
 
@@ -217,9 +225,10 @@ impl Depot {
         keys().link(self.id)
     }
 
+    /// Stores packets as a depot does, in canonical form.
     fn fill(&mut self, from: u32, to: u32) {
         for s in from..to {
-            self.store.push(payload(s));
+            self.store.push(canonical(&payload(s)));
         }
     }
 
@@ -817,12 +826,57 @@ fn gets_are_cancelled_when_the_packet_is_overheard() {
 }
 
 #[test]
+fn a_flood_copy_with_forged_mac_bytes_is_not_taken_and_the_get_recovers_it() {
+    let (mut h, d, at) = two_lacking();
+    h.now = at + S;
+    // An outsider's copy of packet 10 with other MAC bytes: refused on its
+    // MAC, so it is still lacking and is fetched from the depot.
+    let mut forged = flood(&d.store[10]);
+    forged.payload[1] ^= 0x5a;
+    h.heard(&forged);
+    assert_eq!(h.ms.lacking().count(), 2);
+    let (out, _) = h.next_request(&d);
+    let all = converse(&mut h, &d, out);
+    let mut got = delivered(&all);
+    got.sort_by_key(|p| p.0);
+    let mut want = vec![prefix_of(&d.store[10]), prefix_of(&d.store[11])];
+    want.sort_by_key(|p| p.0);
+    assert_eq!(got, want);
+    // The replays carried the canonical form: members decrypt and can
+    // rebuild the genuine packet.
+    for o in &all {
+        if let SyncOutput::Deliver { payload } = o {
+            assert_eq!(&payload[1..3], &[0, 0]);
+            let rec = channel::open(&keys(), payload).unwrap();
+            assert!(record::open(&keys(), &rec).is_ok());
+            assert!(channel::restore_mac(&keys(), payload).is_ok());
+        }
+    }
+    // The genuine flood heard afterwards is held already: nothing lacking.
+    h.heard(&flood(&d.store[10]));
+    assert_eq!(h.ms.lacking().count(), 0);
+}
+
+#[test]
+fn a_genuine_flood_names_the_prefix_a_depot_announces() {
+    let (mut h, d, at) = two_lacking();
+    h.now = at + S;
+    // The member hears the sender's own flood, real MAC and all; the depot
+    // announced the canonical form's prefix. They are one packet.
+    let genuine = flood(&d.store[11]);
+    assert_ne!(&genuine.payload[1..3], &[0, 0]);
+    h.heard(&genuine);
+    assert_eq!(h.ms.lacking().count(), 1);
+    assert!(h.ms.lacking().all(|p| p == prefix_of(&d.store[10])));
+}
+
+#[test]
 fn an_attempt_of_a_held_packet_is_not_lacking() {
     let (mut h, mut d) = synced(3);
     let held = d.store[1].clone();
     let rec = channel::open(&keys(), &held).unwrap();
     let (resend, _) = message::attempt(&keys(), &rec, 4).unwrap();
-    d.store.push(resend);
+    d.store.push(canonical(&resend));
     let out = h.heard(&d.announce_raw(E1, 50, 6000, 3, &[prefix_of(&d.store[3])]));
     assert!(
         out.iter()
@@ -858,7 +912,7 @@ fn packet_held_from_the_host_cancels_a_get() {
     let (mut h, d, _) = two_lacking();
     for p in &d.store[10..12] {
         h.input(SyncInput::PacketHeld {
-            hash: packet_hash(PT_GRP_DATA, p),
+            hash: content_hash(p),
         });
     }
     assert_eq!(h.ms.state(), SyncState::Idle);

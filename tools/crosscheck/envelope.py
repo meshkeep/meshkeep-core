@@ -39,6 +39,14 @@ EXPECTED = {
 }
 EXPECTED_LENGTH = {"record_24": 51, "record_125": 147}
 
+# Packet identity of record_24 (wire format section 4): the MeshCore packet
+# hash of the payload as sent, the content hash of its canonical form (MAC
+# field zeroed), and the MeshCore hash of a copy whose MAC bytes are ff ff,
+# which has the same content hash.
+EXPECTED_PACKET_HASH_24 = "61bd187dddc35c0b"
+EXPECTED_CONTENT_HASH_24 = "983fff48305eb807"
+EXPECTED_VARIANT_HASH_24 = "284def76ef8b35b1"
+
 
 def hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
     return hmac.new(salt, ikm, hashlib.sha256).digest()
@@ -61,6 +69,16 @@ def derive(secret: bytes) -> dict:
         "channel_hash": hashlib.sha256(secret).digest()[0],
         "depot": hkdf_expand(prk, b"meshkeep depot", 32),
     }
+
+
+def packet_hash(payload: bytes) -> bytes:
+    """MeshCore's packet hash of a GRP_DATA payload: SHA-256(0x06 || payload)."""
+    return hashlib.sha256(bytes([0x06]) + payload).digest()[:8]
+
+
+def canonical(payload: bytes) -> bytes:
+    """The payload with its 2-byte MAC field zeroed."""
+    return payload[:1] + bytes(2) + payload[3:]
 
 
 def aes_ecb(key: bytes, data: bytes) -> bytes:
@@ -95,4 +113,16 @@ if __name__ == "__main__":
         assert payload.hex() == EXPECTED[name], name
         assert len(payload) == EXPECTED_LENGTH[name], name
         print(f"{name} = {payload.hex()}")
+
+    p24 = seal(SECRET, CASES["record_24"])
+    variant = p24[:1] + bytes([0xFF, 0xFF]) + p24[3:]
+    content = packet_hash(canonical(p24))
+    assert packet_hash(p24).hex() == EXPECTED_PACKET_HASH_24
+    assert content.hex() == EXPECTED_CONTENT_HASH_24
+    assert packet_hash(variant).hex() == EXPECTED_VARIANT_HASH_24
+    assert packet_hash(canonical(variant)) == content
+    assert content != packet_hash(p24)
+    print(f"record_24_packet_hash = {packet_hash(p24).hex()}")
+    print(f"record_24_content_hash = {content.hex()}")
+    print(f"record_24_variant_hash = {packet_hash(variant).hex()}")
     print("ok")

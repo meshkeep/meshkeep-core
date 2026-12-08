@@ -141,7 +141,7 @@ if __name__ == "__main__":
     _, list_packet = seal(secret, depot, epoch, 4, 7, 0, list_body)
 
     replay_block, replay_packet = seal(
-        secret, depot, epoch, 5, 7, 5, bytes(range(147)), with_mac=False
+        secret, depot, epoch, 5, 7, 5, bytes(3) + bytes(range(3, 147)), with_mac=False
     )
 
     # Pin the values the Rust tests assert.

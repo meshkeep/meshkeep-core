@@ -1,7 +1,7 @@
 //! Request bodies (wire format section 5, "Request (link kind 2)").
 //!
 //! A member asks a depot for a page of its arrival list, the packets behind
-//! some prefixes, whether it holds some packet hashes, more symbols of a push
+//! some prefixes, whether it holds some content hashes, more symbols of a push
 //! batch, or an area push. The clear header carries the depot, the epoch the
 //! member believes current and a fresh random tag; the body carries the
 //! largest depot time the member has learned, the reply path, and the op.
@@ -28,7 +28,7 @@ pub const SINCE_ALIGN: u32 = 16;
 /// Most prefixes a get asks for.
 pub const MAX_GET_PREFIXES: usize = 16;
 
-/// Most packet hashes a check asks about.
+/// Most content hashes a check asks about.
 pub const MAX_CHECK_HASHES: usize = 8;
 
 /// Most entries a list asks for.
@@ -62,7 +62,7 @@ pub enum Op {
     Get {
         prefixes: Vec<Prefix, MAX_GET_PREFIXES>,
     },
-    /// Whether up to 8 packet hashes are held.
+    /// Whether up to 8 content hashes are held.
     Check {
         hashes: Vec<PacketHash, MAX_CHECK_HASHES>,
     },

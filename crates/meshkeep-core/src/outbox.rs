@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use rand_core::RngCore;
 
 use crate::error::Error;
-use crate::identity::{packet_hash, transport_code};
+use crate::identity::{content_hash, transport_code};
 use crate::keys::MemberKeys;
 use crate::link::request::{MAX_CHECK_HASHES, MAX_REPLY_PATH};
 use crate::link::{self, Announce, LinkKind, Op, Request, Status, StatusCode};
@@ -260,7 +260,8 @@ struct Resend {
 struct Piece {
     /// The record with attempt 0.
     record: heapless::Vec<u8, 125>,
-    /// Hash of each attempt value already sent: `hashes[a]` for attempt a.
+    /// Content hash of each attempt value already sent: `hashes[a]` for
+    /// attempt a.
     hashes: heapless::Vec<PacketHash, 16>,
     custody: heapless::Vec<Custody, MAX_PINNED>,
     /// Marked evicted by a recorded depot: never resent or re-supplied.
@@ -754,8 +755,11 @@ impl Outbox {
         }
     }
 
+    /// The sent echo and "confirmed sent" match by content hash: a copy
+    /// with other MAC bytes can only follow the sender's own transmission,
+    /// so it counts the same (state machines, "Sent means transmitted").
     fn on_grp_data(&mut self, now: Millis, raw: &RawPacket, out: &mut Vec<OutboxOutput>) {
-        let hash = packet_hash(PT_GRP_DATA, &raw.payload);
+        let hash = content_hash(&raw.payload);
         let flood = matches!(raw.route, Route::Flood | Route::ScopedFlood { .. });
         let hops = raw.path.hops();
         for m in &mut self.messages {

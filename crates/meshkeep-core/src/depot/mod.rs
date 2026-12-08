@@ -30,9 +30,9 @@
 //! received packet to each in turn; the channel hash or the link MAC says
 //! which one takes it. They share one log, so `S` is then a handle to it.
 //!
-//! Not here: the provisioning transport, persistence backends, ESP-NOW sync,
-//! and suppression by another depot's announcements, which a depot cannot
-//! authenticate: it holds only its own link keys.
+//! Not here: the provisioning transport, persistence backends and ESP-NOW
+//! sync. A depot never stays quiet because another depot announced: it holds
+//! only its own link keys, so it cannot authenticate a peer (spec issue 135).
 
 pub mod announcer;
 pub mod clock;
@@ -50,7 +50,7 @@ use rand_core::RngCore;
 
 use crate::channel;
 use crate::error::Error;
-use crate::identity::packet_hash;
+use crate::identity::{canonicalize, content_hash};
 use crate::keys::{DepotChannelKeys, LinkKeys};
 use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};
 use crate::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
@@ -313,8 +313,7 @@ impl<S: Store> Depot<S> {
     /// A newly provisioned channel in `slot`, with no keyed record yet.
     pub fn with_slot(keys: DepotChannelKeys, area_paths: Vec<Path>, store: S, slot: Slot) -> Self {
         let area_paths: Vec<Path> = area_paths.into_iter().take(MAX_AREA_PATHS).collect();
-        let announcer =
-            Announcer::new(keys.depot_id, area_paths.clone(), AnnounceTimers::default());
+        let announcer = Announcer::new(area_paths.clone(), AnnounceTimers::default());
         Self {
             keys,
             area_paths,
@@ -566,11 +565,7 @@ impl<S: Store> Depot<S> {
         self.pending = Some(e);
         self.pending_saved = false;
         self.send = 0;
-        self.announcer = Announcer::new(
-            self.keys.depot_id,
-            self.area_paths.clone(),
-            AnnounceTimers::default(),
-        );
+        self.announcer = Announcer::new(self.area_paths.clone(), AnnounceTimers::default());
         #[cfg(feature = "raptorq")]
         self.batches.clear();
         self.persist_failures = 0;
@@ -680,6 +675,11 @@ impl<S: Store> Depot<S> {
                 self.set_state(DepotState::Running, out);
                 if slots.contains(&self.slot) || self.store.epoch(self.slot) != self.epoch {
                     self.new_epoch(rng, out);
+                } else if self.pending_saved {
+                    // A new epoch's record was made durable while the store
+                    // was faulted, so the channel is in no log yet: apply it
+                    // now, or the depot would stay without an epoch.
+                    self.apply_pending(now, rng, out);
                 }
             }
             Err(_) => self.stuck_retry_at = Some(now.saturating_add(STUCK_RETRY)),
@@ -771,7 +771,12 @@ impl<S: Store> Depot<S> {
     // ----- channel packets -----
 
     /// Admission: provisioned channel hash, valid length, trailer verifies,
-    /// hash not held. Then append (durable on return), then queue.
+    /// content hash not held. Then append the canonical form (durable on
+    /// return), then queue.
+    ///
+    /// The depot cannot check the outer MAC, so it names and keeps a packet
+    /// by its content (ADR 0032): copies that differ only in their MAC bytes
+    /// are one record, and a later copy is ignored whatever its MAC or path.
     fn on_channel_packet(&mut self, now: Millis, raw: &RawPacket, out: &mut Vec<DepotOutput>) {
         if self.epoch.is_none() || self.state == DepotState::Stuck {
             return;
@@ -782,7 +787,12 @@ impl<S: Store> Depot<S> {
         {
             return;
         }
-        let hash = packet_hash(PT_GRP_DATA, payload);
+        let mut canonical = heapless::Vec::<u8, MAX_STORED>::new();
+        if canonical.extend_from_slice(payload).is_err() {
+            return;
+        }
+        canonicalize(&mut canonical);
+        let hash = content_hash(&canonical);
         match self.store.contains(self.slot, &hash) {
             Ok(false) => {}
             Ok(true) => return,
@@ -794,7 +804,9 @@ impl<S: Store> Depot<S> {
         let Some(run) = self.ensure_time(now, out) else {
             return;
         };
-        let stored = self.store.append(self.slot, hash, payload, &raw.path, run);
+        let stored = self
+            .store
+            .append(self.slot, hash, &canonical, &raw.path, run);
         self.sync_clock(now);
         // Held counts and fingerprints come from the store; the list of
         // dropped packets is not needed here.

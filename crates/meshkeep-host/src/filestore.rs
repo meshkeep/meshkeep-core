@@ -17,6 +17,12 @@
 //! segment is relied on before that mark is durable. A valid mark in the
 //! head at recovery means its successor was lost: the log is unrecoverable.
 //!
+//! A packet record holds the packet's content hash and its canonical
+//! payload, with the outer MAC field zeroed (ADR 0032), as the depot machine
+//! passes them; this store never computes either. Format version 1 has these
+//! meanings. A log written when records held the MeshCore packet hash and the
+//! payload as heard must be wiped, not reused.
+//!
 //! Randomness is injected: the store ID of a new log comes from the caller's
 //! `ids` function. Times are the depot's running time; the log keeps whole
 //! seconds, so arrival times are truncated to a second.

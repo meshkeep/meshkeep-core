@@ -2,8 +2,8 @@
 //!
 //! N is `batch ID (2) || ESI (2)`, little-endian. The body is K (1), T (1)
 //! and one encoding symbol of T bytes. There is no MAC: a listener checks
-//! decoded payloads against the prefixes of the batch, then the outer MAC
-//! and inner tag. Size `14 + T`, at most 162.
+//! decoded payloads against the content hash prefixes of the batch, then the
+//! trailer and inner tag. Size `14 + T`, at most 162.
 
 use heapless::Vec;
 

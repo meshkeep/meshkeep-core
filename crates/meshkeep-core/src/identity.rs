@@ -1,8 +1,15 @@
 //! Packet identity and region facts (wire format sections 4 and 2).
 //!
-//! The packet hash keys a depot's storage and a repeater's seen table. It
-//! covers the payload type and payload only: route, path and transport codes
-//! are excluded (`src/Packet.cpp` L41-50 at meshcore-dev commit a2921870).
+//! The MeshCore packet hash keys a repeater's seen table. It covers the
+//! payload type and payload only: route, path and transport codes are
+//! excluded (`src/Packet.cpp` L41-50 at meshcore-dev commit a2921870).
+//!
+//! Meshkeep names a channel packet by its content hash instead: the MeshCore
+//! packet hash of the canonical form, the `GRP_DATA` payload with its 2-byte
+//! outer MAC set to zero (ADR 0032). Copies that differ only in their MAC
+//! bytes are one packet. Prefixes, check hashes, fingerprints, outbox custody
+//! and the depot's storage key all use it; the MeshCore hash is only for what
+//! repeaters do.
 //!
 //! A hashtag region's key is the first 16 bytes of SHA-256 of its name,
 //! leading `#` included (`src/helpers/TransportKeyStore.cpp` L37-50). Its
@@ -33,6 +40,46 @@ pub fn packet_hash(payload_type: u8, payload: &[u8]) -> PacketHash {
     let mut hasher = Sha256::new();
     hasher.update([payload_type]);
     hasher.update(payload);
+    let digest = hasher.finalize();
+
+    let mut hash = [0u8; 8];
+    hash.copy_from_slice(&digest[..8]);
+    PacketHash(hash)
+}
+
+/// Byte range of the outer MAC in a `GRP_DATA` payload:
+/// `channel_hash (1) || MAC (2) || C || T`.
+const MAC_FIELD: core::ops::Range<usize> = 1..3;
+
+/// Turns a `GRP_DATA` payload into its canonical form in place: the MAC field
+/// (bytes 1-2) set to zero. A payload too short to have one is left as is.
+pub fn canonicalize(payload: &mut [u8]) {
+    if let Some(mac) = payload.get_mut(MAC_FIELD) {
+        mac.fill(0);
+    }
+}
+
+/// True if `payload` is in canonical form: its MAC field is zero. A payload
+/// shorter than 3 bytes has no MAC field and is not.
+pub fn is_canonical(payload: &[u8]) -> bool {
+    payload.get(MAC_FIELD) == Some(&[0, 0][..])
+}
+
+/// The content hash of a `GRP_DATA` payload: `SHA-256(0x06 || canonical
+/// form)[0..8]`, whatever its MAC bytes (wire format section 4).
+///
+/// Equal to [`packet_hash`] of the canonical form. A payload shorter than 3
+/// bytes has no MAC field; it is hashed with whatever bytes of the field it
+/// has zeroed, which admission refuses anyway.
+pub fn content_hash(payload: &[u8]) -> PacketHash {
+    let mut hasher = Sha256::new();
+    hasher.update([crate::raw::PT_GRP_DATA]);
+    let (head, rest) = payload.split_at(payload.len().min(MAC_FIELD.end));
+    if let Some((first, mac)) = head.split_first() {
+        hasher.update([*first]);
+        hasher.update(&[0u8; 2][..mac.len()]);
+    }
+    hasher.update(rest);
     let digest = hasher.finalize();
 
     let mut hash = [0u8; 8];
@@ -133,6 +180,53 @@ mod tests {
             packet_hash(0x06, &payload()),
             PacketHash(hex::<8>("e10fdda5a6b24b9d"))
         );
+    }
+
+    /// The canonical form of [`payload`]: bytes 1-2 zeroed.
+    fn canonical() -> [u8; 147] {
+        let mut c = payload();
+        canonicalize(&mut c);
+        c
+    }
+
+    // Expected value from tools/crosscheck/region.py, which zeroes the MAC
+    // field and hashes with hashlib.
+    #[test]
+    fn content_hash_ignores_the_mac_field() {
+        let c = canonical();
+        assert_eq!(&c[..4], &[0, 0, 0, 3]);
+        assert!(is_canonical(&c));
+        assert!(!is_canonical(&payload()));
+        let want = PacketHash(hex::<8>("a46569b540c6c14e"));
+        assert_eq!(content_hash(&payload()), want);
+        assert_eq!(content_hash(&c), want);
+        assert_eq!(packet_hash(0x06, &c), want);
+        // Every MAC value gives the same content hash and another
+        // MeshCore hash.
+        for mac in [[0x00, 0x01], [0xff, 0xff], [0x80, 0x00]] {
+            let mut p = payload();
+            p[1..3].copy_from_slice(&mac);
+            assert_eq!(content_hash(&p), want);
+            assert_ne!(packet_hash(0x06, &p), want);
+        }
+        // Any other byte changes it.
+        for i in [0usize, 3, 146] {
+            let mut p = payload();
+            p[i] ^= 0x01;
+            assert_ne!(content_hash(&p), want, "byte {i}");
+        }
+    }
+
+    #[test]
+    fn short_payloads_hash_without_panicking() {
+        assert_eq!(content_hash(&[]), packet_hash(0x06, &[]));
+        assert_eq!(content_hash(&[7]), packet_hash(0x06, &[7]));
+        assert_eq!(content_hash(&[7, 9]), packet_hash(0x06, &[7, 0]));
+        assert_eq!(content_hash(&[7, 9, 9]), packet_hash(0x06, &[7, 0, 0]));
+        let mut short = [7u8, 9];
+        canonicalize(&mut short);
+        assert_eq!(short, [7, 9]);
+        assert!(!is_canonical(&[7, 0]));
     }
 
     #[test]
