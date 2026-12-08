@@ -1187,7 +1187,17 @@ fn a_replay_that_cannot_fit_is_reported_held_in_the_status() {
     let prefixes =
         heapless::Vec::from_slice(&[hash_of(&big).prefix(), hash_of(&small).prefix()]).unwrap();
     let r = request(1, stamp(S), epoch, Op::Get { prefixes }, &far());
-    let t = txs(&d.on_raw(S, &r, &mut rng));
+    let out = d.on_raw(S, &r, &mut rng);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        DepotOutput::Omitted {
+            what: Omitted::Replay,
+            count: 1,
+            path_bytes: 32,
+            ..
+        }
+    )));
+    let t = txs(&out);
     // A 159-byte replay does not fit along 32 path bytes; the small one does.
     assert_eq!(t.len(), 2);
     let (_, s) = open_status(&t[0].1);
@@ -1213,8 +1223,19 @@ fn a_push_that_cannot_fit_is_neither_charged_nor_cached() {
         },
         &far(),
     );
-    // 162-byte symbols do not fit along 32 path bytes: nothing is sent.
-    assert!(d.on_raw(S, &push, &mut rng).is_empty());
+    // 162-byte symbols do not fit along 32 path bytes: nothing is sent, and
+    // the machine says so.
+    let out = d.on_raw(S, &push, &mut rng);
+    assert!(txs(&out).is_empty());
+    assert!(matches!(
+        out.as_slice(),
+        [DepotOutput::Omitted {
+            what: Omitted::PushSymbols,
+            count: 1,
+            path_bytes: 32,
+            ..
+        }]
+    ));
     assert_eq!(d.send_counter(), 0);
     // Not cached: once a packet that fits is held, the same request is
     // answered with a batch of it.

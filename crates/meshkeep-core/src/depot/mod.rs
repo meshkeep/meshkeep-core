@@ -108,10 +108,29 @@ pub enum DepotOutput {
         priority: Priority,
         raw: heapless::Vec<u8, 256>,
     },
+    /// Nothing was sent for `count` packets of `what` because a link payload
+    /// of `len` bytes does not fit the companion's send limit along a path of
+    /// `path_bytes` bytes (172 - P). The host reports it; nothing was lost
+    /// beyond the limit itself.
+    Omitted {
+        what: Omitted,
+        count: u8,
+        len: usize,
+        path_bytes: usize,
+    },
     /// Write [`Depot::persist`] as the channel's keyed record, then call
     /// [`Depot::persist_done`].
     Persist,
     StateChanged(DepotState),
+}
+
+/// What a [`DepotOutput::Omitted`] output stands for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Omitted {
+    Announce,
+    Replay,
+    PushBatch,
+    PushSymbols,
 }
 
 /// The store machine's state for this channel.
@@ -872,6 +891,7 @@ impl<S: Store> Depot<S> {
             };
             let body = a.encode_body();
             if !fits(body.len() + 20, &plan.via) {
+                omit(out, Omitted::Announce, 1, body.len() + 20, &plan.via);
                 continue;
             }
             let Some(counter) = self.next_send(now, out) else {
@@ -1038,7 +1058,20 @@ impl<S: Store> Depot<S> {
                 // status then reports it held, so nothing is silently lost.
                 let back = req.reply_path.reversed();
                 let found = held.len();
+                let first_long = held
+                    .iter()
+                    .find(|p| !fits(12 + p.len(), &back))
+                    .map(|p| p.len());
                 held.retain(|p| fits(12 + p.len(), &back));
+                if let Some(l) = first_long {
+                    omit(
+                        out,
+                        Omitted::Replay,
+                        (found - held.len()) as u8,
+                        12 + l,
+                        &back,
+                    );
+                }
                 let missing = found < prefixes.len() || held.len() < found;
                 let wanted = held.len() + usize::from(missing);
                 if wanted == 0 {
@@ -1206,9 +1239,28 @@ impl<S: Store> Depot<S> {
         // packet (24 + 4K) must fit in 172 - P. If nothing fits, nothing is
         // sent, charged or cached; the member falls back to gets.
         let back = req.reply_path.reversed();
+        let total = payloads.len();
+        let first_long = payloads
+            .iter()
+            .find(|p| !fits(15 + p.len(), &back))
+            .map(|p| p.len());
         payloads.retain(|p| fits(15 + p.len(), &back));
+        if let Some(l) = first_long {
+            omit(
+                out,
+                Omitted::PushSymbols,
+                (total - payloads.len()) as u8,
+                15 + l,
+                &back,
+            );
+        }
+        let mut batch_len = None;
         while !payloads.is_empty() && !fits(24 + 4 * payloads.len(), &back) {
+            batch_len = Some(24 + 4 * payloads.len());
             payloads.pop();
+        }
+        if let Some(l) = batch_len {
+            omit(out, Omitted::PushBatch, 1, l, &back);
         }
         if payloads.is_empty() {
             return false;
@@ -1286,6 +1338,13 @@ impl<S: Store> Depot<S> {
         // sent, charged or cached.
         let back = req.reply_path.reversed();
         if !fits(14 + usize::from(self.batches[i].batch.t), &back) {
+            omit(
+                out,
+                Omitted::PushSymbols,
+                1,
+                14 + usize::from(self.batches[i].batch.t),
+                &back,
+            );
             return false;
         }
         let sources: Vec<u16> = (0..u16::from(k).min(32))
@@ -1362,6 +1421,16 @@ fn remember(list: &mut heapless::Vec<StoreEpoch, MAX_EARLIER_EPOCHS>, e: StoreEp
 /// companion: 172 - P bytes (wire format section 0).
 fn fits(len: usize, path: &Path) -> bool {
     len + path.bytes().len() <= link::MAX_SEND_PAYLOAD
+}
+
+/// Reports packets left unsent for the send limit.
+fn omit(out: &mut Vec<DepotOutput>, what: Omitted, count: u8, len: usize, path: &Path) {
+    out.push(DepotOutput::Omitted {
+        what,
+        count,
+        len,
+        path_bytes: path.bytes().len(),
+    });
 }
 
 /// Queues a `RAW_CUSTOM` packet along `path`, zero-hop when it is empty.

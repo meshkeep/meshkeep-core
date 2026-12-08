@@ -467,6 +467,10 @@ async fn rx_log_pushes_drive_the_depot_through_run() {
         r,
         Err(CmdError::Companion(meshkeep_companion::Error::Closed))
     ));
+    // The failed run closed the transport: a reconnect may open the same
+    // serial device again. Only the test's own handle is left.
+    assert_eq!(Arc::strong_count(&rig.radio.0), 1);
+    assert!(rig.host.companion_mut().is_none());
     let (list, _) = rig
         .host
         .depot_mut()
@@ -491,7 +495,7 @@ fn raw_direct(path_bytes: usize, payload: usize) -> heapless::Vec<u8, 256> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_reply_over_172_minus_p_is_logged_and_not_sent() {
+async fn an_output_over_174_raw_bytes_is_guarded_at_the_host() {
     let dir = temp_dir();
     let mut rig = start(&dir);
     // P = 32: 2 + 32 + 141 = 175 raw bytes, payload 141 > 172 - 32 = 140.
@@ -565,5 +569,42 @@ async fn an_undecodable_push_is_skipped_not_fatal() {
         .await
         .unwrap();
     assert!(rig.lines().iter().any(|l| l.starts_with("rx skip")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_replay_the_machine_cannot_fit_is_logged_and_not_sent() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.host.tick().await.unwrap();
+    let epoch = rig.host.depot().epoch().unwrap();
+    let big = RawPacket {
+        payload: channel::seal(&member(), &[1u8; 125]).unwrap(),
+        ..grp(0)
+    };
+    let small = grp(2);
+    rig.hear(&big).await;
+    rig.hear(&small).await;
+    // A 16-hop reply path is 32 bytes: the 159-byte replay needs 12 + 147 + 32 > 172.
+    let far = Path::from_wire(0x40 | 16, &(0..32).collect::<Vec<u8>>()).unwrap();
+    let prefixes =
+        heapless::Vec::from_slice(&[hash_of(&big).prefix(), hash_of(&small).prefix()]).unwrap();
+    let before = rig.radio.sent_raw().len();
+    rig.hear(&request(1, rig.stamp(), epoch, Op::Get { prefixes }, &far))
+        .await;
+    let sent = rig.radio.sent_packets();
+    let replays: Vec<_> = sent[before..]
+        .iter()
+        .filter(|p| kind(p) == LinkKind::Replay)
+        .collect();
+    assert_eq!(replays.len(), 1, "only the small replay is sent");
+    let lines = rig.lines();
+    let limit: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with("limit tx-too-long"))
+        .collect();
+    assert_eq!(limit.len(), 1, "{lines:?}");
+    assert!(limit[0].contains("what=replay count=1"), "{}", limit[0]);
+    assert!(limit[0].contains("path=32 max_payload=140"), "{}", limit[0]);
     let _ = fs::remove_dir_all(&dir);
 }

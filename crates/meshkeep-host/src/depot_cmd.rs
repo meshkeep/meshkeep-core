@@ -20,7 +20,7 @@ use std::path::{Path as FsPath, PathBuf};
 
 use meshkeep_companion::{Companion, Error as CompError, Event, StreamTransport, Transport};
 use meshkeep_core::depot::{
-    Depot, DepotOutput, DepotPersist, DepotState, MAX_AREA_PATHS, Provisioning,
+    Depot, DepotOutput, DepotPersist, DepotState, MAX_AREA_PATHS, Omitted, Provisioning,
 };
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, Invite, MAX_APP_RX_LOG, MAX_APP_TX, MemberKeys, Path,
@@ -229,7 +229,8 @@ pub type LogFn = Box<dyn FnMut(&str)>;
 
 /// A depot on one companion.
 pub struct DepotHost<T: Transport, C: HostClock, R: RngCore> {
-    comp: Companion<T, C>,
+    /// `None` after a failed `run`: the transport is closed before any reconnect.
+    comp: Option<Companion<T, C>>,
     clock: C,
     rng: R,
     depot: Depot<FileStore>,
@@ -278,7 +279,7 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
         ));
         let depot = Depot::new(prov.keys, prov.area_paths, store, persisted);
         Ok(Self {
-            comp,
+            comp: Some(comp),
             clock,
             rng,
             depot,
@@ -295,13 +296,13 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
         &mut self.depot
     }
 
-    pub fn companion_mut(&mut self) -> &mut Companion<T, C> {
-        &mut self.comp
+    pub fn companion_mut(&mut self) -> Option<&mut Companion<T, C>> {
+        self.comp.as_mut()
     }
 
     /// Replace the companion after a reconnect.
     pub fn set_companion(&mut self, comp: Companion<T, C>) {
-        self.comp = comp;
+        self.comp = Some(comp);
     }
 
     fn log(&mut self, s: &str) {
@@ -378,6 +379,16 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
                         next.extend(self.depot.persist_done(now, ok, &mut self.rng));
                     }
                     DepotOutput::StateChanged(s) => self.log(&format!("state {}", state_name(s))),
+                    DepotOutput::Omitted {
+                        what,
+                        count,
+                        len,
+                        path_bytes,
+                    } => self.log(&format!(
+                        "limit tx-too-long what={} count={count} payload={len} path={path_bytes} max_payload={}: not sent",
+                        omitted_name(what),
+                        172usize.saturating_sub(path_bytes)
+                    )),
                     DepotOutput::Transmit { priority, raw } => tx.push((priority, raw)),
                 }
             }
@@ -402,7 +413,10 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
             ));
             return Ok(());
         }
-        match self.comp.send_raw(raw).await {
+        let Some(comp) = self.comp.as_mut() else {
+            return Err(CompError::Closed.into());
+        };
+        match comp.send_raw(raw).await {
             Ok(()) => {
                 self.log(&format!("tx prio={priority} len={}", raw.len()));
                 Ok(())
@@ -417,7 +431,16 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
 
     /// Run until the connection fails. Events are handled as they arrive and
     /// the machine's timers fire at its deadlines.
+    ///
+    /// On return the companion (and with it the serial port or socket) is
+    /// closed, so a reconnect can open the same device again.
     pub async fn run(&mut self) -> Result<(), CmdError> {
+        let r = self.run_inner().await;
+        self.comp = None;
+        r
+    }
+
+    async fn run_inner(&mut self) -> Result<(), CmdError> {
         self.tick().await?;
         loop {
             let now = self.clock.now_ms();
@@ -428,13 +451,27 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
             let clock = self.clock.clone();
             tokio::select! {
                 biased;
-                ev = self.comp.next_event() => {
+                ev = async {
+                    match self.comp.as_mut() {
+                        Some(c) => c.next_event().await,
+                        None => Err(CompError::Closed),
+                    }
+                } => {
                     let ev = ev?;
                     self.handle_event(ev).await?;
                 }
                 _ = clock.sleep_ms(wait) => self.tick().await?,
             }
         }
+    }
+}
+
+fn omitted_name(o: Omitted) -> &'static str {
+    match o {
+        Omitted::Announce => "announce",
+        Omitted::Replay => "replay",
+        Omitted::PushBatch => "push-batch",
+        Omitted::PushSymbols => "push-symbols",
     }
 }
 
