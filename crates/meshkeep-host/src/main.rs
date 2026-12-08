@@ -1,0 +1,20 @@
+//! `mkhost`: Meshkeep host tools.
+
+use meshkeep_host::depot_cmd;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        Some("provision") => depot_cmd::cmd_provision(&args[1..]),
+        Some("depot") => depot_cmd::cmd_depot(&args[1..]).await,
+        _ => Err(depot_cmd::CmdError::Usage(
+            "usage: mkhost provision --invite <MESHKEEP:...> --out <file> [--area <size:hex>]...\n       mkhost depot --config <file> --radio <serial path or host:port> --data <dir>"
+                .into(),
+        )),
+    };
+    if let Err(e) = r {
+        eprintln!("mkhost: {e}");
+        std::process::exit(1);
+    }
+}
