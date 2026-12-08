@@ -1,0 +1,1092 @@
+//! Scenario tests for the depot machine, on a fake clock with `MemStore`.
+
+use alloc::rc::Rc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use rand_core::RngCore;
+
+use super::store::{Dropped, Fault, MemStore, Raised, Recovery, START_SKIP_S, Store, StoreError};
+use super::*;
+use crate::invite::{Invite, InviteUpdate};
+use crate::keys::{ChannelSecret, MemberKeys};
+use crate::link::{open_replay, peek};
+use crate::types::PacketHash;
+
+const S: Millis = 1000;
+const MIN: Millis = 60 * S;
+const HOUR: Millis = 60 * MIN;
+const ID: DepotId = DepotId([0x11, 0x22, 0x33, 0x44]);
+const SECRET: [u8; 16] = [7; 16];
+
+#[derive(Clone)]
+struct Xorshift(u64);
+
+impl RngCore for Xorshift {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+fn rng() -> Xorshift {
+    Xorshift(0x5eed_0051_d390_7001)
+}
+
+fn member() -> MemberKeys {
+    MemberKeys::derive(&ChannelSecret(SECRET))
+}
+
+fn keys() -> DepotChannelKeys {
+    DepotChannelKeys::for_depot(&member(), ID)
+}
+
+fn path(bytes: &[u8]) -> Path {
+    Path::from_wire(0x40 | (bytes.len() / 2) as u8, bytes).unwrap()
+}
+
+/// 40 blocks of 4 KB: room for about 800 test packets.
+fn mem() -> MemStore {
+    MemStore::new(40, 4096).unwrap()
+}
+
+/// A started depot whose first epoch is durable, at local time 0.
+fn running<S: Store>(store: S, rng: &mut Xorshift) -> Depot<S> {
+    let mut d = Depot::with_slot(keys(), vec![], store, 0);
+    let out = d.on_tick(0, rng);
+    assert_eq!(out, vec![DepotOutput::Persist]);
+    assert_eq!(d.epoch(), None);
+    let out = d.persist_done(0, true, rng);
+    assert!(out.is_empty());
+    assert!(d.epoch().is_some());
+    d
+}
+
+/// A channel packet as a member floods it, heard along `arrival`.
+fn grp(n: u8, arrival: &Path) -> RawPacket {
+    grp_with(&member(), n, arrival)
+}
+
+fn grp_with(m: &MemberKeys, n: u8, arrival: &Path) -> RawPacket {
+    let payload = channel::seal(m, &[n; 20]).unwrap();
+    RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: arrival.clone(),
+        payload,
+    }
+}
+
+fn hash_of(raw: &RawPacket) -> PacketHash {
+    packet_hash(PT_GRP_DATA, &raw.payload)
+}
+
+/// Running time in seconds at local `now` for a depot started at local 0
+/// on a fresh store (restart point `START_SKIP_S`) and ticked on time.
+fn stamp(now: Millis) -> u32 {
+    START_SKIP_S + (now / S) as u32
+}
+
+fn request(tag: u32, depot_time: u32, epoch: StoreEpoch, op: Op, reply: &Path) -> RawPacket {
+    request_to(&keys().link, ID, tag, depot_time, epoch, op, reply)
+}
+
+fn request_to(
+    link_keys: &LinkKeys,
+    depot: DepotId,
+    tag: u32,
+    depot_time: u32,
+    epoch: StoreEpoch,
+    op: Op,
+    reply: &Path,
+) -> RawPacket {
+    let r = Request {
+        tag: tag.to_le_bytes(),
+        depot_time,
+        reply_path: reply.clone(),
+        op,
+    };
+    let p = r.seal(link_keys, depot, epoch).unwrap();
+    RawPacket {
+        route: Route::Direct,
+        payload_type: PT_RAW_CUSTOM,
+        path: Path::empty(2),
+        payload: heapless::Vec::from_slice(&p).unwrap(),
+    }
+}
+
+fn txs(out: &[DepotOutput]) -> Vec<(Priority, RawPacket)> {
+    out.iter()
+        .filter_map(|o| match o {
+            DepotOutput::Transmit { priority, raw } => {
+                Some((*priority, RawPacket::decode(raw).unwrap()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn kind(raw: &RawPacket) -> LinkKind {
+    peek(&raw.payload).unwrap().kind
+}
+
+fn open_status(raw: &RawPacket) -> (LinkHeader, Status) {
+    let (h, body) = link::open(&keys().link, &raw.payload, 0, true).unwrap();
+    assert_eq!(h.kind, LinkKind::Status);
+    (h, Status::decode_body(&body).unwrap())
+}
+
+fn open_announce(raw: &RawPacket) -> (LinkHeader, Announce) {
+    let (h, body) = link::open(&keys().link, &raw.payload, 0, true).unwrap();
+    assert_eq!(h.kind, LinkKind::Announce);
+    (h, Announce::decode_body(&body).unwrap())
+}
+
+fn open_list(raw: &RawPacket) -> (LinkHeader, List) {
+    let (h, body) = link::open(&keys().link, &raw.payload, 0, true).unwrap();
+    assert_eq!(h.kind, LinkKind::List);
+    (h, List::decode_body(&body).unwrap())
+}
+
+fn send_counter(raw: &RawPacket) -> u32 {
+    u32::from_le_bytes(peek(&raw.payload).unwrap().n)
+}
+
+/// Ticks at every deadline from `from` up to `to`, collecting outputs.
+fn advance<S: Store>(
+    d: &mut Depot<S>,
+    rng: &mut Xorshift,
+    from: Millis,
+    to: Millis,
+) -> Vec<DepotOutput> {
+    let mut out = Vec::new();
+    let mut now = from;
+    for _ in 0..10_000 {
+        out.extend(d.on_tick(now, rng));
+        match d.next_deadline() {
+            Some(t) if t <= to => now = t.max(now + 1),
+            _ => break,
+        }
+    }
+    out.extend(d.on_tick(to, rng));
+    out
+}
+
+// ----- a store that logs calls, for ordering -----
+
+struct Logged {
+    inner: MemStore,
+    log: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl Store for Logged {
+    fn add_channel(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
+        self.inner.add_channel(slot, epoch)
+    }
+    fn remove_channel(&mut self, slot: Slot) -> Result<(), StoreError> {
+        self.inner.remove_channel(slot)
+    }
+    fn reset_epoch(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
+        self.inner.reset_epoch(slot, epoch)
+    }
+    fn epoch(&self, slot: Slot) -> Option<StoreEpoch> {
+        self.inner.epoch(slot)
+    }
+    fn contains(&mut self, slot: Slot, hash: &PacketHash) -> Result<bool, StoreError> {
+        self.inner.contains(slot, hash)
+    }
+    fn append(
+        &mut self,
+        slot: Slot,
+        hash: PacketHash,
+        payload: &[u8],
+        path: &Path,
+        now: Millis,
+    ) -> Result<u32, StoreError> {
+        let r = self.inner.append(slot, hash, payload, path, now);
+        // `Ok` means durable: the append and its sync are done.
+        if r.is_ok() {
+            self.log.borrow_mut().push("append durable");
+        }
+        r
+    }
+    fn get_by_prefix(
+        &mut self,
+        slot: Slot,
+        prefix: &Prefix,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, StoreError> {
+        self.inner.get_by_prefix(slot, prefix, buf)
+    }
+    fn list_since(
+        &mut self,
+        slot: Slot,
+        since: u32,
+        max: u8,
+    ) -> Result<(Vec<(u32, Prefix)>, bool), StoreError> {
+        self.inner.list_since(slot, since, max)
+    }
+    fn newest_index(&self, slot: Slot) -> u32 {
+        self.inner.newest_index(slot)
+    }
+    fn held(&self, slot: Slot) -> u32 {
+        self.inner.held(slot)
+    }
+    fn oldest_arrival(&self, slot: Slot) -> Option<Millis> {
+        self.inner.oldest_arrival(slot)
+    }
+    fn fingerprint(&self, slot: Slot) -> u32 {
+        self.inner.fingerprint(slot)
+    }
+    fn is_full(&self, slot: Slot) -> bool {
+        self.inner.is_full(slot)
+    }
+    fn usage_permille(&self) -> u16 {
+        self.inner.usage_permille()
+    }
+    fn drain_evictions(&mut self) -> Vec<Dropped> {
+        self.inner.drain_evictions()
+    }
+    fn send_ceiling(&self, slot: Slot) -> u32 {
+        self.inner.send_ceiling(slot)
+    }
+    fn restart_point(&self) -> u32 {
+        self.inner.restart_point()
+    }
+    fn time_ceiling(&self) -> u32 {
+        self.inner.time_ceiling()
+    }
+    fn raise_ceilings(&mut self, time: bool, slot: Option<Slot>) -> Result<Raised, StoreError> {
+        self.inner.raise_ceilings(time, slot)
+    }
+    fn fault(&self) -> Option<Fault> {
+        self.inner.fault()
+    }
+    fn recover(&mut self) -> Result<Recovery, StoreError> {
+        self.inner.recover()
+    }
+}
+
+// ----- admission and storing -----
+
+#[test]
+fn admitted_packet_is_durable_before_its_prefix_is_announced() {
+    let mut rng = rng();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let store = Logged {
+        inner: mem(),
+        log: log.clone(),
+    };
+    let mut d = running(store, &mut rng);
+    let arrival = path(&[0xa1, 0xa2, 0xb1, 0xb2]);
+    let pkt = grp(1, &arrival);
+    let prefix = hash_of(&pkt).prefix();
+
+    let out = d.on_raw(5 * S, &pkt, &mut rng);
+    assert!(txs(&out).is_empty(), "nothing is announced on arrival");
+    assert_eq!(*log.borrow(), vec!["append durable"]);
+    assert_eq!(d.store().held(0), 1);
+
+    // HOLD is 20 s; nothing before it.
+    assert!(txs(&d.on_tick(24 * S, &mut rng)).is_empty());
+    let out = d.on_tick(25 * S, &mut rng);
+    for (p, raw) in txs(&out) {
+        log.borrow_mut().push("announce sent");
+        assert_eq!(p, Priority::Announce);
+        let (h, a) = open_announce(&raw);
+        assert_eq!(h.epoch, d.epoch().unwrap());
+        assert_eq!(a.prefixes.as_slice(), &[prefix]);
+        assert_eq!(a.held, 1);
+        assert_eq!(a.newest_index, 1);
+    }
+    // One zero-hop and one along the reversed arrival path.
+    let vias: Vec<Vec<u8>> = txs(&out)
+        .iter()
+        .map(|(_, r)| r.path.bytes().to_vec())
+        .collect();
+    assert_eq!(vias, vec![vec![], vec![0xb1, 0xb2, 0xa1, 0xa2]]);
+    assert_eq!(
+        *log.borrow(),
+        vec!["append durable", "announce sent", "announce sent"]
+    );
+}
+
+#[test]
+fn bad_trailer_wrong_channel_and_held_hash_are_ignored() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let arrival = path(&[1, 2]);
+
+    let mut bad = grp(1, &arrival);
+    let last = bad.payload.len() - 1;
+    bad.payload[last] ^= 1;
+    assert!(d.on_raw(S, &bad, &mut rng).is_empty());
+
+    let other = MemberKeys::derive(&ChannelSecret([9; 16]));
+    assert!(
+        d.on_raw(S, &grp_with(&other, 1, &arrival), &mut rng)
+            .is_empty()
+    );
+
+    // Right trailer, but the channel hash byte names another channel.
+    let mut hashed = grp(2, &arrival);
+    hashed.payload[0] ^= 0x80;
+    assert!(d.on_raw(S, &hashed, &mut rng).is_empty());
+    assert_eq!(d.store().held(0), 0);
+
+    let good = grp(3, &arrival);
+    d.on_raw(S, &good, &mut rng);
+    // The same packet again, along another path: already held.
+    d.on_raw(2 * S, &grp(3, &path(&[9, 9])), &mut rng);
+    assert_eq!(d.store().held(0), 1);
+    assert_eq!(d.store().newest_index(0), 1);
+}
+
+#[test]
+fn full_evicts_and_a_write_failure_is_stuck_answering_checks_with_code_3() {
+    let mut rng = rng();
+    // 6 blocks: reserve 2, so eviction comes after a few segments.
+    let mut d = running(MemStore::new(6, 4096).unwrap(), &mut rng);
+    let mut states = Vec::new();
+    let mut now = S;
+    let mut n = 0u32;
+    while !states.contains(&DepotState::Full) {
+        let pkt = RawPacket {
+            payload: channel::seal(&member(), &n.to_le_bytes()).unwrap(),
+            ..grp(0, &Path::empty(2))
+        };
+        for o in d.on_raw(now, &pkt, &mut rng) {
+            if let DepotOutput::StateChanged(s) = o {
+                states.push(s);
+            }
+        }
+        n += 1;
+        now += 100;
+        assert!(n < 2000, "never full");
+    }
+    assert_eq!(d.state(), DepotState::Full);
+    assert!(d.store().held(0) < n, "oldest packets were evicted");
+    assert!(d.store().usage_permille() >= 600);
+
+    d.store_mut().set_fail_writes(true);
+    let out = d.on_raw(now, &grp(200, &Path::empty(2)), &mut rng);
+    assert_eq!(out, vec![DepotOutput::StateChanged(DepotState::Stuck)]);
+    let epoch = d.epoch().unwrap();
+
+    // A check is answered with code 3, and not cached: the same request
+    // again is answered again.
+    let reply = path(&[5, 6]);
+    let hashes = heapless::Vec::from_slice(&[PacketHash([1; 8])]).unwrap();
+    let check = request(1, stamp(now), epoch, Op::Check { hashes }, &reply);
+    for _ in 0..2 {
+        let out = d.on_raw(now, &check, &mut rng);
+        let t = txs(&out);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].1.path.bytes(), &[5, 6]);
+        assert_eq!(open_status(&t[0].1).1.code, StatusCode::NotStoring);
+    }
+    // Lists and gets are dropped while stuck.
+    let list = request(2, stamp(now), epoch, Op::List { since: 0, max: 8 }, &reply);
+    assert!(txs(&d.on_raw(now, &list, &mut rng)).is_empty());
+    assert!(
+        d.on_raw(now, &grp(201, &Path::empty(2)), &mut rng)
+            .is_empty()
+    );
+
+    // Recovery runs every 10 minutes; once writes work it is back, same epoch.
+    assert!(d.next_deadline().is_some_and(|t| t <= now + STUCK_RETRY));
+    assert!(d.on_tick(now + STUCK_RETRY - 1, &mut rng).is_empty());
+    let out = d.on_tick(now + STUCK_RETRY, &mut rng);
+    assert!(!out.contains(&DepotOutput::StateChanged(DepotState::Full)));
+    d.store_mut().set_fail_writes(false);
+    let out = d.on_tick(now + 2 * STUCK_RETRY, &mut rng);
+    assert!(out.contains(&DepotOutput::StateChanged(DepotState::Full)));
+    assert_eq!(d.epoch(), Some(epoch));
+}
+
+// ----- requests -----
+
+fn with_three(rng: &mut Xorshift) -> (Depot<MemStore>, Vec<RawPacket>) {
+    let mut d = running(mem(), rng);
+    let pkts: Vec<RawPacket> = (1..=3).map(|n| grp(n, &Path::empty(2))).collect();
+    for p in &pkts {
+        d.on_raw(0, p, rng);
+    }
+    (d, pkts)
+}
+
+#[test]
+fn list_get_and_check_along_the_reverse_path() {
+    let mut rng = rng();
+    let (mut d, pkts) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let reply = path(&[0xa1, 0xa2, 0xb1, 0xb2]);
+    let back = [0xb1, 0xb2, 0xa1, 0xa2];
+    let now = 10 * S;
+
+    let out = d.on_raw(
+        now,
+        &request(1, stamp(now), epoch, Op::List { since: 0, max: 32 }, &reply),
+        &mut rng,
+    );
+    let t = txs(&out);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].0, Priority::Status);
+    assert_eq!(t[0].1.path.bytes(), &back);
+    let (h, list) = open_list(&t[0].1);
+    assert_eq!(h.n, 1u32.to_le_bytes());
+    assert_eq!(h.epoch, epoch);
+    assert!(!list.more);
+    assert_eq!(list.through, 3);
+    let want: Vec<Prefix> = pkts.iter().map(|p| hash_of(p).prefix()).collect();
+    assert_eq!(list.prefixes.as_slice(), &want[..]);
+
+    // Get: a replay for the held prefix, then a status naming the missing one.
+    let prefixes = heapless::Vec::from_slice(&[want[1], Prefix([0, 0, 0, 0])]).unwrap();
+    let out = d.on_raw(
+        now,
+        &request(2, stamp(now), epoch, Op::Get { prefixes }, &reply),
+        &mut rng,
+    );
+    let t = txs(&out);
+    assert_eq!(t.len(), 2);
+    // Transmit order: the status first, then the replay.
+    assert_eq!(t[0].0, Priority::Status);
+    let (_, s) = open_status(&t[0].1);
+    assert_eq!((s.code, s.n, s.bitmap), (StatusCode::Done, 2, 0b01));
+    assert_eq!(t[1].0, Priority::Replay);
+    assert_eq!(kind(&t[1].1), LinkKind::Replay);
+    assert_eq!(t[1].1.path.bytes(), &back);
+    let payload = open_replay(&keys().link, &t[1].1.payload, &[want[1]]).unwrap();
+    assert_eq!(&payload[..], &pkts[1].payload[..]);
+
+    // Check: bitmap of the hashes held.
+    let hashes =
+        heapless::Vec::from_slice(&[hash_of(&pkts[0]), PacketHash([3; 8]), hash_of(&pkts[2])])
+            .unwrap();
+    let out = d.on_raw(
+        now,
+        &request(3, stamp(now), epoch, Op::Check { hashes }, &reply),
+        &mut rng,
+    );
+    let t = txs(&out);
+    assert_eq!(t.len(), 1);
+    let (_, s) = open_status(&t[0].1);
+    assert_eq!((s.code, s.n, s.bitmap), (StatusCode::Done, 3, 0b101));
+    assert_eq!(s.depot_time, stamp(now));
+}
+
+#[test]
+fn requests_for_another_depot_or_not_yet_arrived_are_ignored() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let reply = path(&[1, 2]);
+    let other = member().link(DepotId([9, 9, 9, 9]));
+    let r = request_to(
+        &other,
+        DepotId([9, 9, 9, 9]),
+        1,
+        stamp(S),
+        epoch,
+        Op::List { since: 0, max: 4 },
+        &reply,
+    );
+    assert!(d.on_raw(S, &r, &mut rng).is_empty());
+    let mut r = request(2, stamp(S), epoch, Op::List { since: 0, max: 4 }, &reply);
+    r.path = path(&[3, 4]);
+    assert!(d.on_raw(S, &r, &mut rng).is_empty());
+    let mut r = request(3, stamp(S), epoch, Op::List { since: 0, max: 4 }, &reply);
+    let last = r.payload.len() - 1;
+    r.payload[last] ^= 1;
+    assert!(d.on_raw(S, &r, &mut rng).is_empty());
+}
+
+#[test]
+fn wrong_epoch_gets_code_1_from_the_stale_allowance() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let old = StoreEpoch(epoch.0.wrapping_add(1));
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let list = Op::List { since: 0, max: 4 };
+
+    // Whatever its stamp, even a good one.
+    let out = d.on_raw(
+        now,
+        &request(1, stamp(now), old, list.clone(), &reply),
+        &mut rng,
+    );
+    let t = txs(&out);
+    assert_eq!(t.len(), 1);
+    let (h, s) = open_status(&t[0].1);
+    assert_eq!(h.epoch, epoch, "the status names the current epoch");
+    assert_eq!(s.code, StatusCode::Stale);
+    assert_eq!(s.depot_time, stamp(now));
+
+    // One per path per 10 minutes.
+    assert!(
+        d.on_raw(now, &request(2, 0, old, list.clone(), &reply), &mut rng)
+            .is_empty()
+    );
+    assert_eq!(
+        txs(&d.on_raw(
+            now,
+            &request(3, 0, old, list.clone(), &path(&[7, 7])),
+            &mut rng
+        ))
+        .len(),
+        1
+    );
+    // Six per hour in all.
+    for i in 0..4u8 {
+        let p = path(&[0x30, i]);
+        assert_eq!(
+            txs(&d.on_raw(
+                now,
+                &request(10 + u32::from(i), 0, old, list.clone(), &p),
+                &mut rng
+            ))
+            .len(),
+            1
+        );
+    }
+    assert!(
+        d.on_raw(now, &request(20, 0, old, list, &path(&[0x40, 0])), &mut rng)
+            .is_empty()
+    );
+}
+
+#[test]
+fn over_limit_gets_code_2_once_per_path_per_10_minutes() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let list = Op::List { since: 0, max: 4 };
+    for tag in 0..32 {
+        let t = txs(&d.on_raw(
+            now,
+            &request(tag, stamp(now), epoch, list.clone(), &reply),
+            &mut rng,
+        ));
+        assert_eq!(kind(&t[0].1), LinkKind::List);
+    }
+    let t = txs(&d.on_raw(
+        now,
+        &request(100, stamp(now), epoch, list.clone(), &reply),
+        &mut rng,
+    ));
+    assert_eq!(open_status(&t[0].1).1.code, StatusCode::OverLimit);
+    assert!(
+        d.on_raw(
+            now,
+            &request(101, stamp(now), epoch, list.clone(), &reply),
+            &mut rng
+        )
+        .is_empty()
+    );
+    // Another path has its own allowance.
+    let t = txs(&d.on_raw(
+        now,
+        &request(102, stamp(now), epoch, list.clone(), &path(&[3, 4])),
+        &mut rng,
+    ));
+    assert_eq!(kind(&t[0].1), LinkKind::List);
+
+    // Ten minutes and a bucket later the path may ask again.
+    let later = now + 10 * MIN + 10 * S;
+    advance(&mut d, &mut rng, now, later);
+    let t = txs(&d.on_raw(
+        later,
+        &request(103, stamp(later), epoch, list, &reply),
+        &mut rng,
+    ));
+    assert_eq!(kind(&t[0].1), LinkKind::List);
+}
+
+#[test]
+fn replayed_requests_cost_nothing_then_a_stale_status_then_nothing() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let rec = request(1, stamp(now), epoch, Op::List { since: 0, max: 4 }, &reply);
+    assert_eq!(txs(&d.on_raw(now, &rec, &mut rng)).len(), 1);
+    // Replayed while cached: dropped.
+    assert!(d.on_raw(now + S, &rec, &mut rng).is_empty());
+    let t1 = now + HOUR;
+    advance(&mut d, &mut rng, now, t1);
+    assert!(d.on_raw(t1, &rec, &mut rng).is_empty());
+
+    // Over 2 hours old: stale, from the allowance only.
+    let t2 = now + 2 * HOUR + MIN;
+    advance(&mut d, &mut rng, t1, t2);
+    let t = txs(&d.on_raw(t2, &rec, &mut rng));
+    assert_eq!(open_status(&t[0].1).1.code, StatusCode::Stale);
+    assert!(d.on_raw(t2 + S, &rec, &mut rng).is_empty());
+
+    // Over 24 hours old: dropped for good.
+    let t3 = now + 24 * HOUR + MIN;
+    advance(&mut d, &mut rng, t2, t3);
+    assert!(d.on_raw(t3, &rec, &mut rng).is_empty());
+
+    // Ahead of the depot's clock by more than 60 s: dropped. Stamped 0: stale.
+    let ahead = request(
+        2,
+        stamp(t3) + 61,
+        epoch,
+        Op::List { since: 0, max: 4 },
+        &path(&[5, 5]),
+    );
+    assert!(d.on_raw(t3, &ahead, &mut rng).is_empty());
+    let zero = request(3, 0, epoch, Op::List { since: 0, max: 4 }, &path(&[6, 6]));
+    let t = txs(&d.on_raw(t3, &zero, &mut rng));
+    assert_eq!(open_status(&t[0].1).1.code, StatusCode::Stale);
+}
+
+// ----- restarts and epochs -----
+
+#[test]
+fn restart_resumes_above_the_restart_point_with_counters_ahead() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let epoch = d.epoch().unwrap();
+    let mut counters = Vec::new();
+    let mut times = Vec::new();
+    for i in 0..3u8 {
+        let t0 = Millis::from(i) * MIN;
+        d.on_raw(t0 + S, &grp(i, &Path::empty(2)), &mut rng);
+        for (_, raw) in txs(&advance(&mut d, &mut rng, t0 + S, t0 + 30 * S)) {
+            counters.push(send_counter(&raw));
+            times.push(open_announce(&raw).1.depot_time);
+        }
+    }
+    // Every announcement takes the next counter value.
+    assert_eq!(counters, vec![1, 2, 3]);
+    assert_eq!(d.send_counter(), 3);
+    let answered = request(
+        9,
+        stamp(3 * MIN),
+        epoch,
+        Op::List { since: 0, max: 4 },
+        &path(&[1, 2]),
+    );
+    assert_eq!(txs(&d.on_raw(3 * MIN, &answered, &mut rng)).len(), 1);
+    let ceiling = d.store().time_ceiling();
+
+    // Power cycle: RAM is lost, the log and the keyed record survive.
+    let (mut store, persisted) = d.into_parts();
+    let persisted = DepotPersist::from_bytes(&persisted.unwrap().to_bytes()).unwrap();
+    assert_eq!(store.restart(), Recovery::Intact);
+    let r = store.restart_point();
+    assert_eq!(r, ceiling + START_SKIP_S);
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted));
+
+    // Same epoch, no record written, and a start that reports nothing
+    // writes nothing.
+    assert!(d.on_tick(0, &mut rng).is_empty());
+    assert_eq!(d.epoch(), Some(epoch));
+    assert_eq!(d.store().time_ceiling(), ceiling);
+
+    // A request from before the restart is not answered: code 1, with the
+    // new time.
+    let t = txs(&d.on_raw(S, &answered, &mut rng));
+    let (_, s) = open_status(&t[0].1);
+    assert_eq!(s.code, StatusCode::Stale);
+    assert!(s.depot_time >= r);
+    assert!(s.depot_time > *times.iter().max().unwrap());
+
+    // The next announcement's counter is above every value sent before.
+    d.on_raw(2 * S, &grp(50, &Path::empty(2)), &mut rng);
+    let t = txs(&advance(&mut d, &mut rng, 2 * S, 30 * S));
+    assert_eq!(send_counter(&t[0].1), store::SEND_RESERVE + 1);
+    assert!(open_announce(&t[0].1).1.depot_time >= r);
+
+    // Stamped with the new time, it is answered.
+    let fresh = request(
+        10,
+        s.depot_time,
+        epoch,
+        Op::List { since: 0, max: 4 },
+        &path(&[1, 2]),
+    );
+    let t = txs(&d.on_raw(30 * S, &fresh, &mut rng));
+    assert_eq!(open_list(&t[0].1).1.through, 4);
+}
+
+fn new_epoch_after(
+    mut store: MemStore,
+    persisted: DepotPersist,
+    old: StoreEpoch,
+    rng: &mut Xorshift,
+) -> Depot<MemStore> {
+    assert!(matches!(store.restart(), Recovery::NewLog(_)));
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted));
+    // The new epoch is persisted before anything is stored or sent.
+    assert_eq!(d.on_tick(0, rng), vec![DepotOutput::Persist]);
+    assert_eq!(d.epoch(), None);
+    assert!(d.on_raw(S, &grp(77, &Path::empty(2)), rng).is_empty());
+    let rec = d.persist().unwrap();
+    assert_ne!(rec.epoch, old);
+    assert!(rec.earlier.contains(&old));
+    d.persist_done(S, true, rng);
+    assert_eq!(d.epoch(), Some(rec.epoch));
+    d
+}
+
+#[test]
+fn store_loss_starts_a_new_epoch() {
+    let mut rng = rng();
+    let (d, _) = with_three(&mut rng);
+    let old = d.epoch().unwrap();
+    let (mut store, persisted) = d.into_parts();
+    store.lose_log();
+    let mut d = new_epoch_after(store, persisted.unwrap(), old, &mut rng);
+    let epoch = d.epoch().unwrap();
+    assert_eq!(d.store().held(0), 0);
+
+    // An old-epoch request learns the new epoch from a code 1 status.
+    let r = request(
+        1,
+        stamp(MIN),
+        old,
+        Op::List { since: 0, max: 4 },
+        &path(&[1, 2]),
+    );
+    let t = txs(&d.on_raw(MIN, &r, &mut rng));
+    let (h, s) = open_status(&t[0].1);
+    assert_eq!((h.epoch, s.code), (epoch, StatusCode::Stale));
+
+    // Stores again, arrival index from 1 and counters from the start.
+    d.on_raw(MIN, &grp(1, &Path::empty(2)), &mut rng);
+    assert_eq!(d.store().newest_index(0), 1);
+    let t = txs(&advance(&mut d, &mut rng, MIN, MIN + 30 * S));
+    let (h, a) = open_announce(&t[0].1);
+    assert_eq!(
+        (h.epoch, send_counter(&t[0].1), a.newest_index),
+        (epoch, 1, 1)
+    );
+}
+
+#[test]
+fn lost_head_segment_starts_a_new_epoch() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let old = d.epoch().unwrap();
+    advance(&mut d, &mut rng, S, 2 * HOUR);
+    let (mut store, persisted) = d.into_parts();
+    store.lose_head();
+    let d = new_epoch_after(store, persisted.unwrap(), old, &mut rng);
+    assert_eq!(d.store().held(0), 0);
+    assert_eq!(d.state(), DepotState::Running);
+}
+
+#[test]
+fn log_lost_while_running_is_stuck_then_a_new_epoch() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let old = d.epoch().unwrap();
+    d.store_mut().lose_log();
+    let out = d.on_raw(MIN, &grp(9, &Path::empty(2)), &mut rng);
+    assert_eq!(out, vec![DepotOutput::StateChanged(DepotState::Stuck)]);
+    let out = d.on_tick(MIN + STUCK_RETRY, &mut rng);
+    assert_eq!(
+        out,
+        vec![
+            DepotOutput::StateChanged(DepotState::Running),
+            DepotOutput::Persist
+        ]
+    );
+    d.persist_done(MIN + STUCK_RETRY, true, &mut rng);
+    let epoch = d.epoch().unwrap();
+    assert_ne!(epoch, old);
+    assert!(d.persist().unwrap().earlier.contains(&old));
+}
+
+#[test]
+fn a_failed_record_write_is_retried_and_nothing_is_used_until_durable() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    assert_eq!(d.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
+    let mut now = 0;
+    for wait in [S, 10 * S, MIN, 10 * MIN, 10 * MIN] {
+        assert!(d.persist_done(now, false, &mut rng).is_empty());
+        assert_eq!(d.next_deadline(), Some(now + wait));
+        assert!(d.on_tick(now + wait - 1, &mut rng).is_empty());
+        now += wait;
+        assert_eq!(d.on_tick(now, &mut rng), vec![DepotOutput::Persist]);
+        assert!(d.on_raw(now, &grp(1, &Path::empty(2)), &mut rng).is_empty());
+    }
+    d.persist_done(now, true, &mut rng);
+    assert!(d.epoch().is_some());
+    d.on_raw(now, &grp(1, &Path::empty(2)), &mut rng);
+    assert_eq!(d.store().held(0), 1);
+}
+
+// ----- provisioning and revocation -----
+
+#[test]
+fn provisioning_bytes_and_revocation_by_invite_version() {
+    let mut rng = rng();
+    let areas = vec![path(&[0xc1, 0xc2]), path(&[0xd1, 0xd2, 0xe1, 0xe2])];
+    let prov = Provisioning {
+        keys: keys(),
+        area_paths: areas.clone(),
+    };
+    let bytes = prov.to_bytes().unwrap();
+    assert_eq!(bytes.len(), 86 + 3 + 5);
+    let back = Provisioning::from_bytes(&bytes).unwrap();
+    assert_eq!(back.area_paths, areas);
+    assert_eq!(back.keys.depot_id, ID);
+    assert!(Provisioning::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+
+    let mut d = Depot::with_slot(back.keys, back.area_paths, mem(), 0);
+    d.on_tick(0, &mut rng);
+    d.persist_done(0, true, &mut rng);
+    let epoch = d.epoch().unwrap();
+
+    // Idle announcements go zero-hop and along each provisioned area path.
+    let t = txs(&advance(&mut d, &mut rng, 0, 31 * MIN));
+    let vias: Vec<Vec<u8>> = t.iter().map(|(_, r)| r.path.bytes().to_vec()).collect();
+    assert_eq!(
+        vias,
+        vec![vec![], vec![0xc1, 0xc2], vec![0xd1, 0xd2, 0xe1, 0xe2]]
+    );
+
+    // The organiser revokes the depot: invite version 2 without it. The
+    // depot does not read invites; it stores the update like any packet.
+    let mut invite = Invite {
+        version: 1,
+        secret: ChannelSecret(SECRET),
+        valid_from: 0,
+        valid_until: u32::MAX,
+        depots: heapless::Vec::from_slice(&[ID]).unwrap(),
+        region: heapless::String::new(),
+        event_name: heapless::String::new(),
+    };
+    let update = InviteUpdate {
+        version: 2,
+        valid_until: u32::MAX,
+        depots: heapless::Vec::from_slice(&[DepotId([0x55; 4])]).unwrap(),
+    };
+    assert!(invite.apply_update(&update));
+    assert!(!invite.depots.contains(&d.depot_id()));
+    let now = 32 * MIN;
+    d.on_raw(now, &grp(3, &Path::empty(2)), &mut rng);
+    assert_eq!(d.store().held(0), 1);
+
+    // After the event the organiser removes the channel; a replacement
+    // depot ID provisioned into the slot gets a new epoch, and requests
+    // sealed for the old depot are ignored.
+    let store = d.remove().unwrap();
+    assert_eq!(store.epoch(0), None);
+    let new_id = DepotId([0x55; 4]);
+    let mut d = Depot::with_slot(
+        DepotChannelKeys::for_depot(&member(), new_id),
+        vec![],
+        store,
+        0,
+    );
+    d.on_tick(now, &mut rng);
+    d.persist_done(now, true, &mut rng);
+    assert_ne!(d.epoch(), Some(epoch));
+    let r = request(
+        1,
+        stamp(now),
+        epoch,
+        Op::List { since: 0, max: 4 },
+        &path(&[1, 2]),
+    );
+    assert!(d.on_raw(now, &r, &mut rng).is_empty());
+}
+
+#[test]
+fn persist_record_round_trip_and_newer_version() {
+    let p = DepotPersist {
+        slot: 3,
+        epoch: StoreEpoch(0xbeef),
+        earlier: heapless::Vec::from_slice(&[StoreEpoch(1), StoreEpoch(2)]).unwrap(),
+    };
+    let b = p.to_bytes();
+    assert_eq!(b.len(), 9);
+    assert_eq!(DepotPersist::from_bytes(&b).unwrap(), p);
+    let mut newer = b.clone();
+    newer[0] = 2;
+    assert_eq!(DepotPersist::from_bytes(&newer), Err(Error::UnknownVersion));
+    assert_eq!(DepotPersist::from_bytes(&b[..8]), Err(Error::BadLength));
+}
+
+// ----- area push -----
+
+#[cfg(feature = "raptorq")]
+#[test]
+fn push_sends_a_batch_then_symbols_and_needs_get_at_most_3_rounds() {
+    use crate::fec::push::BatchDecoder;
+    use crate::link::{open_batch, open_push_symbol};
+
+    let mut rng = rng();
+    let (mut d, pkts) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let before = d.send_counter();
+    let push = request(
+        1,
+        stamp(now),
+        epoch,
+        Op::Push {
+            since: 0,
+            lacking: 1,
+        },
+        &reply,
+    );
+    let t = txs(&d.on_raw(now, &push, &mut rng));
+    // The batch, then lacking + 2 repair symbols.
+    assert_eq!(t.len(), 4);
+    assert_eq!(
+        d.send_counter(),
+        before + 1,
+        "a batch takes a send counter value"
+    );
+    assert_eq!(t[0].0, Priority::Replay);
+    let (h, batch) = open_batch(&keys().link, &t[0].1.payload).unwrap();
+    assert_eq!(h.epoch, epoch);
+    assert_eq!(batch.k, 3);
+    // A listener holding packets 0 and 2 decodes packet 1 from the repairs.
+    let held = |p: &Prefix| {
+        [0, 2]
+            .iter()
+            .map(|&i| &pkts[i])
+            .find(|r| hash_of(r).prefix() == *p)
+            .map(|r| r.payload.to_vec())
+    };
+    let mut dec = BatchDecoder::with_batch(&batch, held);
+    for (p, raw) in &t[1..] {
+        assert_eq!(*p, Priority::PushSymbol);
+        assert_eq!(raw.path.bytes(), &[1, 2]);
+        let (_, sym) = open_push_symbol(&keys().link, &raw.payload).unwrap();
+        assert!(sym.esi >= 3);
+        dec.add_symbol(sym.esi, &sym.symbol);
+    }
+    let out = dec.decode().unwrap();
+    assert!(out.iter().any(|p| p[..] == pkts[1].payload[..]));
+
+    // A need with a missing bitmap gets exactly those source symbols.
+    let need = |tag, missing| {
+        request(
+            tag,
+            stamp(now),
+            epoch,
+            Op::Need {
+                batch_id: batch.batch_id,
+                count: 1,
+                missing,
+            },
+            &reply,
+        )
+    };
+    let t = txs(&d.on_raw(now, &need(2, 0b010), &mut rng));
+    let esis: Vec<u16> = t
+        .iter()
+        .map(|(_, r)| open_push_symbol(&keys().link, &r.payload).unwrap().1.esi)
+        .collect();
+    assert_eq!(esis, vec![1]);
+    // An empty bitmap gets count + 1 repairs; three rounds, then nothing.
+    assert_eq!(txs(&d.on_raw(now, &need(3, 0), &mut rng)).len(), 2);
+    assert_eq!(txs(&d.on_raw(now, &need(4, 0), &mut rng)).len(), 2);
+    assert!(d.on_raw(now, &need(5, 0), &mut rng).is_empty());
+    // A need for a batch the depot does not have is ignored.
+    let unknown = request(
+        6,
+        stamp(now),
+        epoch,
+        Op::Need {
+            batch_id: 0x7777,
+            count: 1,
+            missing: 0,
+        },
+        &reply,
+    );
+    assert!(d.on_raw(now, &unknown, &mut rng).is_empty());
+}
+
+// ----- transmit order and bounds -----
+
+#[test]
+fn outputs_waiting_together_come_out_in_transmit_order() {
+    let mut rng = rng();
+    let (mut d, pkts) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let prefixes: heapless::Vec<Prefix, 16> = pkts
+        .iter()
+        .map(|p| hash_of(p).prefix())
+        .chain([Prefix([0; 4])])
+        .collect();
+    let r = request(
+        1,
+        stamp(10 * S),
+        epoch,
+        Op::Get { prefixes },
+        &path(&[1, 2]),
+    );
+    let order: Vec<Priority> = txs(&d.on_raw(10 * S, &r, &mut rng))
+        .iter()
+        .map(|(p, _)| *p)
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            Priority::Status,
+            Priority::Replay,
+            Priority::Replay,
+            Priority::Replay
+        ]
+    );
+    let mut sorted = order.clone();
+    sorted.sort();
+    assert_eq!(order, sorted);
+}
+
+#[test]
+fn a_get_never_makes_more_than_17_packets() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let mut prefixes: heapless::Vec<Prefix, 16> = heapless::Vec::new();
+    for n in 0..16u8 {
+        let p = grp(n, &Path::empty(2));
+        d.on_raw(S, &p, &mut rng);
+        prefixes.push(hash_of(&p).prefix()).unwrap();
+    }
+    let epoch = d.epoch().unwrap();
+    let r = request(
+        1,
+        stamp(10 * S),
+        epoch,
+        Op::Get { prefixes },
+        &path(&[1, 2]),
+    );
+    let t = txs(&d.on_raw(10 * S, &r, &mut rng));
+    assert_eq!(t.len(), 16);
+    assert!(t.iter().all(|(p, _)| *p == Priority::Replay));
+}
