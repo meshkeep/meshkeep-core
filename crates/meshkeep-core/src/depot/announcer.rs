@@ -16,8 +16,11 @@ use crate::types::{DepotId, Path, Prefix};
 
 /// Prefixes in one announcement.
 pub const MAX_PREFIXES: usize = 16;
-/// Queued prefixes kept; the oldest is dropped beyond this.
-pub const MAX_QUEUED: usize = 64;
+/// Queued prefixes kept. When full, the oldest already-announced prefix (waiting only
+/// for its second announcement) is evicted first. A never-announced prefix is dropped
+/// only if every entry is unannounced, which needs this many arrivals between two
+/// polls; it is then counted, see [`Announcer::dropped_unannounced`].
+pub const MAX_QUEUED: usize = 256;
 /// Remembered arrival and reply areas; the one expiring soonest is dropped beyond this.
 pub const MAX_DYNAMIC_AREAS: usize = 32;
 /// Provisioned area paths kept.
@@ -57,7 +60,7 @@ impl Default for AnnounceTimers {
 pub struct AnnouncePlan {
     /// Empty (no hops) means zero-hop.
     pub via: Path,
-    pub prefixes: heapless::Vec<Prefix, 16>,
+    pub prefixes: heapless::Vec<Prefix, MAX_PREFIXES>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +99,7 @@ pub struct Announcer {
     hold_deadline: Option<Millis>,
     idle_at: Option<Millis>,
     seq: u64,
+    dropped: u64,
 }
 
 fn id_value(id: DepotId) -> u32 {
@@ -143,6 +147,7 @@ impl Announcer {
             hold_deadline: None,
             idle_at: None,
             seq: 0,
+            dropped: 0,
         }
     }
 
@@ -162,7 +167,13 @@ impl Announcer {
             None
         };
         if self.queue.len() >= MAX_QUEUED {
-            self.queue.remove(0);
+            let victim = self.queue.iter().position(|q| q.round == 1).unwrap_or(0);
+            if self.queue[victim].round == 0 {
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.queue.remove(victim);
+            // Drain as fast as possible.
+            self.hold_deadline = Some(now);
         }
         self.seq = self.seq.wrapping_add(1);
         self.queue.push(Queued {
@@ -175,6 +186,12 @@ impl Announcer {
         if self.hold_deadline.is_none() {
             self.hold_deadline = Some(now.saturating_add(self.timers.hold));
         }
+    }
+
+    /// Never-announced prefixes lost to queue overflow; zero unless the caller
+    /// stopped polling while over [`MAX_QUEUED`] packets arrived.
+    pub fn dropped_unannounced(&self) -> u64 {
+        self.dropped
     }
 
     /// A reply went along `path` (the path the reply took): remember it as an area.
@@ -305,7 +322,13 @@ impl Announcer {
             if self.suppressed(now, &prefixes) {
                 return Vec::new();
             }
-            let areas: Vec<Path> = self.areas.iter().map(|a| a.path.clone()).collect();
+            // Provisioned paths only (spec); remembered areas serve HOLD announcements.
+            let areas: Vec<Path> = self
+                .areas
+                .iter()
+                .filter(|a| a.expires.is_none())
+                .map(|a| a.path.clone())
+                .collect();
             let mut plans = Vec::new();
             plans.push(self.plan(None, &prefixes));
             for a in merge(areas) {
@@ -367,7 +390,9 @@ impl Announcer {
     }
 
     /// A lower-ID depot announced zero-hop within the window, and it listed
-    /// every prefix we would announce.
+    /// every prefix we would announce. A peer lists at most 16 prefixes, so
+    /// "prefixes the other did not list" can only be judged on the prefixes
+    /// this announcement would carry, not on everything held.
     fn suppressed(&self, now: Millis, prefixes: &[Prefix]) -> bool {
         let fresh = |p: &&Peer| now.saturating_sub(p.at) <= self.timers.peer_window;
         self.peers.iter().any(|p| fresh(&p))
@@ -379,9 +404,12 @@ impl Announcer {
             })
     }
 
-    fn plan(&self, via: Option<Path>, prefixes: &heapless::Vec<Prefix, 16>) -> AnnouncePlan {
-        let via = via
-            .unwrap_or_else(|| Path::empty(self.areas.first().map_or(1, |a| a.path.hash_size())));
+    fn plan(
+        &self,
+        via: Option<Path>,
+        prefixes: &heapless::Vec<Prefix, MAX_PREFIXES>,
+    ) -> AnnouncePlan {
+        let via = via.unwrap_or_else(|| Path::empty(1));
         AnnouncePlan {
             via,
             prefixes: prefixes.clone(),
@@ -524,40 +552,85 @@ mod tests {
     }
 
     #[test]
+    fn idle_uses_provisioned_paths_only() {
+        let mut a = ann(vec![path(&[7])]);
+        a.on_stored(0, p(1), &path(&[1, 2]));
+        a.on_reply_path(0, &path(&[4, 5]));
+        a.poll(20_000, none);
+        a.poll(80_000, none);
+        let plans = a.poll(80_000 + 1_800_000, none);
+        assert_eq!(vias(&plans), vec![vec![], vec![7]]);
+    }
+
+    #[test]
     fn arrival_and_reply_areas_expire_provisioned_do_not() {
         let mut a = ann(vec![path(&[7])]);
         a.on_stored(0, p(1), &path(&[1, 2]));
         a.on_reply_path(0, &path(&[4, 5]));
-        // Drain the hold rounds.
-        a.poll(20_000, none);
-        a.poll(80_000, none);
-        let ttl = 6 * 3_600_000;
-        // Idle announcements are due 30 minutes after the last one at 80 s.
-        let mut t = 80_000;
-        let mut first = true;
-        while t + 1_800_000 < ttl {
-            t += 1_800_000;
-            let plans = a.poll(t, none);
-            if first {
-                assert_eq!(vias(&plans), vec![vec![], vec![7], vec![2, 1], vec![4, 5]]);
-                first = false;
-            }
-        }
-        // The last poll before expiry still lists the remembered areas.
-        assert_eq!(a.poll(t + 1_800_000, none).len(), 2);
+        let paths = |a: &Announcer| -> Vec<Vec<u8>> {
+            a.areas.iter().map(|x| x.path.bytes().to_vec()).collect()
+        };
+        assert_eq!(paths(&a), vec![vec![7], vec![2, 1], vec![4, 5]]);
+        let ttl = AnnounceTimers::default().area_ttl;
+        a.poll(ttl - 1, none);
+        assert_eq!(paths(&a), vec![vec![7], vec![2, 1], vec![4, 5]]);
+        a.poll(ttl, none);
+        assert_eq!(paths(&a), vec![vec![7]]);
+        a.poll(ttl * 10, none);
+        assert_eq!(paths(&a), vec![vec![7]]);
     }
 
     #[test]
     fn bounded_memory() {
-        let mut a = ann(vec![]);
-        for i in 0..200u32 {
+        let mut a = Announcer::new(DepotId([0, 0, 1, 0]), vec![], AnnounceTimers::default());
+        for i in 0..2000u32 {
             let n = i as u8;
             a.on_stored(0, Prefix([n, (i >> 8) as u8, 1, 0]), &path(&[n, 1]));
             a.on_reply_path(0, &path(&[n, 2]));
-            a.on_peer_announce(0, DepotId([1, (i % 7) as u8, 0, 0]), true, &[]);
+            a.on_peer_announce(0, DepotId([n, (i >> 8) as u8, 0, 0]), true, &[]);
         }
         assert!(a.queue.len() <= MAX_QUEUED);
         assert!(a.areas.len() <= MAX_DYNAMIC_AREAS);
-        assert!(a.peers.len() <= MAX_PEERS);
+        assert_eq!(a.peers.len(), MAX_PEERS);
+    }
+
+    #[test]
+    fn overflow_evicts_announced_before_unannounced() {
+        let mut a = ann(vec![]);
+        for i in 0..10u8 {
+            a.on_stored(0, Prefix([i, 0, 9, 0]), &Path::empty(1));
+        }
+        // Two polls: 10 prefixes are now waiting for their second announcement.
+        a.poll(20_000, none);
+        for i in 0..MAX_QUEUED {
+            a.on_stored(
+                30_000,
+                Prefix([i as u8, (i >> 8) as u8, 8, 0]),
+                &Path::empty(1),
+            );
+        }
+        assert_eq!(a.dropped_unannounced(), 0);
+        let mut seen = 0;
+        let mut t = 30_000;
+        while seen < MAX_QUEUED && t < 1_000_000 {
+            t = a.next_deadline().unwrap().max(t);
+            for plan in a.poll(t, none) {
+                seen += plan.prefixes.iter().filter(|x| x.0[2] == 8).count();
+            }
+        }
+        // Every new packet was announced at least once (zero-hop plans, both rounds).
+        assert!(seen >= MAX_QUEUED);
+        assert_eq!(a.dropped_unannounced(), 0);
+    }
+
+    #[test]
+    fn overflow_of_unannounced_is_counted() {
+        let mut a = ann(vec![]);
+        for i in 0..MAX_QUEUED + 3 {
+            a.on_stored(0, Prefix([i as u8, (i >> 8) as u8, 7, 0]), &Path::empty(1));
+        }
+        assert_eq!(a.dropped_unannounced(), 3);
+        assert_eq!(a.queue.len(), MAX_QUEUED);
+        assert_eq!(a.next_deadline(), Some(0));
     }
 }
