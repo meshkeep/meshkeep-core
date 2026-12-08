@@ -1719,3 +1719,108 @@ fn held_with_attempts_used_up_checks_at_most_once_per_check_max() {
     assert!(checks <= 8, "{checks} checks in 4 h");
     assert!(events <= 16, "{events} state events in 4 h");
 }
+
+// ---- Channel view fed by the outbox ----
+
+mod view_feed {
+    use super::*;
+    use crate::view::{ChannelView, ViewItem};
+
+    fn feed(v: &mut ChannelView, out: &[OutboxOutput]) {
+        for o in out {
+            v.apply(o);
+        }
+    }
+
+    /// Sends a text and puts it in the view as queued.
+    fn send(h: &mut H, v: &mut ChannelView, text: &str) -> (MessageId, Vec<OutboxOutput>) {
+        let (id, out) = h.send(text);
+        v.insert_own(&id, h.wall(), text, h.wall());
+        feed(v, &out);
+        (id, out)
+    }
+
+    fn shown(v: &ChannelView) -> Option<OutboxState> {
+        v.items().into_iter().find_map(|i| match i {
+            ViewItem::Message { state, .. } => state,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn queued_sent_stored_then_kept_max_retired() {
+        let mut h = H::new(&[D1]);
+        let mut v = ChannelView::new();
+        let mut d = Depot::new(D1, E1);
+        h.confirm(D1, E1);
+        let (_, out) = send(&mut h, &mut v, "hello");
+        assert_eq!(shown(&v), Some(OutboxState::Queued));
+        d.store(&out);
+        let f = floods(&out);
+        feed(&mut v, &h.heard(&echo(&f[0])));
+        assert_eq!(shown(&v), Some(OutboxState::Sent));
+        feed(&mut v, &h.heard(&d.announce()));
+        assert_eq!(shown(&v), Some(OutboxState::Stored(1)));
+        feed(&mut v, &h.advance(h.timers.keep_max));
+        assert_eq!(shown(&v), Some(OutboxState::Retired { expired: false }));
+        assert!(h.ob.is_empty());
+    }
+
+    #[test]
+    fn waiting_then_held_then_discarded() {
+        let mut h = H::new(&[D1]);
+        let mut v = ChannelView::new();
+        let (id, _) = send(&mut h, &mut v, "hello");
+        feed(&mut v, &h.advance(h.timers.check0));
+        assert_eq!(shown(&v), Some(OutboxState::Waiting));
+        feed(&mut v, &h.advance(h.timers.no_depot_wait));
+        assert_eq!(shown(&v), Some(OutboxState::Held));
+        feed(&mut v, &h.input(OutboxInput::Discard { message: id }));
+        assert_eq!(h.ob.state(&id), None);
+        assert_eq!(shown(&v), Some(OutboxState::Discarded));
+    }
+
+    #[test]
+    fn restart_keeps_stored_and_discard_survives() {
+        let (mut h, _, _, id) = stored_at_both();
+        let mut v = ChannelView::new();
+        v.insert_own(&id, h.wall(), "hello", h.wall());
+        v.set_state(&id, Some(OutboxState::Stored(2)));
+        let value = encode_record(&h.ob.messages[0].clone());
+        feed(&mut v, &h.restart(&[value]));
+        assert_eq!(shown(&v), Some(OutboxState::Stored(2)));
+        // Discard is only refused for Stored, so use a held one.
+        let mut h = H::new(&[D1]);
+        let mut v = ChannelView::new();
+        let (id, _) = send(&mut h, &mut v, "x");
+        feed(&mut v, &h.advance(h.timers.check0 + h.timers.no_depot_wait));
+        feed(&mut v, &h.input(OutboxInput::Discard { message: id }));
+        feed(&mut v, &h.restart(&[]));
+        assert_eq!(shown(&v), Some(OutboxState::Discarded));
+    }
+
+    #[test]
+    fn evicted_everywhere_is_shown_expired() {
+        let (mut h, mut d1, mut d2, id) = stored_at_both();
+        let mut v = ChannelView::new();
+        v.insert_own(&id, h.wall(), "hello", h.wall());
+        v.set_state(&id, Some(OutboxState::Stored(2)));
+        h.advance(3 * 60 * MIN);
+        d1.oldest_age = 6;
+        let out = h.heard(&d1.announce_via(&empty_path(), &empty_path(), &[]));
+        d1.held.clear();
+        let st = d1.answer(&out, StatusCode::Done).unwrap();
+        feed(&mut v, &h.heard(&st));
+        d2.oldest_age = 6;
+        let out = h.heard(&d2.announce_via(&empty_path(), &empty_path(), &[]));
+        let st = d2.answer(&out, StatusCode::Done).unwrap();
+        feed(&mut v, &h.heard(&st));
+        assert_eq!(shown(&v), Some(OutboxState::Stored(1)));
+        h.advance(h.timers.check_max);
+        let out = h.heard(&d2.announce_via(&empty_path(), &empty_path(), &[]));
+        d2.held.clear();
+        let st = d2.answer(&out, StatusCode::Done).unwrap();
+        feed(&mut v, &h.heard(&st));
+        assert_eq!(shown(&v), Some(OutboxState::Retired { expired: true }));
+    }
+}
