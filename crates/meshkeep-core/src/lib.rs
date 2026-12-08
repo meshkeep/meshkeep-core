@@ -20,6 +20,8 @@ pub mod link;
 #[cfg(feature = "alloc")]
 pub mod message;
 #[cfg(feature = "alloc")]
+pub mod outbox;
+#[cfg(feature = "alloc")]
 pub mod paths;
 pub mod raw;
 pub mod record;
