@@ -247,6 +247,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshkeep-host"
+version = "0.0.0"
+dependencies = [
+ "meshkeep-core",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,10 @@
+[package]
+name = "meshkeep-host"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Meshkeep host depot: file-backed storage"
+
+[dependencies]
+meshkeep-core = { path = "../meshkeep-core", features = ["std"] }
