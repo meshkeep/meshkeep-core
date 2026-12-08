@@ -1505,17 +1505,22 @@ fn attempt_values_are_never_reused_after_restart() {
     let st = d.answer(&out, StatusCode::Done).unwrap();
     let out = h.heard(&st);
     assert_eq!(attempt_of(&resends(&out)[0]), 1);
-    // The record written at the flood reserves attempts 0 to 7.
+    // Attempt 1 was persisted before it went out.
+    let rec = persists(&out).pop().expect("record before the resend");
     let id = h.ob.messages[0].id;
-    let rec = encode_record(&h.ob.messages[0]);
     h.restart(&[rec]);
     h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
     let out = next_check(&mut h, &d);
+    let (req, _, _) = d.check_in(&out).unwrap();
+    let Op::Check { hashes } = &req.op else {
+        panic!()
+    };
+    assert_eq!(hashes.len(), 2, "only the values sent: 1 and 0");
     let st = d.answer(&out, StatusCode::Done).unwrap();
     let out = h.heard(&st);
     let r = resends(&out);
-    assert_eq!(attempt_of(&r[0]), 8, "first value past the reservation");
-    // That value was reserved before it went out.
+    assert_eq!(attempt_of(&r[0]), 2, "last value sent plus one");
+    // That value was persisted before it went out.
     let p = out
         .iter()
         .position(|o| matches!(o, OutboxOutput::Persist { .. }))
@@ -1657,4 +1662,60 @@ fn invite_region_scopes_the_flood() {
     };
     assert_eq!(raw[0], 0x18);
     assert_eq!(raw[5], 0x40);
+}
+
+#[cfg(feature = "raptorq")]
+#[test]
+fn restarted_long_message_checks_only_values_sent() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let text: String = core::iter::repeat_n('z', 300).collect();
+    let (id, out) = h.send(&text);
+    d.store(&out);
+    let recs = persists(&out);
+    for _ in 0..3 {
+        h.restart(&recs);
+    }
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    let (req, _, _) = d.check_in(&out).unwrap();
+    let Op::Check { hashes } = &req.op else {
+        panic!()
+    };
+    assert_eq!(hashes.len(), 5, "attempt 0 of each piece");
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[test]
+fn held_with_attempts_used_up_checks_at_most_once_per_check_max() {
+    let (mut h, d, id, mut out) = checking_setup();
+    loop {
+        let st = d.answer(&out, StatusCode::Done).unwrap();
+        h.heard(&st);
+        if h.ob.state(&id) != Some(OutboxState::Checking) {
+            break;
+        }
+        out = next_check(&mut h, &d);
+    }
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    let mut d = d;
+    let mut checks = 0;
+    let mut events = 0;
+    // Announcements a minute apart for 4 hours; the depot answers each check.
+    for _ in 0..240 {
+        let mut o = h.advance(MIN);
+        o.extend(h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[])));
+        o.extend(h.tick());
+        events += states(&o).len();
+        if let Some(st) = d.answer(&o, StatusCode::Done) {
+            checks += 1;
+            events += states(&h.heard(&st)).len();
+        }
+    }
+    assert!(checks <= 8, "{checks} checks in 4 h");
+    assert!(events <= 16, "{events} state events in 4 h");
 }

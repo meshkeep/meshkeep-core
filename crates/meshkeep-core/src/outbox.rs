@@ -15,8 +15,9 @@
 //! epoch, that it no longer holds the piece.
 //!
 //! Persistence follows the core interface: a [`OutboxOutput::Persist`] is
-//! emitted when a message is created, before its first send, before a new
-//! block of attempt values is used, when a resend to a depot is confirmed
+//! emitted when a message is created, before its first send, before each
+//! new attempt value is sent (checks name only values persisted as sent),
+//! when a resend to a depot is confirmed
 //! (at most twice per depot), when it is Stored or its custody changes while
 //! Stored, when it leaves Stored, and (with an empty value) when it is
 //! retired or discarded. [`OutboxOutput::PersistStream`] carries the sender
@@ -59,9 +60,6 @@ pub const MAX_PINNED: usize = 8;
 const MAX_PIECES: usize = 5;
 /// Attempt values per piece: 0 to 15.
 const ATTEMPTS: u8 = 16;
-/// Attempt values reserved per record write, so none is reused after a
-/// restart and a record is written at most twice per piece for them.
-const ATTEMPT_BLOCK: u8 = 8;
 /// Confirmed epochs remembered per depot, newest last.
 const MAX_EPOCHS: usize = 8;
 /// Resends awaiting confirmation, per message.
@@ -266,9 +264,6 @@ struct Piece {
     reuse: u8,
     /// Resends confirmed sent, per depot. Persisted.
     confirmed: heapless::Vec<(DepotId, u8), MAX_PINNED>,
-    /// Attempt values below this are reserved in the persisted record:
-    /// a new value at or above it is written first.
-    reserved: u8,
 }
 
 impl Piece {
@@ -282,7 +277,6 @@ impl Piece {
             flood_handle: None,
             reuse: 0,
             confirmed: heapless::Vec::new(),
-            reserved: 0,
         }
     }
 
@@ -1190,6 +1184,7 @@ impl Outbox {
         if self.messages[i].phase != Phase::Checking {
             return;
         }
+        let backoff_before = self.messages[i].backoff;
         {
             let m = &mut self.messages[i];
             m.backoff = self.timers.check0;
@@ -1243,11 +1238,17 @@ impl Outbox {
                 })
         });
         if used_up || too_long {
+            // Nothing left to send: keep backing off, so announcements bring
+            // at most one check per `CHECK_MAX`.
+            let check_max = self.timers.check_max;
+            let m = &mut self.messages[i];
+            m.next_allowed = Some(now.saturating_add(backoff_before));
+            m.backoff = backoff_before.saturating_mul(2).min(check_max);
             self.enter_held(i, out);
             return;
         }
         let mut sends: heapless::Vec<(u8, u8), MAX_PIECES> = heapless::Vec::new();
-        let mut reserve = false;
+        let mut spent = false;
         {
             let m = &mut self.messages[i];
             for (j, p) in m.pieces.iter_mut().enumerate() {
@@ -1265,15 +1266,13 @@ impl Outbox {
                         }
                         Err(_) => continue,
                     }
-                    if a >= p.reserved {
-                        p.reserved = a.saturating_add(ATTEMPT_BLOCK).min(ATTEMPTS);
-                        reserve = true;
-                    }
+                    spent = true;
                     a
                 };
                 let _ = sends.push((j as u8, value));
             }
-            if reserve {
+            if spent {
+                // Every new attempt value is durable before it is sent.
                 persist(m, out);
             }
         }
@@ -1530,7 +1529,6 @@ impl Outbox {
                     if p.hashes.is_empty() {
                         let _ = p.hashes.push(hash);
                     }
-                    p.reserved = p.reserved.max(ATTEMPT_BLOCK);
                     payloads.push((j, payload));
                 }
             }
@@ -2394,7 +2392,7 @@ fn encode_record(m: &Message) -> Vec<u8> {
     w.extend_from_slice(m.text.as_bytes());
     w.push(m.pieces.len() as u8);
     for p in &m.pieces {
-        w.push(p.reserved);
+        w.push(p.sent());
         w.push(u8::from(p.evicted));
         w.push(p.confirmed.len() as u8);
         for (d, n) in &p.confirmed {
@@ -2452,19 +2450,16 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
     let mut pieces = Vec::with_capacity(np);
     for rec in records {
         let mut p = Piece::new(rec);
-        let reserved = r.u8()?;
-        if reserved > ATTEMPTS {
+        // Attempt values sent: each is persisted before it goes out, so the
+        // next new value after a restart is this count.
+        let sent = r.u8()?;
+        if sent > ATTEMPTS || (flags & 1 == 0 && sent != 0) {
             return Err(Error::Invalid("attempts"));
         }
-        // Every value below the high-water mark counts as used, so none is
-        // spent twice whatever was sent before the restart.
-        if flags & 1 != 0 {
-            for a in 0..reserved {
-                let (_, h) = attempt(keys, &p.record, a)?;
-                let _ = p.hashes.push(h);
-            }
+        for a in 0..sent {
+            let (_, h) = attempt(keys, &p.record, a)?;
+            let _ = p.hashes.push(h);
         }
-        p.reserved = reserved;
         p.evicted = r.u8()? != 0;
         let nconf = r.u8()?;
         for _ in 0..nconf {
@@ -2482,7 +2477,7 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
                 attempt: r.u8()?,
                 evicted: r.u8()? != 0,
             };
-            if c.attempt >= reserved {
+            if c.attempt >= sent {
                 return Err(Error::Invalid("attempt"));
             }
             p.custody.push(c).map_err(|_| Error::Invalid("custody"))?;
