@@ -8,6 +8,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod channel;
+#[cfg(feature = "alloc")]
+pub mod depot;
 pub mod error;
 pub mod fec;
 pub mod identity;
