@@ -14,9 +14,10 @@
 //! (ADR 0016).
 //!
 //! A depot cannot check the outer MAC, so it stores and serves the canonical
-//! form, with the MAC field zeroed (ADR 0032). [`open`] accepts that form on
-//! its trailer and the caller's inner tag check, and [`restore_mac`] rebuilds
-//! the MeshCore packet from it.
+//! form, with the MAC field zeroed (ADR 0032). [`open`] does not test the
+//! MAC at all: a copy from a depot or from the air is accepted on its trailer
+//! and the caller's inner tag check, whatever its MAC bytes, and
+//! [`restore_mac`] rebuilds the MeshCore packet when it is needed.
 
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
@@ -88,21 +89,20 @@ fn seal_fields(keys: &MemberKeys, data_type: u16, data_len: u8, body: &[u8]) -> 
     payload
 }
 
-/// Member side: checks the channel hash, the outer MAC, the trailer, then
-/// decrypts and checks `data_type` and `data_len`.
+/// Member side: checks the channel hash, the trailer, then decrypts and
+/// checks `data_type` and `data_len`. The caller checks the inner tag.
 ///
-/// The MAC field must be MeshCore's MAC over `C || T` or zero. Zero is the
-/// canonical form a depot stores, replays and pushes (ADR 0032): the trailer
-/// under `K_depot` authenticates `C` and the caller checks the inner tag, so
-/// nothing is lost by not having the MAC. Any other MAC value is
-/// [`Error::BadMac`]. Either way the record is the same, and its packet is
-/// named by its content hash.
+/// The outer MAC is not a test (state machines, member sync "Verify"): the
+/// canonical form a depot serves has it zeroed, and a copy with wrong MAC
+/// bytes heard first must not cost the member the message. The trailer
+/// under `K_depot` authenticates `C`, and every copy names the same packet
+/// by its content hash.
 pub fn open(keys: &MemberKeys, payload: &[u8]) -> Result<Vec<u8, 141>, Error> {
     let (channel_hash, rest) = payload.split_first().ok_or(Error::Truncated)?;
     if rest.len() < MAC_LEN {
         return Err(Error::Truncated);
     }
-    let (mac, ct) = rest.split_at(MAC_LEN);
+    let ct = &rest[MAC_LEN..];
     // ct is C || T: one or more cipher blocks plus the 16-byte trailer.
     if ct.len() < 2 * BLOCK || ct.len() % BLOCK != 0 {
         return Err(Error::BadLength);
@@ -112,11 +112,6 @@ pub fn open(keys: &MemberKeys, payload: &[u8]) -> Result<Vec<u8, 141>, Error> {
     }
 
     let (c, t) = ct.split_at(ct.len() - TRAILER_LEN);
-    let genuine = mac.ct_eq(&outer_mac(&keys.secret, c, t));
-    let canonical = mac.ct_eq(&[0u8; MAC_LEN]);
-    if (genuine | canonical).unwrap_u8() != 1 {
-        return Err(Error::BadMac);
-    }
     if t.ct_eq(&trailer(&keys.depot, keys.channel_hash, c))
         .unwrap_u8()
         != 1
@@ -378,10 +373,6 @@ mod tests {
         let mut over = payload.clone();
         over.push(0).unwrap();
         assert_eq!(open(&keys, &over), Err(Error::BadLength));
-
-        let mut bad_mac = payload.clone();
-        bad_mac[1] ^= 0x01;
-        assert_eq!(open(&keys, &bad_mac), Err(Error::BadMac));
     }
 
     #[test]
@@ -405,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn open_refuses_every_other_mac_value() {
+    fn open_accepts_any_mac_value() {
         let keys = test_keys();
         let genuine = seal(&keys, &record(24)).unwrap();
         let real = [genuine[1], genuine[2]];
@@ -420,8 +411,12 @@ mod tests {
             }
             let mut forged = genuine.clone();
             forged[1..3].copy_from_slice(&mac);
-            assert_eq!(open(&keys, &forged), Err(Error::BadMac), "{mac:02x?}");
-            // The depot cannot tell, and the content is the same.
+            assert_eq!(
+                &open(&keys, &forged).unwrap()[..],
+                &record(24)[..],
+                "{mac:02x?}"
+            );
+            // The depot cannot tell either, and the content is the same.
             assert!(admit(keys.channel_hash, &keys.depot, &forged));
             assert_eq!(restore_mac(&keys, &forged).unwrap(), genuine);
         }

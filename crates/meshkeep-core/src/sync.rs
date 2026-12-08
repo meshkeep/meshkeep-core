@@ -1146,10 +1146,9 @@ impl MemberSync {
         true
     }
 
-    /// Opens a channel packet payload: outer MAC (genuine, or zero for the
-    /// canonical form a depot serves), trailer, then inner tag (a record of
+    /// Opens a channel packet payload: trailer, then inner tag (a record of
     /// an unknown version, whose tag cannot be checked, still passes on its
-    /// trailer). Returns its content hash prefix and the content hash
+    /// trailer). The outer MAC is not a test: any copy is the same packet. Returns its content hash prefix and the content hash
     /// prefixes of all 16 attempts, or `None` if it is not ours.
     fn verify_payload(&self, payload: &[u8]) -> Option<(Prefix, [Prefix; 16])> {
         let rec = channel::open(&self.keys, payload).ok()?;

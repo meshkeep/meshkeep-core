@@ -420,7 +420,11 @@ fn a_forged_mac_first_then_the_genuine_then_junk_is_one_record() {
     // copies with forged two-hop paths.
     let mut d = running(mem(), &mut rng);
     let first = with_mac(&genuine, forged_mac, &forged_path);
-    assert!(channel::open(&member(), &first.payload).is_err());
+    // Members accept it too: its trailer verifies and it is the same content.
+    assert_eq!(
+        &channel::open(&member(), &first.payload).unwrap()[..],
+        &[1u8; 20]
+    );
     d.on_raw(S, &first, &mut rng);
     d.on_raw(S, &genuine, &mut rng);
     for (i, mac) in junk_macs(real_mac).into_iter().enumerate() {

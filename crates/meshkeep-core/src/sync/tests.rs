@@ -826,35 +826,56 @@ fn gets_are_cancelled_when_the_packet_is_overheard() {
 }
 
 #[test]
-fn a_flood_copy_with_forged_mac_bytes_is_not_taken_and_the_get_recovers_it() {
+fn a_flood_copy_with_forged_mac_bytes_first_is_the_message_and_the_genuine_a_duplicate() {
+    use crate::message::{MessageId, MessageIndex, Seen};
+    use crate::view::ChannelView;
+
     let (mut h, d, at) = two_lacking();
     h.now = at + S;
-    // An outsider's copy of packet 10 with other MAC bytes: refused on its
-    // MAC, so it is still lacking and is fetched from the depot.
-    let mut forged = flood(&d.store[10]);
+    let genuine = flood(&d.store[10]);
+    let mut forged = genuine.clone();
     forged.payload[1] ^= 0x5a;
+    forged.payload[2] ^= 0xa5;
+    assert_ne!(forged.payload, genuine.payload);
+
+    // What the host does with every channel packet it hears: open, check the
+    // inner tag, show it once.
+    let mut index = MessageIndex::new();
+    let mut view = ChannelView::new();
+    let mut show = |raw: &RawPacket| {
+        let rec = channel::open(&keys(), &raw.payload).unwrap();
+        let opened = record::open(&keys(), &rec).unwrap();
+        let record::Opened::Known { hdr, tag, .. } = &opened else {
+            panic!("a text record");
+        };
+        let seen = index.insert(MessageId::from_header(hdr, *tag));
+        view.insert_record(&opened, 1_800_000_000);
+        seen
+    };
+
+    // The forged copy arrives first: it is the message, and the sync no
+    // longer lacks it.
+    assert_eq!(show(&forged), Seen::New);
     h.heard(&forged);
-    assert_eq!(h.ms.lacking().count(), 2);
-    let (out, _) = h.next_request(&d);
-    let all = converse(&mut h, &d, out);
-    let mut got = delivered(&all);
-    got.sort_by_key(|p| p.0);
-    let mut want = vec![prefix_of(&d.store[10]), prefix_of(&d.store[11])];
-    want.sort_by_key(|p| p.0);
-    assert_eq!(got, want);
-    // The replays carried the canonical form: members decrypt and can
-    // rebuild the genuine packet.
-    for o in &all {
-        if let SyncOutput::Deliver { payload } = o {
-            assert_eq!(&payload[1..3], &[0, 0]);
-            let rec = channel::open(&keys(), payload).unwrap();
-            assert!(record::open(&keys(), &rec).is_ok());
-            assert!(channel::restore_mac(&keys(), payload).is_ok());
-        }
-    }
-    // The genuine flood heard afterwards is held already: nothing lacking.
-    h.heard(&flood(&d.store[10]));
-    assert_eq!(h.ms.lacking().count(), 0);
+    assert_eq!(h.ms.lacking().count(), 1);
+    assert!(h.ms.lacking().all(|p| p == prefix_of(&d.store[11])));
+
+    // The genuine copy later is a duplicate everywhere.
+    assert_eq!(show(&genuine), Seen::Duplicate);
+    h.heard(&genuine);
+    assert_eq!(h.ms.lacking().count(), 1);
+    let shown = view
+        .items()
+        .into_iter()
+        .filter(|i| matches!(i, crate::view::ViewItem::Message { .. }))
+        .count();
+    assert_eq!(shown, 1);
+
+    // A copy whose trailer fails is still refused.
+    let mut bad = genuine.clone();
+    let last = bad.payload.len() - 1;
+    bad.payload[last] ^= 0x01;
+    assert!(channel::open(&keys(), &bad.payload).is_err());
 }
 
 #[test]
