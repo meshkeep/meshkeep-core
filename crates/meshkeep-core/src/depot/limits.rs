@@ -8,7 +8,7 @@
 //!
 //! - the replay cache holds at most `REPLAY_CACHE_TAGS` tags, evicting the
 //!   oldest first, and forgets a tag after `REPLAY_CACHE_TTL`;
-//! - the hour-boundary history holds at most 25 entries;
+//! - the send counter history holds at most 290 entries;
 //! - the per-path table holds at most `MAX_TRACKED_PATHS` paths. Expired
 //!   paths go first, then the least recently active. Evicting a path forgets
 //!   its limits, which an attacker with many reply paths could exploit, but
@@ -25,7 +25,10 @@ use crate::time::Millis;
 use crate::types::Path;
 
 const HOUR_MS: Millis = 3_600_000;
+const DAY_MS: Millis = 24 * HOUR_MS;
 const TEN_MIN_MS: Millis = 600_000;
+/// Spacing of send counter history entries.
+const HISTORY_GRANULE: Millis = 5 * 60_000;
 const BUCKET_MS: Millis = 10_000;
 
 /// How long a request tag is remembered.
@@ -38,8 +41,6 @@ pub const MAX_PER_REQUEST: u8 = 17;
 pub const MAX_PER_PATH: u16 = 32;
 /// Packets per hour across all requests.
 pub const MAX_PER_HOUR: u16 = 120;
-/// Stale statuses per reply path per 10 minutes.
-pub const STALE_PER_PATH: usize = 1;
 /// Stale statuses per hour across all paths.
 pub const STALE_PER_HOUR: u16 = 6;
 /// Most reply paths tracked at once.
@@ -56,15 +57,25 @@ pub enum Fresh {
     Drop,
 }
 
-/// The replay cache and the send counter at each of the last 24 hour
-/// boundaries.
+/// The replay cache and a time-stamped history of the send counter.
+///
+/// The seen counter in a request carries no time of its own, so its age is
+/// read from the depot's running time: the history records the send counter at
+/// each tick, at most one entry per `HISTORY_GRANULE`, for the last 24 hours.
+/// A counter was issued after the latest recorded moment at which the send
+/// counter was still below it, so that moment bounds its age from above. If
+/// the send counter stands still, the bound keeps growing and the request
+/// goes stale: the depot must advance its send counter (for example with idle
+/// announcements) for members' counters to stay answerable. The history is
+/// RAM only; after a restart nothing is answered until it fills, and the
+/// replay cache is empty.
 #[derive(Clone, Debug, Default)]
 pub struct Freshness {
-    /// (time seen, tag), oldest first.
+    /// (time seen, tag) of answered requests only, oldest first.
     tags: VecDeque<(Millis, [u8; 4])>,
-    /// (hour index, send counter at its start), ascending. At most one entry
-    /// at or before the 24 hour reference, then the hours since.
-    bounds: VecDeque<(u64, u32)>,
+    /// (tick time, send counter), ascending in both. At most one entry at or
+    /// before 24 hours ago, then the entries since.
+    history: VecDeque<(Millis, u32)>,
 }
 
 impl Freshness {
@@ -72,24 +83,34 @@ impl Freshness {
         Self::default()
     }
 
-    /// Call regularly (at least once per hour is enough). Records the send
-    /// counter at the first tick of each hour and drops expired tags.
+    /// Call regularly (every few minutes or more often) with the depot's
+    /// running time and current send counter. Drops expired tags.
     pub fn on_tick(&mut self, now: Millis, send_counter: u32) {
         self.expire(now);
-        let hour = now / HOUR_MS;
-        if self.bounds.back().is_none_or(|&(h, _)| hour > h) {
-            self.bounds.push_back((hour, send_counter));
+        match self.history.back_mut() {
+            None => self.history.push_back((now, send_counter)),
+            // The clock went backwards: ignore the tick.
+            Some(&mut (t, _)) if now < t => return,
+            // Within a granule: keep the earlier time and the higher counter,
+            // which only makes later ages look older.
+            Some(last) if now - last.0 < HISTORY_GRANULE => {
+                last.1 = last.1.max(send_counter);
+            }
+            Some(_) => self.history.push_back((now, send_counter)),
         }
-        // The first entry is only needed while the second is later than the
-        // 24 hour reference.
-        while self.bounds.len() >= 2 && self.bounds[1].0 + 23 <= hour {
-            self.bounds.pop_front();
+        // The first entry is only needed while the second is not yet 24
+        // hours old.
+        while self.history.len() >= 2 && self.history[1].0.saturating_add(DAY_MS) <= now {
+            self.history.pop_front();
         }
     }
 
-    /// Rate a request. `epoch_ok` is whether it names the depot's own store
-    /// epoch; `seen_counter` is the send counter it carries. A tag is
-    /// remembered unless the request is dropped for its age.
+    /// Rate a request that has passed its MAC. `epoch_ok` is whether it names
+    /// the depot's own store epoch; `seen_counter` is the send counter it
+    /// carries. Only an answered request enters the replay cache, so stale
+    /// and old-epoch requests, which an outsider can replay freely, cannot
+    /// touch it. When the cache holds 512 live tags a new request is dropped:
+    /// no live entry is ever evicted.
     pub fn classify(
         &mut self,
         now: Millis,
@@ -102,32 +123,30 @@ impl Freshness {
             return Fresh::Drop;
         }
         let fresh = if epoch_ok {
-            self.by_age(now / HOUR_MS, seen_counter)
+            self.by_age(now, seen_counter)
         } else {
             Fresh::Stale
         };
-        if fresh != Fresh::Drop {
+        if fresh == Fresh::Answer {
             if self.tags.len() >= REPLAY_CACHE_TAGS {
-                self.tags.pop_front();
+                return Fresh::Drop;
             }
             self.tags.push_back((now, tag));
         }
         fresh
     }
 
-    fn by_age(&self, hour: u64, seen: u32) -> Fresh {
-        // Strict reading: a counter issued at or after the start of the
-        // previous hour is at most 2 hours old.
-        let recent = hour.saturating_sub(1);
-        if let Some(&(_, c)) = self.bounds.iter().find(|&&(h, _)| h >= recent)
-            && seen >= c
+    fn by_age(&self, now: Millis, seen: u32) -> Fresh {
+        // Issued after the latest tick at which the counter was below it.
+        if let Some(&(t, _)) = self.history.iter().rev().find(|&&(_, c)| c < seen)
+            && now.saturating_sub(t) < REPLAY_CACHE_TTL
         {
             return Fresh::Answer;
         }
         // Dropped only when provably older than 24 hours: below the counter
-        // at the latest boundary 23 or more hours back.
-        if let Some(limit) = hour.checked_sub(23)
-            && let Some(&(_, c)) = self.bounds.iter().rev().find(|&&(h, _)| h <= limit)
+        // at the latest tick 24 or more hours back.
+        if let Some(limit) = now.checked_sub(DAY_MS)
+            && let Some(&(_, c)) = self.history.iter().rev().find(|&&(t, _)| t <= limit)
             && seen < c
         {
             return Fresh::Drop;
@@ -307,7 +326,7 @@ impl ReplyLimits {
 
     /// Index of the state for `path`, adding it (and evicting if full).
     fn path_index(&mut self, now: Millis, path: &Path) -> usize {
-        if let Some(i) = self.paths.iter().position(|s| s.path == *path) {
+        if let Some(i) = self.paths.iter().position(|s| same_route(&s.path, path)) {
             return i;
         }
         if self.paths.len() >= MAX_TRACKED_PATHS {
@@ -326,6 +345,11 @@ impl ReplyLimits {
     }
 }
 
+/// Zero-hop paths are one route whatever their hash size.
+fn same_route(a: &Path, b: &Path) -> bool {
+    (a.hops() == 0 && b.hops() == 0) || a == b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,48 +365,7 @@ mod tests {
         n.to_le_bytes()
     }
 
-    #[test]
-    fn tag_within_two_hours_is_dropped_then_forgotten() {
-        let mut f = Freshness::new();
-        f.on_tick(0, 100);
-        assert_eq!(f.classify(1000, tag(1), true, 100), Fresh::Answer);
-        assert_eq!(f.classify(2000, tag(1), true, 100), Fresh::Drop);
-        assert_eq!(f.classify(2 * HOUR - 1, tag(1), true, 100), Fresh::Drop);
-        f.on_tick(2 * HOUR, 100);
-        assert_eq!(
-            f.classify(1000 + 2 * HOUR, tag(1), true, 100),
-            Fresh::Answer
-        );
-    }
-
-    #[test]
-    fn cache_holds_512_and_evicts_oldest() {
-        let mut f = Freshness::new();
-        f.on_tick(0, 0);
-        for i in 0..512u32 {
-            assert_eq!(f.classify(u64::from(i), tag(i), true, 0), Fresh::Answer);
-        }
-        assert_eq!(f.tags.len(), 512);
-        assert_eq!(f.classify(600, tag(1000), true, 0), Fresh::Answer);
-        assert_eq!(f.tags.len(), 512);
-        // Tag 0 was evicted; tag 1 is still held.
-        assert_eq!(f.classify(700, tag(1), true, 0), Fresh::Drop);
-        assert_eq!(f.classify(700, tag(0), true, 0), Fresh::Answer);
-        assert_eq!(f.tags.len(), 512);
-    }
-
-    #[test]
-    fn dropped_for_age_is_not_cached() {
-        let mut f = Freshness::new();
-        for h in 0..30u64 {
-            f.on_tick(h * HOUR, (h as u32 + 1) * 100);
-        }
-        let now = 30 * HOUR + 1;
-        assert_eq!(f.classify(now, tag(1), true, 10), Fresh::Drop);
-        assert!(f.tags.is_empty());
-    }
-
-    /// Send counter 100 per hour, ticks on each hour start.
+    /// Send counter 100 more per hour, ticked on each hour start.
     fn hourly(hours: u64) -> Freshness {
         let mut f = Freshness::new();
         for h in 0..=hours {
@@ -392,30 +375,113 @@ mod tests {
     }
 
     #[test]
+    fn tag_within_two_hours_is_dropped_then_forgotten() {
+        let mut f = hourly(0);
+        assert_eq!(f.classify(1000, tag(1), true, 101), Fresh::Answer);
+        assert_eq!(f.classify(2000, tag(1), true, 101), Fresh::Drop);
+        assert_eq!(f.classify(2 * HOUR - 1, tag(1), true, 101), Fresh::Drop);
+        // Forgotten after 2 hours; the same counter is by then too old.
+        assert_eq!(f.classify(1000 + 2 * HOUR, tag(1), true, 101), Fresh::Stale);
+    }
+
+    #[test]
+    fn full_cache_fails_closed_and_frees_by_age() {
+        let mut f = Freshness::new();
+        f.on_tick(0, 0);
+        for i in 0..512u32 {
+            assert_eq!(f.classify(u64::from(i), tag(i), true, 1), Fresh::Answer);
+        }
+        assert_eq!(f.tags.len(), 512);
+        // The 513th is dropped and evicts nothing.
+        assert_eq!(f.classify(600, tag(1000), true, 1), Fresh::Drop);
+        assert_eq!(f.classify(700, tag(0), true, 1), Fresh::Drop);
+        assert_eq!(f.tags.len(), 512);
+        assert_eq!(f.classify(701, tag(1000), true, 1), Fresh::Drop);
+        // Once tag 0 is outside the window its slot is free.
+        f.on_tick(REPLAY_CACHE_TTL, 5);
+        f.on_tick(REPLAY_CACHE_TTL + 10 * MIN, 9);
+        assert_eq!(
+            f.classify(REPLAY_CACHE_TTL + 10 * MIN, tag(1000), true, 9),
+            Fresh::Answer
+        );
+    }
+
+    #[test]
     fn age_bands_by_counter() {
         let mut f = hourly(30);
         let now = 30 * HOUR + 10 * MIN;
-        // Counter at hour 30 start is 3100; at hour 29 start 3000.
+        // The counter was 3000 until hour 30 start, then 3100.
         assert_eq!(f.classify(now, tag(1), true, 3100), Fresh::Answer);
-        assert_eq!(f.classify(now, tag(2), true, 3000), Fresh::Answer);
-        assert_eq!(f.classify(now, tag(3), true, 3050), Fresh::Answer);
-        // Issued in hour 28: 2 to 3 hours old.
-        assert_eq!(f.classify(now, tag(4), true, 2999), Fresh::Stale);
-        assert_eq!(f.classify(now, tag(5), true, 2800), Fresh::Stale);
-        // Counter at hour 7 start is 800: 23 hours back, still held.
-        assert_eq!(f.classify(now, tag(6), true, 800), Fresh::Stale);
-        assert_eq!(f.classify(now, tag(7), true, 799), Fresh::Drop);
+        assert_eq!(f.classify(now, tag(2), true, 3001), Fresh::Answer);
+        // 3000 may have been issued up to 2h10 ago.
+        assert_eq!(f.classify(now, tag(3), true, 3000), Fresh::Stale);
+        assert_eq!(f.classify(now, tag(4), true, 2800), Fresh::Stale);
+        assert_eq!(f.classify(now, tag(5), true, 1000), Fresh::Stale);
+        // The latest tick 24 hours back (hour 6) had counter 700.
+        assert_eq!(f.classify(now, tag(6), true, 700), Fresh::Stale);
+        assert_eq!(f.classify(now, tag(7), true, 699), Fresh::Drop);
         assert_eq!(f.classify(now, tag(8), true, 0), Fresh::Drop);
     }
 
     #[test]
-    fn other_epoch_is_stale_whatever_the_counter() {
+    fn answer_age_never_exceeds_two_hours() {
+        // Counter 100 until hour 5, then 101 from hour 5.
+        let mut f = Freshness::new();
+        for h in 0..5u64 {
+            f.on_tick(h * HOUR, 100);
+        }
+        f.on_tick(5 * HOUR, 101);
+        // 101 was issued after the tick at hour 4.
+        assert_eq!(
+            f.classify(6 * HOUR + 30 * MIN, tag(1), true, 101),
+            Fresh::Stale
+        );
+        assert_eq!(f.classify(6 * HOUR - 1, tag(2), true, 101), Fresh::Answer);
+    }
+
+    #[test]
+    fn static_counter_is_not_fresh_forever() {
+        // Attack: the depot sends nothing for 30 hours, so the counter never
+        // moves, and an outsider replays a recorded request carrying it.
+        let mut f = Freshness::new();
+        f.on_tick(0, 99);
+        f.on_tick(10 * MIN, 100);
+        assert_eq!(f.classify(20 * MIN, tag(0), true, 100), Fresh::Answer);
+        for h in 1..=30u64 {
+            f.on_tick(h * HOUR, 100);
+            let r = f.classify(h * HOUR + 10 * MIN, tag(h as u32 + 1), true, 100);
+            if h < 2 {
+                assert_eq!(r, Fresh::Answer, "hour {h}");
+            } else {
+                assert_ne!(r, Fresh::Answer, "hour {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_flood_cannot_flush_the_cache() {
+        // Attack: replay 600 old and old-epoch recordings, then replay a
+        // request answered a moment ago.
+        let mut f = hourly(30);
+        let now = 30 * HOUR;
+        assert_eq!(f.classify(now, tag(9999), true, 3100), Fresh::Answer);
+        for i in 0..600u32 {
+            let epoch_ok = i % 2 == 0;
+            let r = f.classify(now + u64::from(i), tag(i), epoch_ok, 1500);
+            assert_eq!(r, Fresh::Stale);
+        }
+        assert_eq!(f.tags.len(), 1);
+        assert_eq!(f.classify(now + 1000, tag(9999), true, 3100), Fresh::Drop);
+    }
+
+    #[test]
+    fn other_epoch_is_stale_and_not_cached() {
         let mut f = hourly(30);
         let now = 30 * HOUR;
         assert_eq!(f.classify(now, tag(1), false, 3100), Fresh::Stale);
         assert_eq!(f.classify(now, tag(2), false, 0), Fresh::Stale);
-        // Stale requests are remembered.
-        assert_eq!(f.classify(now, tag(2), false, 0), Fresh::Drop);
+        assert_eq!(f.classify(now, tag(2), false, 0), Fresh::Stale);
+        assert!(f.tags.is_empty());
     }
 
     #[test]
@@ -424,36 +490,38 @@ mod tests {
         f.on_tick(10 * MIN, 500);
         // Below the first recorded counter, age unknown: stale, not dropped.
         assert_eq!(f.classify(20 * MIN, tag(1), true, 400), Fresh::Stale);
-        assert_eq!(f.classify(20 * MIN, tag(2), true, 500), Fresh::Answer);
+        assert_eq!(f.classify(20 * MIN, tag(2), true, 501), Fresh::Answer);
         // No ticks at all: nothing is answered.
         let mut g = Freshness::new();
         assert_eq!(g.classify(0, tag(1), true, 0), Fresh::Stale);
     }
 
     #[test]
-    fn missed_ticks_stay_conservative() {
+    fn history_stays_bounded_and_regress_is_ignored() {
         let mut f = Freshness::new();
-        f.on_tick(0, 100);
-        f.on_tick(10 * HOUR, 1000);
-        let now = 10 * HOUR + MIN;
-        assert_eq!(f.classify(now, tag(1), true, 1000), Fresh::Answer);
-        // Hour 9 was never recorded, so 900 is not provably within 2 hours.
-        assert_eq!(f.classify(now, tag(2), true, 900), Fresh::Stale);
-        // Never provably older than 24 hours without a boundary that far back.
-        assert_eq!(f.classify(now, tag(3), true, 50), Fresh::Stale);
+        for i in 0..2000u64 {
+            f.on_tick(i * 5 * MIN, i as u32);
+            assert!(f.history.len() <= 290);
+        }
+        let len = f.history.len();
+        f.on_tick(5 * MIN, 5);
+        assert_eq!(f.history.len(), len);
+        // Ticks closer than a granule coalesce.
+        let last = 1999 * 5 * MIN;
+        f.on_tick(last + MIN, 5000);
+        assert_eq!(f.history.len(), len);
+        assert_eq!(f.history.back().unwrap().1, 5000);
     }
 
     #[test]
-    fn bounds_stay_bounded_and_regress_is_ignored() {
-        let mut f = Freshness::new();
-        for h in 0..200u64 {
-            f.on_tick(h * HOUR, h as u32);
-            assert!(f.bounds.len() <= 25);
-        }
-        let len = f.bounds.len();
-        f.on_tick(5 * HOUR, 5);
-        f.on_tick(199 * HOUR + 1, 199);
-        assert_eq!(f.bounds.len(), len);
+    fn zero_hop_encodings_are_one_route() {
+        let mut l = ReplyLimits::new();
+        let a = Path::from_wire(0x00, &[]).unwrap();
+        let b = Path::from_wire(0x40, &[]).unwrap();
+        let c = Path::from_wire(0x80, &[]).unwrap();
+        assert_eq!(l.grant(0, &a, 17), Grant::Send(17));
+        assert_eq!(l.grant(0, &b, 17), Grant::Send(15));
+        assert_eq!(l.grant(0, &c, 17), Grant::OverLimitStatus);
     }
 
     #[test]
