@@ -9,11 +9,17 @@ fail=0
 bad() { echo "FAIL $*"; fail=1; }
 
 # 1. Under crates/, only the wrapper and its crate manifest may name raptorq.
+#    The one exception is the Cargo feature gate itself, `feature = "raptorq"`
+#    in a cfg attribute, which names the build option and not the crate: those
+#    occurrences are removed before the check, so any other mention (a path,
+#    a use, an extern crate, a dependency) still fails.
 while IFS= read -r f; do
     case "$f" in
-        crates/meshkeep-core/src/fec/*|crates/meshkeep-core/Cargo.toml) ;;
-        *) bad "$f names raptorq outside crates/meshkeep-core/src/fec/" ;;
+        crates/meshkeep-core/src/fec/*|crates/meshkeep-core/Cargo.toml) continue ;;
     esac
+    if sed -E 's/feature[[:space:]]*=[[:space:]]*"raptorq"//g' "$f" | grep -Iqi raptorq; then
+        bad "$f names raptorq outside crates/meshkeep-core/src/fec/"
+    fi
 done < <(grep -rIil raptorq crates || true)
 
 # 2. The suite tests only through the wrapper.
