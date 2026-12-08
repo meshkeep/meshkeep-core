@@ -838,6 +838,37 @@ fn stale_status_with_new_epoch_confirms_it() {
     assert_eq!(epoch, E2);
 }
 
+#[test]
+fn stale_status_with_new_epoch_is_reported_for_member_sync() {
+    let (mut h, mut d, _, out) = checking_setup();
+    d.epoch = E2;
+    d.time = 321;
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    let told: Vec<_> = out
+        .iter()
+        .filter(|o| matches!(o, OutboxOutput::EpochConfirmed { .. }))
+        .collect();
+    assert_eq!(
+        told,
+        vec![&OutboxOutput::EpochConfirmed {
+            depot: D1,
+            epoch: E2,
+            depot_time: 321
+        }]
+    );
+    // A replaced epoch is never reported again.
+    let mut old = Depot::new(D1, E1);
+    old.time = 999;
+    let (req, _, _) = d.check_in(&out).unwrap();
+    let st = old.status(req.tag, StatusCode::Stale, 0, 0);
+    assert!(
+        !h.heard(&st)
+            .iter()
+            .any(|o| matches!(o, OutboxOutput::EpochConfirmed { .. }))
+    );
+}
+
 /// Answers the check in `out` with code 2 and depot time 0, which changes no
 /// depot time held, so the next check goes out after a backoff.
 fn over_limit_at_zero(h: &mut H, out: &[OutboxOutput]) {

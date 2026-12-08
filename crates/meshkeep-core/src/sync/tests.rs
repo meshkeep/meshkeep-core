@@ -1,0 +1,1698 @@
+//! Scenario tests on a fake clock, with a fake depot that answers from a
+//! store of real channel packets. Seeds are fixed and written before the
+//! tests.
+
+extern crate std;
+
+use super::*;
+use alloc::vec;
+
+use crate::keys::ChannelSecret;
+use crate::link::{LinkHeader, seal_replay};
+use crate::message;
+use crate::record::{Content, RecordHeader};
+
+const D: DepotId = DepotId([0xd1, 1, 1, 1]);
+const D2: DepotId = DepotId([0xd2, 2, 2, 2]);
+const E1: StoreEpoch = StoreEpoch(0x1111);
+const E2: StoreEpoch = StoreEpoch(0x2222);
+const S: Millis = 1000;
+const MIN: Millis = 60 * S;
+
+#[derive(Clone)]
+struct Xorshift(u64);
+
+impl RngCore for Xorshift {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+fn keys() -> MemberKeys {
+    MemberKeys::derive(&ChannelSecret(core::array::from_fn(|i| i as u8 + 1)))
+}
+
+fn empty_path() -> Path {
+    Path::from_wire(0, &[]).unwrap()
+}
+
+fn two_hop(a: u8) -> Path {
+    Path::from_wire(0x42, &[a, 0x01, a, 0x02]).unwrap()
+}
+
+/// A channel packet payload (attempt 0) from stream ([1, 2, 3, 4], 0x5151).
+fn payload(seq: u32) -> heapless::Vec<u8, 184> {
+    let hdr = RecordHeader {
+        version: 1,
+        kind: 1,
+        attempt: 0,
+        sender_prefix: [1, 2, 3, 4],
+        sender_epoch: 0x5151,
+        sequence: seq,
+        timestamp: 0,
+    };
+    let mut text = heapless::String::new();
+    text.push_str("message ").unwrap();
+    text.push_str(if seq.is_multiple_of(2) { "even" } else { "odd" })
+        .unwrap();
+    let rec = record::build(&keys(), &hdr, &Content::Text(text)).unwrap();
+    message::attempt(&keys(), &rec, 0).unwrap().0
+}
+
+fn prefix_of(p: &[u8]) -> Prefix {
+    packet_hash(PT_GRP_DATA, p).prefix()
+}
+
+fn flood(p: &[u8]) -> RawPacket {
+    RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: Path::from_wire(0x40, &[]).unwrap(),
+        payload: p.iter().copied().collect(),
+    }
+}
+
+fn link_raw(payload: &[u8], path: &Path) -> RawPacket {
+    RawPacket {
+        route: Route::Direct,
+        payload_type: PT_RAW_CUSTOM,
+        path: path.clone(),
+        payload: payload.iter().copied().collect(),
+    }
+}
+
+/// Test harness: one machine, its path book, a fixed-seed RNG and a clock.
+struct H {
+    ms: MemberSync,
+    paths: PathBook,
+    rng: Xorshift,
+    now: Millis,
+    /// The last record persisted.
+    record: Option<Vec<u8>>,
+}
+
+impl H {
+    fn new() -> Self {
+        Self::with(MemberSync::new(keys(), D, SyncTimers::default()))
+    }
+
+    fn with(ms: MemberSync) -> Self {
+        Self {
+            ms,
+            paths: PathBook::new(),
+            rng: Xorshift(0x5eed_5353_0000_0053),
+            now: 1_000,
+            record: None,
+        }
+    }
+
+    fn input(&mut self, input: SyncInput) -> Vec<SyncOutput> {
+        let out = self
+            .ms
+            .handle(self.now, input, &mut self.paths, &mut self.rng);
+        for o in &out {
+            if let SyncOutput::Persist { value } = o {
+                self.record = Some(value.clone());
+            }
+        }
+        out
+    }
+
+    fn heard(&mut self, raw: &RawPacket) -> Vec<SyncOutput> {
+        self.input(SyncInput::RawHeard { raw })
+    }
+
+    fn heard_all(&mut self, raws: &[RawPacket]) -> Vec<SyncOutput> {
+        let mut all = Vec::new();
+        for r in raws {
+            all.extend(self.heard(r));
+        }
+        all
+    }
+
+    fn tick(&mut self) -> Vec<SyncOutput> {
+        self.input(SyncInput::Tick)
+    }
+
+    /// Runs every deadline up to `t`, then ticks at `t`.
+    fn run_until(&mut self, t: Millis) -> Vec<SyncOutput> {
+        let mut all = Vec::new();
+        let mut guard = 0;
+        while let Some(d) = self.ms.next_deadline() {
+            if d > t {
+                break;
+            }
+            guard += 1;
+            assert!(guard < 10_000, "deadline does not move");
+            self.now = self.now.max(d);
+            all.extend(self.tick());
+        }
+        self.now = self.now.max(t);
+        all.extend(self.tick());
+        all
+    }
+
+    fn advance(&mut self, ms: Millis) -> Vec<SyncOutput> {
+        let t = self.now + ms;
+        self.run_until(t)
+    }
+
+    /// Steps deadlines until a request goes out; returns it and when.
+    fn next_request(&mut self, d: &Depot) -> (Vec<SyncOutput>, Millis) {
+        for _ in 0..1000 {
+            let Some(t) = self.ms.next_deadline() else {
+                panic!("no deadline and no request");
+            };
+            let out = self.run_until(t);
+            if d.request_in(&out).is_some() {
+                return (out, self.now);
+            }
+        }
+        panic!("no request");
+    }
+}
+
+/// A depot as a member sees it.
+struct Depot {
+    id: DepotId,
+    epoch: StoreEpoch,
+    counter: u32,
+    /// Running time it reports, in seconds.
+    time: u32,
+    /// Payloads in arrival order: index i + 1.
+    store: Vec<heapless::Vec<u8, 184>>,
+    via: Path,
+}
+
+impl Depot {
+    fn new(epoch: StoreEpoch) -> Self {
+        Self {
+            id: D,
+            epoch,
+            counter: 0,
+            time: 5000,
+            store: Vec::new(),
+            via: empty_path(),
+        }
+    }
+
+    fn keys(&self) -> LinkKeys {
+        keys().link(self.id)
+    }
+
+    fn fill(&mut self, from: u32, to: u32) {
+        for s in from..to {
+            self.store.push(payload(s));
+        }
+    }
+
+    fn newest(&self) -> u32 {
+        self.store.len() as u32
+    }
+
+    /// An announcement with a new send counter listing the last `n` stored.
+    fn announce(&mut self, n: usize) -> RawPacket {
+        self.counter += 1;
+        let start = self.store.len().saturating_sub(n);
+        let prefixes: Vec<Prefix> = self.store[start..].iter().map(|p| prefix_of(p)).collect();
+        self.announce_raw(
+            self.epoch,
+            self.counter,
+            self.time,
+            self.newest(),
+            &prefixes,
+        )
+    }
+
+    fn announce_raw(
+        &self,
+        epoch: StoreEpoch,
+        counter: u32,
+        time: u32,
+        newest: u32,
+        prefixes: &[Prefix],
+    ) -> RawPacket {
+        let ann = Announce {
+            depot_time: time,
+            oldest_age: 0,
+            held: self.store.len() as u16,
+            newest_index: newest,
+            fingerprint: 0,
+            via: self.via.clone(),
+            prefixes: prefixes.iter().copied().collect(),
+        };
+        let hdr = LinkHeader {
+            kind: LinkKind::Announce,
+            depot: self.id,
+            epoch,
+            n: counter.to_le_bytes(),
+        };
+        let p = link::seal(
+            &self.keys(),
+            &hdr,
+            0,
+            &ann.encode_body(),
+            true,
+            self.via.bytes().len(),
+        )
+        .unwrap();
+        link_raw(&p, &empty_path())
+    }
+
+    /// The request to this depot in `out`, if any.
+    fn request_in(&self, out: &[SyncOutput]) -> Option<(LinkHeader, Request, Path)> {
+        for o in out {
+            let SyncOutput::Transmit { raw } = o else {
+                continue;
+            };
+            let p = RawPacket::decode(raw).unwrap();
+            assert_eq!(
+                p.payload_type, PT_RAW_CUSTOM,
+                "member sync sends link packets only"
+            );
+            let h = link::peek(&p.payload).unwrap();
+            if h.depot != self.id {
+                continue;
+            }
+            let (lh, req) = Request::open(&self.keys(), &p.payload).unwrap();
+            assert_eq!(req.reply_path, p.path, "reply path is the path sent along");
+            return Some((lh, req, p.path));
+        }
+        None
+    }
+
+    fn requests_in(&self, out: &[SyncOutput]) -> usize {
+        out.iter()
+            .filter(|o| matches!(o, SyncOutput::Transmit { .. }))
+            .count()
+    }
+
+    fn sealed(&self, kind: LinkKind, epoch: StoreEpoch, tag: [u8; 4], body: &[u8]) -> RawPacket {
+        let hdr = LinkHeader {
+            kind,
+            depot: self.id,
+            epoch,
+            n: tag,
+        };
+        let p = link::seal(&self.keys(), &hdr, 0, body, true, 0).unwrap();
+        link_raw(&p, &empty_path())
+    }
+
+    fn status(&self, tag: [u8; 4], code: StatusCode, n: u8, bitmap: u16) -> RawPacket {
+        self.status_in(self.epoch, tag, code, n, bitmap)
+    }
+
+    fn status_in(
+        &self,
+        epoch: StoreEpoch,
+        tag: [u8; 4],
+        code: StatusCode,
+        n: u8,
+        bitmap: u16,
+    ) -> RawPacket {
+        let st = Status {
+            depot_time: self.time,
+            code,
+            n,
+            bitmap,
+        };
+        self.sealed(LinkKind::Status, epoch, tag, &st.encode_body())
+    }
+
+    fn list_reply(&self, tag: [u8; 4], since: u32, max: u8) -> RawPacket {
+        let mut prefixes = heapless::Vec::new();
+        let mut through = since;
+        for (i, p) in self.store.iter().enumerate() {
+            let index = i as u32 + 1;
+            if index > since && prefixes.len() < usize::from(max) {
+                prefixes.push(prefix_of(p)).unwrap();
+                through = index;
+            }
+        }
+        let list = List {
+            more: through < self.newest(),
+            through,
+            prefixes,
+        };
+        self.sealed(LinkKind::List, self.epoch, tag, &list.encode_body())
+    }
+
+    /// Answers the request in `out` as an honest depot in its epoch would
+    /// (freshness aside): a list page, or replays and a status for a get.
+    fn answer(&self, out: &[SyncOutput]) -> Vec<RawPacket> {
+        let Some((hdr, req, _)) = self.request_in(out) else {
+            return Vec::new();
+        };
+        if hdr.epoch != self.epoch {
+            return vec![self.status(req.tag, StatusCode::Stale, 0, 0)];
+        }
+        match &req.op {
+            Op::List { since, max } => vec![self.list_reply(req.tag, *since, *max)],
+            Op::Get { prefixes } => {
+                let mut v = Vec::new();
+                let mut bitmap = 0u16;
+                let mut index = 0u8;
+                for (i, pre) in prefixes.iter().enumerate() {
+                    if let Some(p) = self.store.iter().find(|p| prefix_of(p) == *pre) {
+                        bitmap |= 1 << i;
+                        let r = seal_replay(&self.keys(), self.id, self.epoch, req.tag, index, p)
+                            .unwrap();
+                        index += 1;
+                        v.push(link_raw(&r, &empty_path()));
+                    }
+                }
+                if bitmap.count_ones() as usize != prefixes.len() {
+                    v.push(self.status(req.tag, StatusCode::Done, prefixes.len() as u8, bitmap));
+                }
+                v
+            }
+            #[cfg(feature = "raptorq")]
+            Op::Push { since, lacking } => self.push_answer(*since, *lacking),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A batch of what is stored after `since` (at most 32) and `lacking + 2`
+    /// repair symbols.
+    #[cfg(feature = "raptorq")]
+    fn push_answer(&self, since: u32, lacking: u8) -> Vec<RawPacket> {
+        use crate::fec::push::{BatchEncoder, push_symbol};
+        use crate::link::{seal_batch, seal_push_symbol};
+        let from = since as usize;
+        let to = self.store.len().min(from + 32);
+        if from >= to {
+            return Vec::new();
+        }
+        let counter = self.counter + 1000;
+        let refs: Vec<&[u8]> = self.store[from..to].iter().map(|p| &p[..]).collect();
+        let (mut enc, batch) = BatchEncoder::new(counter as u16, &refs).unwrap();
+        let b = seal_batch(&self.keys(), self.id, self.epoch, counter, &batch, 0).unwrap();
+        let mut v = vec![link_raw(&b, &empty_path())];
+        for (esi, data) in enc.repair_symbols(lacking.saturating_add(2)) {
+            let sym = push_symbol(&batch, esi, data).unwrap();
+            let p = seal_push_symbol(&self.keys(), self.id, self.epoch, &sym, 0).unwrap();
+            v.push(link_raw(&p, &empty_path()));
+        }
+        v
+    }
+}
+
+fn delivered(out: &[SyncOutput]) -> Vec<Prefix> {
+    out.iter()
+        .filter_map(|o| match o {
+            SyncOutput::Deliver { payload } => Some(prefix_of(payload)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn confirmed(out: &[SyncOutput]) -> Vec<StoreEpoch> {
+    out.iter()
+        .filter_map(|o| match o {
+            SyncOutput::EpochConfirmed { epoch, .. } => Some(*epoch),
+            _ => None,
+        })
+        .collect()
+}
+
+fn checked(out: &[SyncOutput]) -> bool {
+    out.iter()
+        .any(|o| matches!(o, SyncOutput::CheckedAt { depot, .. } if *depot == D))
+}
+
+/// Answers requests until the machine stops sending them.
+fn converse(h: &mut H, d: &Depot, mut out: Vec<SyncOutput>) -> Vec<SyncOutput> {
+    let mut all = out.clone();
+    for _ in 0..200 {
+        let replies = d.answer(&out);
+        if replies.is_empty() {
+            let Some(t) = h.ms.next_deadline() else {
+                break;
+            };
+            if h.ms.state() == SyncState::Idle {
+                break;
+            }
+            out = h.run_until(t);
+        } else {
+            out = h.heard_all(&replies);
+        }
+        all.extend(out.iter().cloned());
+    }
+    all
+}
+
+/// A member synced with `d` in E1, Idle, holding everything stored.
+fn synced(stored: u32) -> (H, Depot) {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, stored);
+    let out = h.heard(&d.announce(0));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(confirmed(&all), vec![E1]);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    assert_eq!(h.ms.cursor(), stored);
+    assert_eq!(h.ms.lacking().count(), 0);
+    (h, d)
+}
+
+// ---- epochs ----
+
+#[test]
+fn unconfirmed_epoch_lists_at_most_once_per_10_minutes_and_changes_nothing() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    d.time = 777;
+    let out = h.heard(&d.announce(3));
+    let (hdr, req, _) = d.request_in(&out).expect("a confirming list");
+    assert_eq!(hdr.epoch, E1);
+    assert_eq!(
+        req.depot_time, 777,
+        "stamped with the announcement's depot time"
+    );
+    assert!(matches!(req.op, Op::List { since: 0, .. }));
+    // Nothing is taken from the announcement.
+    assert!(h.ms.epochs().is_empty());
+    assert!(confirmed(&out).is_empty());
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, SyncOutput::Announcement { .. }))
+    );
+    assert_eq!(h.ms.stamp(h.now), 0);
+    // More announcements inside 10 minutes send nothing, answered or not.
+    let start = h.now;
+    let mut lists = 1;
+    while h.now + 30 * S < start + 10 * MIN {
+        h.now += 30 * S;
+        let out = h.heard(&d.announce(3));
+        lists += d.requests_in(&out);
+        lists += d.requests_in(&h.tick());
+    }
+    assert_eq!(lists, 1);
+    assert!(h.ms.epochs().is_empty());
+    h.now = start + 10 * MIN;
+    let out = h.heard(&d.announce(3));
+    assert!(
+        d.request_in(&out).is_some(),
+        "a second list after 10 minutes"
+    );
+    // Only the MACed reply confirms.
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E1]);
+    assert_eq!(h.ms.epochs(), &[E1]);
+}
+
+#[test]
+fn a_list_reply_to_another_tag_confirms_nothing() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    let out = h.heard(&d.announce(3));
+    assert!(d.request_in(&out).is_some());
+    let out = h.heard(&d.list_reply([9, 9, 9, 9], 0, 32));
+    assert!(confirmed(&out).is_empty());
+    assert!(h.ms.epochs().is_empty());
+}
+
+#[test]
+fn a_reply_naming_an_earlier_replaced_epoch_is_ignored() {
+    let (mut h, mut d) = synced(5);
+    // The depot is wiped: E2.
+    d.epoch = E2;
+    d.store.clear();
+    d.fill(100, 102);
+    h.now += 11 * MIN;
+    let out = h.heard(&d.announce(2));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(confirmed(&all), vec![E2]);
+    assert_eq!(h.ms.epochs(), &[E1, E2]);
+    // A request in E2; a reply naming E1 answering its tag changes nothing.
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (hdr, req, _) = d.request_in(&out).expect("list");
+    assert_eq!(hdr.epoch, E2);
+    let old = Depot::new(E1);
+    let out = h.heard(&old.status_in(E1, req.tag, StatusCode::Stale, 0, 0));
+    assert!(out.is_empty());
+    let out = h.heard(&old.list_reply(req.tag, 0, 32));
+    assert!(out.is_empty());
+    assert_eq!(h.ms.epochs(), &[E1, E2]);
+    assert_eq!(h.ms.state(), SyncState::Listing);
+    // E1 announcements are ignored too, with no confirming list.
+    let out = h.heard(&old.announce_raw(E1, 1000, 99_999, 500, &[]));
+    assert!(out.is_empty());
+    // The honest reply still lands.
+    let out = h.heard_all(&d.answer(&out_of(&d, req)));
+    assert!(checked(&out));
+    assert_eq!(h.ms.epochs(), &[E1, E2]);
+}
+
+/// Wraps a request already sent so `Depot::answer` can answer it again.
+fn out_of(d: &Depot, req: Request) -> Vec<SyncOutput> {
+    let p = req.seal(&d.keys(), d.id, d.epoch).unwrap();
+    let raw = link_raw(&p, &req.reply_path).encode().unwrap();
+    vec![SyncOutput::Transmit { raw }]
+}
+
+#[test]
+fn epoch_change_resets_the_cursor_tells_the_outbox_and_persists() {
+    let (mut h, mut d) = synced(40);
+    assert_eq!(h.ms.cursor(), 40);
+    // The first confirming list was just sent: wait out the 10 minutes.
+    h.now += 10 * MIN;
+    d.epoch = E2;
+    d.time = 130;
+    d.store.clear();
+    d.fill(200, 203);
+    let out = h.heard(&d.announce(3));
+    let (hdr, req, _) = d.request_in(&out).expect("confirming list");
+    assert_eq!(hdr.epoch, E2);
+    assert_eq!(req.depot_time, 130);
+    assert_eq!(h.ms.cursor(), 40, "nothing changes before the reply");
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    let all = converse(&mut h, &d, out);
+    assert_eq!(h.ms.cursor(), 3);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    let rec = h.record.clone().unwrap();
+    let back = MemberSync::restore(keys(), D, SyncTimers::default(), &rec).unwrap();
+    assert_eq!(back.epochs(), &[E1, E2]);
+    assert_eq!(back.cursor(), 3);
+    // The packets of the new store were fetched.
+    assert_eq!(delivered(&all).len(), 3);
+    // A list carries no time: the confirming stamp is taken.
+    assert_eq!(h.ms.stamp(h.now), 130);
+}
+
+#[test]
+fn a_code_1_status_naming_a_new_epoch_confirms_it_and_replaces_the_time() {
+    let (mut h, mut d) = synced(5);
+    h.now += 10 * S;
+    h.heard(&d.announce(0));
+    assert_eq!(h.ms.stamp(h.now), 5000);
+    // Wiped without the member hearing a new announcement.
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(300, 302);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (hdr, _, _) = d.request_in(&out).unwrap();
+    assert_eq!(hdr.epoch, E1);
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    // Newest index unknown: no list from 0; wait for an announcement.
+    assert_eq!(d.requests_in(&out), 0);
+    assert!(!checked(&out));
+    assert_eq!(
+        h.ms.stamp(h.now),
+        40,
+        "the new epoch's time replaces a larger one"
+    );
+    let out = h.heard(&d.announce(0));
+    let (hdr, req, _) = d.request_in(&out).expect("lists the new store");
+    assert_eq!(hdr.epoch, E2);
+    assert_eq!(req.depot_time, 40);
+    assert!(matches!(req.op, Op::List { since: 0, .. }), "2 stored");
+}
+
+#[test]
+fn an_epoch_the_outbox_confirmed_is_taken_without_echo() {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 60;
+    d.store.clear();
+    d.fill(400, 401);
+    let out = h.input(SyncInput::EpochConfirmed {
+        epoch: E2,
+        depot_time: 60,
+    });
+    assert!(confirmed(&out).is_empty(), "the outbox already knows");
+    assert!(out.iter().any(|o| matches!(o, SyncOutput::Persist { .. })));
+    assert_eq!(d.requests_in(&out), 0, "waits for the newest index");
+    assert_eq!(h.ms.epochs(), &[E1, E2]);
+    assert_eq!(h.ms.stamp(h.now), 60);
+    let out = h.heard(&d.announce(0));
+    let (hdr, _, _) = d.request_in(&out).expect("lists the new store");
+    assert_eq!(hdr.epoch, E2);
+    // Told again, nothing happens.
+    assert!(
+        h.input(SyncInput::EpochConfirmed {
+            epoch: E2,
+            depot_time: 60
+        })
+        .is_empty()
+    );
+}
+
+// ---- reconnect, late joiner, quiet ----
+
+#[test]
+fn reconnect_then_an_announcement_at_the_cursor_goes_idle_with_no_list() {
+    let (mut h, mut d) = synced(20);
+    assert!(h.input(SyncInput::CompanionConnected).is_empty());
+    assert_eq!(h.ms.state(), SyncState::Reconnecting);
+    h.now += 30 * S;
+    let out = h.heard(&d.announce(4));
+    assert_eq!(d.requests_in(&out), 0, "no list");
+    assert!(checked(&out));
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn reconnect_then_an_announcement_above_the_cursor_lists() {
+    let (mut h, mut d) = synced(20);
+    h.input(SyncInput::CompanionConnected);
+    d.fill(20, 22);
+    let out = h.heard(&d.announce(2));
+    let (_, req, _) = d.request_in(&out).expect("list");
+    assert!(matches!(req.op, Op::List { since: 16, .. }));
+}
+
+#[test]
+fn reconnect_wait_expiry_lists() {
+    let (mut h, d) = synced(20);
+    h.input(SyncInput::CompanionConnected);
+    let at = h.now;
+    let (out, when) = h.next_request(&d);
+    assert_eq!(when, at + 2 * MIN);
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 16, max: 32 }));
+}
+
+#[test]
+fn late_joiner_lists_from_newest_minus_64_rounded_down_to_16() {
+    // A fresh member: the confirming list starts there.
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 100);
+    let out = h.heard(&d.announce(4));
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 32, .. }));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(h.ms.cursor(), 100);
+    assert_eq!(
+        delivered(&all).len(),
+        64,
+        "indices 37 to 100, nothing older"
+    );
+    assert_eq!(h.ms.state(), SyncState::Idle);
+
+    // A member that confirmed the epoch earlier but has cursor 0.
+    let mut ms = MemberSync::new(keys(), D, SyncTimers::default());
+    let _ = ms.epochs.push(E1);
+    let rec = ms.record();
+    let mut h = H::with(MemberSync::restore(keys(), D, SyncTimers::default(), &rec).unwrap());
+    let mut d = Depot::new(E1);
+    d.fill(0, 50);
+    let out = h.heard(&d.announce(0));
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(
+        matches!(req.op, Op::List { since: 0, .. }),
+        "50 - 64 saturates"
+    );
+}
+
+#[test]
+fn older_history_only_when_asked() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 100);
+    let out = h.heard(&d.announce(0));
+    converse(&mut h, &d, out);
+    assert_eq!(h.ms.cursor(), 100);
+    let out = h.input(SyncInput::FetchOlder { depot: D2 });
+    assert!(out.is_empty());
+    let out = h.input(SyncInput::FetchOlder { depot: D });
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 0, .. }));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(delivered(&all).len(), 36, "indices 1 to 36");
+    assert_eq!(h.ms.cursor(), 100);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn thirty_quiet_minutes_list() {
+    let (mut h, d) = synced(20);
+    let quiet_from = h.ms.quiet_from.unwrap();
+    let (out, when) = h.next_request(&d);
+    assert_eq!(when, quiet_from + 30 * MIN);
+    assert!(matches!(d.request_in(&out).unwrap().1.op, Op::List { .. }));
+}
+
+#[test]
+fn a_sequence_gap_lists_from_the_cursor() {
+    let (mut h, d) = synced(37);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 32, max: 32 }));
+}
+
+// ---- fetching ----
+
+/// Synced at 10, then two new packets listed but not overheard.
+fn two_lacking() -> (H, Depot, Millis) {
+    let (mut h, mut d) = synced(10);
+    d.fill(10, 12);
+    let out = h.heard(&d.announce(0));
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(h.ms.state(), SyncState::Fetching);
+    assert_eq!(d.requests_in(&out), 0, "no get before FETCH_BACKOFF");
+    assert_eq!(h.ms.lacking().count(), 2);
+    let now = h.now;
+    (h, d, now)
+}
+
+#[test]
+fn gets_wait_fetch_backoff() {
+    let (mut h, d, at) = two_lacking();
+    assert_eq!(d.requests_in(&h.run_until(at + 2 * S - 1)), 0);
+    let (out, when) = h.next_request(&d);
+    assert!(when >= at + 2 * S && when <= at + 10 * S, "{when} vs {at}");
+    let (_, req, _) = d.request_in(&out).unwrap();
+    let Op::Get { prefixes } = &req.op else {
+        panic!("a get");
+    };
+    assert!(!prefixes.is_empty());
+    let all = converse(&mut h, &d, out);
+    assert_eq!(delivered(&all).len(), 2);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    assert!(checked(&all));
+}
+
+#[test]
+fn gets_are_cancelled_when_the_packet_is_overheard() {
+    let (mut h, d, at) = two_lacking();
+    h.now = at + S;
+    // One heard as a flood, the other as another member's replay.
+    h.heard(&flood(&d.store[10]));
+    assert_eq!(h.ms.lacking().count(), 1);
+    let r = seal_replay(&d.keys(), D, E1, [7, 7, 7, 7], 0, &d.store[11]).unwrap();
+    let out = h.heard(&link_raw(&r, &empty_path()));
+    assert_eq!(delivered(&out), vec![prefix_of(&d.store[11])]);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    assert_eq!(d.requests_in(&h.advance(20 * S)), 0, "no get sent");
+}
+
+#[test]
+fn an_attempt_of_a_held_packet_is_not_lacking() {
+    let (mut h, mut d) = synced(3);
+    let held = d.store[1].clone();
+    let rec = channel::open(&keys(), &held).unwrap();
+    let (resend, _) = message::attempt(&keys(), &rec, 4).unwrap();
+    d.store.push(resend);
+    let out = h.heard(&d.announce_raw(E1, 50, 6000, 3, &[prefix_of(&d.store[3])]));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, SyncOutput::Announcement { .. }))
+    );
+    assert_eq!(h.ms.lacking().count(), 0);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_prefix_the_depot_no_longer_holds_is_dropped() {
+    let (mut h, mut d, _) = two_lacking();
+    let (out, _) = h.next_request(&d);
+    // Evicted between the list and the get.
+    d.store.truncate(11);
+    let all = converse(&mut h, &d, out);
+    assert_eq!(delivered(&all).len(), 1);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_forged_replay_delivers_nothing() {
+    let (mut h, d, _) = two_lacking();
+    // Right prefix, wrong link keys.
+    let other = keys().link(D2);
+    let r = seal_replay(&other, D, E1, [7, 7, 7, 7], 0, &d.store[10]).unwrap();
+    assert!(delivered(&h.heard(&link_raw(&r, &empty_path()))).is_empty());
+    assert_eq!(h.ms.lacking().count(), 2);
+}
+
+#[test]
+fn packet_held_from_the_host_cancels_a_get() {
+    let (mut h, d, _) = two_lacking();
+    for p in &d.store[10..12] {
+        h.input(SyncInput::PacketHeld {
+            hash: packet_hash(PT_GRP_DATA, p),
+        });
+    }
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_long_list_pages_with_the_more_flag() {
+    let (mut h, mut d) = synced(16);
+    d.fill(16, 60);
+    let out = h.heard(&d.announce(0));
+    let mut sinces = Vec::new();
+    let mut out = out;
+    for _ in 0..10 {
+        let Some((_, req, _)) = d.request_in(&out) else {
+            break;
+        };
+        if let Op::List { since, .. } = req.op {
+            sinces.push(since);
+        }
+        out = h.heard_all(&d.answer(&out));
+    }
+    assert_eq!(sinces, vec![16, 48]);
+    assert_eq!(h.ms.cursor(), 60);
+}
+
+// ---- status codes, backoff, paths ----
+
+#[test]
+fn status_1_refreshes_and_resends_once_with_a_fresh_tag() {
+    let (mut h, mut d) = synced(5);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, first, _) = d.request_in(&out).unwrap();
+    d.time = 8888;
+    let out = h.heard(&d.status(first.tag, StatusCode::Stale, 0, 0));
+    let (_, second, _) = d.request_in(&out).expect("resent at once");
+    assert_ne!(second.tag, first.tag);
+    assert_eq!(second.depot_time, 8888);
+    assert_eq!(second.op, first.op);
+    let out = h.heard(&d.status(second.tag, StatusCode::Stale, 0, 0));
+    assert_eq!(d.requests_in(&out), 0, "only once");
+    assert_eq!(h.ms.state(), SyncState::Backoff);
+}
+
+#[test]
+fn status_2_backs_off_2_minutes_doubling_to_30() {
+    let (mut h, d) = synced(5);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, mut req, _) = d.request_in(&out).unwrap();
+    let mut gaps = Vec::new();
+    for _ in 0..7 {
+        h.heard(&d.status(req.tag, StatusCode::OverLimit, 0, 0));
+        assert_eq!(h.ms.state(), SyncState::Backoff);
+        let at = h.now;
+        let (out, when) = h.next_request(&d);
+        gaps.push(when - at);
+        req = d.request_in(&out).unwrap().1;
+    }
+    let bases = [2, 4, 8, 16, 30, 30, 30];
+    for (gap, base) in gaps.iter().zip(bases) {
+        let base = base * MIN;
+        assert!(*gap >= base && *gap <= base + base / 4, "{gap} for {base}");
+    }
+    // An answer resets it.
+    h.heard_all(&d.answer(&out_of(&d, req.clone())));
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, req, _) = d.request_in(&out).unwrap();
+    h.heard(&d.status(req.tag, StatusCode::OverLimit, 0, 0));
+    let at = h.now;
+    let (_, when) = h.next_request(&d);
+    assert!(when - at <= 2 * MIN + 30 * S);
+}
+
+#[test]
+fn no_answer_backs_off_and_counts_towards_path_stale() {
+    let (mut h, d) = synced(5);
+    let path = h.paths.best(D).unwrap();
+    h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    for i in 0..3 {
+        assert!(h.paths.has_any(D), "path kept after {i}");
+        let out = h.advance(30 * S);
+        assert_eq!(h.ms.state(), SyncState::Backoff, "after {i}");
+        assert_eq!(d.requests_in(&out), 0);
+        if i < 2 {
+            let (out, _) = h.next_request(&d);
+            assert_eq!(d.request_in(&out).unwrap().2, path);
+        }
+    }
+    assert!(!h.paths.has_any(D));
+    assert!(h.paths.all_stale(D));
+    // With no path the machine waits for an announcement.
+    let at = h.now;
+    h.run_until(at + 2 * 3_600_000);
+    assert_eq!(h.ms.state(), SyncState::Unknown);
+}
+
+#[test]
+fn a_reply_confirms_the_path() {
+    let (mut h, mut d) = synced(5);
+    // A second, newer candidate path.
+    d.via = two_hop(0x33);
+    h.heard(&d.announce(0));
+    let p = h.paths.best(D).unwrap();
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    assert_eq!(d.request_in(&out).unwrap().2, p);
+    h.heard_all(&d.answer(&out));
+    // Two misses do not drop a confirmed path.
+    h.paths.unanswered(D, &p);
+    h.paths.unanswered(D, &p);
+    assert_eq!(h.paths.best(D), Some(p));
+}
+
+// ---- depot time ----
+
+#[test]
+fn requests_stamp_exactly_the_largest_depot_time_and_0_after_2_hours() {
+    let (mut h, mut d) = synced(5);
+    d.time = 9000;
+    h.heard(&d.announce(0));
+    assert_eq!(h.ms.stamp(h.now), 9000);
+    // A replayed older announcement, MAC valid, does not lower it.
+    h.heard(&d.announce_raw(E1, 1, 4000, 5, &[]));
+    assert_eq!(h.ms.stamp(h.now), 9000);
+    // A larger one in the current epoch raises it, even replayed.
+    h.heard(&d.announce_raw(E1, 1, 9500, 5, &[]));
+    assert_eq!(h.ms.stamp(h.now), 9500);
+    // Not extrapolated; 0 once learned over 2 hours ago.
+    h.now += 2 * 3_600_000;
+    assert_eq!(h.ms.stamp(h.now), 9500);
+    h.now += 1;
+    assert_eq!(h.ms.stamp(h.now), 0);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    assert_eq!(d.request_in(&out).unwrap().1.depot_time, 0);
+}
+
+#[test]
+fn a_status_answering_another_tag_teaches_no_time() {
+    let (mut h, mut d) = synced(5);
+    let before = h.ms.stamp(h.now);
+    d.time = 77_777;
+    h.heard(&d.status([1, 1, 1, 1], StatusCode::Done, 0, 0));
+    assert_eq!(h.ms.stamp(h.now), before);
+}
+
+// ---- forged and replayed traffic ----
+
+#[test]
+fn forged_announcements_are_ignored() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    let mut raw = d.announce(3);
+    let last = raw.payload.len() - 1;
+    raw.payload[last] ^= 1;
+    assert!(h.heard(&raw).is_empty());
+    assert!(!h.paths.has_any(D));
+    // Sealed with another depot's keys but naming D.
+    let mut other = Depot::new(E1);
+    other.id = D2;
+    let ann = other.announce(0);
+    let mut payload = ann.payload.clone();
+    payload[2..6].copy_from_slice(&D.0);
+    assert!(h.heard(&link_raw(&payload, &empty_path())).is_empty());
+    assert_eq!(h.ms.state(), SyncState::Unknown);
+}
+
+#[test]
+fn replayed_announcements_are_not_accepted() {
+    let (mut h, mut d) = synced(5);
+    let old = d.announce(2);
+    h.heard(&old);
+    d.fill(5, 8);
+    // Replayed: same counter, nothing accepted, nothing listed.
+    let out = h.heard(&old);
+    assert!(out.is_empty());
+    let replay_newer_index = d.announce_raw(E1, d.counter, 9999, 8, &[]);
+    let out = h.heard(&replay_newer_index);
+    assert!(out.is_empty(), "a counter not above the last is ignored");
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_revoked_depots_traffic_is_ignored() {
+    // A machine for D. Depot D2, once pinned and now dropped by an invite
+    // update, keeps its keys; nothing it sends reaches D's machine.
+    let (mut h, d) = synced(5);
+    let mut gone = Depot::new(E2);
+    gone.id = D2;
+    gone.fill(500, 503);
+    assert!(h.heard(&gone.announce(3)).is_empty());
+    assert!(
+        h.heard(&gone.status([0; 4], StatusCode::Stale, 0, 0))
+            .is_empty()
+    );
+    let r = seal_replay(&gone.keys(), D2, E2, [1; 4], 0, &gone.store[0]).unwrap();
+    assert!(h.heard(&link_raw(&r, &empty_path())).is_empty());
+    assert!(!h.paths.has_any(D2));
+    assert_eq!(h.ms.epochs(), &[E1]);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    let _ = d;
+}
+
+// ---- restart ----
+
+#[test]
+fn restart_keeps_epochs_and_cursor_and_stamps_0_until_it_learns() {
+    let (h, mut d) = synced(20);
+    let rec = h.record.clone().expect("persisted at Idle");
+    let ms = MemberSync::restore(keys(), D, SyncTimers::default(), &rec).unwrap();
+    assert_eq!(ms.epochs(), &[E1]);
+    assert_eq!(ms.cursor(), 20);
+    assert_eq!(ms.state(), SyncState::Unknown);
+    let mut h2 = H::with(ms);
+    h2.now = h.now + 5 * S;
+    assert_eq!(h2.ms.stamp(h2.now), 0);
+    // Nothing to do until the depot is heard.
+    assert!(h2.ms.next_deadline().is_none());
+    // An announcement at the cursor: Idle, no list.
+    let out = h2.heard(&d.announce(0));
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(h2.ms.state(), SyncState::Idle);
+    // The first request after restart may be stale: refresh and resend.
+    d.fill(20, 21);
+    let out = h2.heard(&d.announce(0));
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert_eq!(req.depot_time, 5000, "taken from the announcement");
+    d.time = 9_100;
+    let out = h2.heard(&d.status(req.tag, StatusCode::Stale, 0, 0));
+    assert_eq!(d.request_in(&out).unwrap().1.depot_time, 9_100);
+}
+
+#[test]
+fn restore_refuses_bad_records() {
+    let (h, _) = synced(3);
+    let rec = h.record.clone().unwrap();
+    let t = SyncTimers::default();
+    let mut newer = rec.clone();
+    newer[0] = 2;
+    assert!(matches!(
+        MemberSync::restore(keys(), D, t, &newer),
+        Err(Error::UnknownVersion)
+    ));
+    assert!(MemberSync::restore(keys(), D2, t, &rec).is_err());
+    assert!(MemberSync::restore(keys(), D, t, &rec[..rec.len() - 1]).is_err());
+    assert!(MemberSync::restore(keys(), D, t, &[]).is_err());
+    let mut many = rec.clone();
+    many[5] = 200;
+    assert!(MemberSync::restore(keys(), D, t, &many).is_err());
+}
+
+#[test]
+fn records_are_written_only_when_they_change() {
+    let (mut h, d) = synced(5);
+    let mut writes = 0;
+    for _ in 0..5 {
+        let out = h.input(SyncInput::SequenceGap {
+            stream: ([1, 2, 3, 4], 0x5151),
+        });
+        let out = converse(&mut h, &d, out);
+        writes += out
+            .iter()
+            .filter(|o| matches!(o, SyncOutput::Persist { .. }))
+            .count();
+    }
+    assert_eq!(writes, 0);
+}
+
+// ---- robustness ----
+
+#[test]
+fn garbage_never_panics_and_memory_stays_bounded() {
+    let (mut h, mut d) = synced(5);
+    let mut rng = Xorshift(0x0bad_f00d_0053_0053);
+    for i in 0..3000u32 {
+        let len = (rng.next_u32() % 184) as usize;
+        let mut payload = heapless::Vec::<u8, 184>::new();
+        for _ in 0..len {
+            payload.push(rng.next_u32() as u8).unwrap();
+        }
+        if len > 12 && i % 3 == 0 {
+            // Valid clear header for D, so every kind's parser is reached.
+            payload[0] = link::MAGIC;
+            payload[1] = 0x10 | (rng.next_u32() % 8) as u8;
+            payload[2..6].copy_from_slice(&D.0);
+            payload[6..8].copy_from_slice(&E1.0.to_le_bytes());
+        }
+        let raw = RawPacket {
+            route: Route::Direct,
+            payload_type: if i % 2 == 0 {
+                PT_RAW_CUSTOM
+            } else {
+                PT_GRP_DATA
+            },
+            path: empty_path(),
+            payload,
+        };
+        h.heard(&raw);
+        if i % 50 == 0 {
+            h.advance(rng.next_u64() % (40 * MIN));
+        }
+    }
+    // Floods of fresh prefixes in genuine announcements stay bounded.
+    for i in 0..400u32 {
+        let pres: Vec<Prefix> = (0..16)
+            .map(|k| Prefix((i * 16 + k).to_le_bytes()))
+            .collect();
+        d.counter += 1;
+        let ann = d.announce_raw(E1, d.counter, 5000, 5, &pres);
+        h.heard(&ann);
+        assert!(h.ms.lacking.len() <= MAX_LACKING);
+    }
+    for i in 0..200u32 {
+        h.heard(&flood(&payload(1000 + i)));
+        assert!(h.ms.known.len() <= MAX_KNOWN);
+        assert!(h.ms.attempts.len() <= MAX_ATTEMPTS);
+    }
+}
+
+#[test]
+fn deadlines_always_move_forward() {
+    let (mut h, mut d) = synced(5);
+    d.fill(5, 40);
+    h.heard(&d.announce(4));
+    // Nobody answers: hours of backoff, never a stuck deadline. Once every
+    // path is stale the machine waits for the depot in Unknown.
+    h.run_until(h.now + 6 * 3_600_000);
+    assert!(h.paths.all_stale(D));
+    assert_eq!(h.ms.state(), SyncState::Unknown);
+    assert!(h.ms.next_deadline().is_none());
+    // The next announcement brings it back.
+    let out = h.heard(&d.announce(4));
+    assert!(d.request_in(&out).is_some());
+}
+
+// ---- area push ----
+
+#[cfg(feature = "raptorq")]
+mod push {
+    use super::*;
+    use crate::fec::push::{BatchEncoder, push_symbol};
+    use crate::link::{seal_batch, seal_push_symbol};
+
+    /// Synced at 16, then `n` new packets listed and lacking.
+    fn lacking(n: u32) -> (H, Depot) {
+        let (mut h, mut d) = synced(16);
+        d.fill(16, 16 + n);
+        let out = h.heard(&d.announce(0));
+        h.heard_all(&d.answer(&out));
+        assert_eq!(h.ms.lacking().count(), n as usize);
+        (h, d)
+    }
+
+    fn batch_packets(
+        d: &mut Depot,
+        from: usize,
+        to: usize,
+        repairs: u8,
+    ) -> (BatchEncoder, crate::link::Batch, Vec<RawPacket>) {
+        d.counter += 1;
+        let refs: Vec<&[u8]> = d.store[from..to].iter().map(|p| &p[..]).collect();
+        let (mut enc, batch) = BatchEncoder::new(d.counter as u16, &refs).unwrap();
+        let mut v = Vec::new();
+        let b = seal_batch(&d.keys(), d.id, d.epoch, d.counter, &batch, 0).unwrap();
+        v.push(link_raw(&b, &empty_path()));
+        for (esi, data) in enc.repair_symbols(repairs) {
+            let sym = push_symbol(&batch, esi, data).unwrap();
+            let p = seal_push_symbol(&d.keys(), d.id, d.epoch, &sym, 0).unwrap();
+            v.push(link_raw(&p, &empty_path()));
+        }
+        (enc, batch, v)
+    }
+
+    #[test]
+    fn more_than_8_lacking_sends_a_push_op_instead_of_gets() {
+        let (mut h, mut d) = lacking(10);
+        let (out, _) = h.next_request(&d);
+        let (_, req, _) = d.request_in(&out).unwrap();
+        assert_eq!(
+            req.op,
+            Op::Push {
+                since: 16,
+                lacking: 10
+            }
+        );
+        assert_eq!(h.ms.state(), SyncState::Pushing);
+        let (_, _, pkts) = batch_packets(&mut d, 16, 26, 12);
+        let out = h.heard_all(&pkts);
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+
+    #[test]
+    fn eight_lacking_use_gets() {
+        let (mut h, d) = lacking(8);
+        let (out, _) = h.next_request(&d);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Get { .. }));
+    }
+
+    /// Pushing with a batch heard and too few symbols to decode.
+    fn short_batch() -> (H, Depot, BatchEncoder, crate::link::Batch, Millis) {
+        let (mut h, mut d) = lacking(10);
+        h.next_request(&d);
+        let (enc, batch, pkts) = batch_packets(&mut d, 16, 26, 4);
+        h.heard_all(&pkts);
+        assert_eq!(h.ms.state(), SyncState::Pushing);
+        let now = h.now;
+        (h, d, enc, batch, now)
+    }
+
+    fn need_from_other(d: &Depot, batch_id: u16, count: u8) -> RawPacket {
+        let req = Request {
+            tag: [0x0e; 4],
+            depot_time: 0,
+            reply_path: empty_path(),
+            op: Op::Need {
+                batch_id,
+                count,
+                missing: 0,
+            },
+        };
+        let p = req.seal(&d.keys(), d.id, d.epoch).unwrap();
+        link_raw(&p, &empty_path())
+    }
+
+    #[test]
+    fn a_need_follows_after_2_to_10_seconds() {
+        let (mut h, d, _, batch, at) = short_batch();
+        assert_eq!(d.requests_in(&h.run_until(at + 2 * S - 1)), 0);
+        let (out, when) = h.next_request(&d);
+        assert!(when <= at + 10 * S);
+        let (_, req, _) = d.request_in(&out).unwrap();
+        let Op::Need {
+            batch_id, count, ..
+        } = req.op
+        else {
+            panic!("a need");
+        };
+        assert_eq!(batch_id, batch.batch_id);
+        assert_eq!(count, 6);
+    }
+
+    #[test]
+    fn a_need_is_suppressed_by_another_at_least_as_large() {
+        let (mut h, d, _, batch, at) = short_batch();
+        h.heard(&need_from_other(&d, batch.batch_id, 6));
+        let out = h.run_until(at + 10 * S);
+        assert_eq!(d.requests_in(&out), 0, "suppressed");
+        // A smaller one does not suppress.
+        let (mut h, d, _, batch, at) = short_batch();
+        h.heard(&need_from_other(&d, batch.batch_id, 5));
+        let out = h.run_until(at + 10 * S);
+        assert_eq!(d.requests_in(&out), 1);
+    }
+
+    #[test]
+    fn repairs_after_a_need_decode() {
+        let (mut h, mut d, mut enc, batch, _) = short_batch();
+        let (out, _) = h.next_request(&d);
+        assert!(d.request_in(&out).is_some());
+        let mut pkts = Vec::new();
+        for (esi, data) in enc.repair_symbols(8) {
+            let sym = push_symbol(&batch, esi, data).unwrap();
+            let p = seal_push_symbol(&d.keys(), d.id, d.epoch, &sym, 0).unwrap();
+            pkts.push(link_raw(&p, &empty_path()));
+        }
+        let out = h.heard_all(&pkts);
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+        d.counter += 0;
+    }
+
+    #[test]
+    fn three_rounds_without_decoding_fall_back_to_gets() {
+        let (mut h, d, mut enc, batch, _) = short_batch();
+        let mut needs = 0;
+        for _ in 0..10 {
+            let (out, _) = h.next_request(&d);
+            match d.request_in(&out).unwrap().1.op {
+                Op::Need { .. } => needs += 1,
+                Op::Get { .. } => break,
+                ref op => panic!("unexpected {op:?}"),
+            }
+            // Each round brings one symbol: never enough to decode.
+            let (esi, data) = enc.repair_symbols(1).remove(0);
+            let sym = push_symbol(&batch, esi, data).unwrap();
+            let p = seal_push_symbol(&d.keys(), d.id, d.epoch, &sym, 0).unwrap();
+            h.heard(&link_raw(&p, &empty_path()));
+        }
+        assert_eq!(needs, 3);
+        assert_eq!(h.ms.state(), SyncState::Fetching);
+    }
+
+    #[test]
+    fn held_packets_prefill_source_symbols() {
+        let (mut h, mut d) = lacking(10);
+        // Overheard 6 of them: 4 lacking, so gets.
+        for p in &d.store[16..22] {
+            h.heard(&flood(p));
+        }
+        assert_eq!(h.ms.lacking().count(), 4);
+        // Another member's batch of all 10 with 4 repairs decodes.
+        let (_, _, pkts) = batch_packets(&mut d, 16, 26, 4);
+        let out = h.heard_all(&pkts);
+        assert_eq!(delivered(&out).len(), 4);
+        assert_eq!(h.ms.lacking().count(), 0);
+    }
+}
+
+// ---- review findings on PR #26 ----
+
+#[test]
+fn a_full_lacking_list_never_moves_the_cursor_past_dropped_entries() {
+    let (mut h, mut d) = synced(16);
+    d.fill(16, 300);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    assert!(d.request_in(&out).is_some());
+    h.advance(31 * S);
+    assert_eq!(h.ms.state(), SyncState::Backoff);
+    // Announcements during the backoff fill lacking.
+    for k in 0..8u32 {
+        d.counter += 1;
+        let from = (300 - 16 * (k + 1)) as usize;
+        let pre: Vec<Prefix> = d.store[from..from + 16]
+            .iter()
+            .map(|p| prefix_of(p))
+            .collect();
+        let a = d.announce_raw(d.epoch, d.counter, d.time, d.newest(), &pre);
+        h.heard(&a);
+    }
+    assert_eq!(h.ms.lacking().count(), MAX_LACKING);
+    let (out, _) = h.next_request(&d);
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 16, .. }));
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(h.ms.cursor(), 16, "nothing taken, cursor kept");
+    let all = converse(&mut h, &d, out);
+    let got = delivered(&all);
+    let missed: Vec<u32> = (17..=300u32)
+        .filter(|i| !got.contains(&prefix_of(&d.store[(*i - 1) as usize])))
+        .collect();
+    assert!(missed.is_empty(), "skipped: {missed:?}");
+    assert_eq!(h.ms.cursor(), 300);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_replayed_unconfirmed_epoch_announcement_keeps_the_reconnect_list() {
+    let (mut h, mut d) = synced(16);
+    h.now += 11 * MIN;
+    d.fill(16, 32);
+    h.input(SyncInput::CompanionConnected);
+    let until = match h.ms.phase {
+        Phase::Reconnecting { until } => until,
+        p => panic!("{p:?}"),
+    };
+    let out = h.heard(&d.announce_raw(E2, 7, 100, 3, &[]));
+    assert!(d.request_in(&out).is_some(), "a confirming list");
+    let out = h.heard_all(&d.answer(&out)); // code 1 in E1
+    assert!(
+        !checked(&out),
+        "a confirm that listed nothing checks nothing"
+    );
+    assert_eq!(h.ms.phase, Phase::Reconnecting { until });
+    let (out, when) = h.next_request(&d);
+    assert_eq!(when, until);
+    assert!(matches!(
+        d.request_in(&out).unwrap().1.op,
+        Op::List { since: 16, .. }
+    ));
+}
+
+#[test]
+fn no_confirming_list_inside_a_backoff() {
+    let (mut h, d) = synced(16);
+    h.now += 11 * MIN;
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, req, _) = d.request_in(&out).unwrap();
+    h.heard(&d.status(req.tag, StatusCode::OverLimit, 0, 0));
+    assert_eq!(h.ms.state(), SyncState::Backoff);
+    let out = h.heard(&d.announce_raw(E2, 7, 100, 3, &[]));
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(h.ms.state(), SyncState::Backoff);
+}
+
+#[test]
+fn after_a_code_1_epoch_change_it_catches_up_as_a_late_joiner() {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(1000, 1200);
+    // One packet of the new store is already held.
+    h.heard(&flood(&d.store[180]));
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    assert_eq!(d.requests_in(&out), 0, "never lists from 0");
+    let out = h.heard(&d.announce(0));
+    let all = converse(&mut h, &d, out);
+    for o in &all {
+        if let Some((_, req, _)) = d.request_in(core::slice::from_ref(o))
+            && let Op::List { since, .. } = req.op
+        {
+            assert!(since >= 128, "listed from {since}");
+        }
+    }
+    let got = delivered(&all);
+    let want: Vec<Prefix> = d.store[136..200]
+        .iter()
+        .filter(|p| prefix_of(p) != prefix_of(&d.store[180]))
+        .map(|p| prefix_of(p))
+        .collect();
+    assert_eq!(got.len(), want.len());
+    assert!(
+        want.iter().all(|p| got.contains(p)),
+        "the newest 64, less the one held"
+    );
+    assert_eq!(h.ms.cursor(), 200);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_replayed_announcement_cannot_lower_the_newest_index() {
+    let (mut h, d) = synced(200);
+    h.heard(&d.announce_raw(E1, 1, d.time, 10, &[]));
+    assert_eq!(h.ms.newest, Some((E1, 200)));
+}
+
+#[cfg(feature = "raptorq")]
+mod push_review {
+    use super::*;
+
+    fn ten_lacking() -> (H, Depot) {
+        let (mut h, mut d) = synced(16);
+        d.fill(16, 26);
+        let out = h.heard(&d.announce(0));
+        h.heard_all(&d.answer(&out));
+        (h, d)
+    }
+
+    #[test]
+    fn a_push_answered_by_a_status_backs_off_then_gets() {
+        let (mut h, d) = ten_lacking();
+        let (out, _) = h.next_request(&d);
+        let (_, req, _) = d.request_in(&out).unwrap();
+        assert!(matches!(req.op, Op::Push { .. }));
+        let out = h.heard(&d.status(req.tag, StatusCode::Done, 0, 0));
+        assert_eq!(d.requests_in(&out), 0, "no burst");
+        assert_eq!(h.ms.state(), SyncState::Backoff);
+        let at = h.now;
+        let (out, when) = h.next_request(&d);
+        assert!(when - at >= 2 * MIN);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Get { .. }));
+        let all = converse(&mut h, &d, out);
+        assert_eq!(delivered(&all).len(), 10);
+    }
+
+    #[test]
+    fn an_unanswered_push_falls_back_to_gets() {
+        let (mut h, d) = ten_lacking();
+        let (out, _) = h.next_request(&d);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Push { .. }));
+        let (out, _) = h.next_request(&d);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Get { .. }));
+    }
+}
+
+#[test]
+fn a_lost_catch_up_page_resumes_inside_the_window() {
+    for lose in [0usize, 1] {
+        let (mut h, mut d) = synced(5);
+        d.epoch = E2;
+        d.time = 40;
+        d.store.clear();
+        d.fill(1000, 1200);
+        let out = h.input(SyncInput::SequenceGap {
+            stream: ([1, 2, 3, 4], 0x5151),
+        });
+        h.heard_all(&d.answer(&out));
+        let mut out = h.heard(&d.announce(0));
+        let mut sinces = Vec::new();
+        let mut got = Vec::new();
+        let mut page = 0;
+        for _ in 0..200 {
+            if let Some((_, req, _)) = d.request_in(&out)
+                && let Op::List { since, .. } = req.op
+            {
+                sinces.push(since);
+                page += 1;
+                if page == lose + 1 {
+                    // This page is lost: wait out REQ_WAIT and the backoff.
+                    let (o, _) = h.next_request(&d);
+                    out = o;
+                    continue;
+                }
+            }
+            let replies = d.answer(&out);
+            if replies.is_empty() {
+                if h.ms.state() == SyncState::Idle {
+                    break;
+                }
+                let t = h.ms.next_deadline().unwrap();
+                out = h.run_until(t);
+            } else {
+                out = h.heard_all(&replies);
+            }
+            got.extend(delivered(&out));
+        }
+        assert_eq!(
+            sinces[lose],
+            sinces[lose + 1],
+            "lose {lose}: resumed where it left off"
+        );
+        assert!(sinces.iter().all(|s| *s >= 128), "lose {lose}: {sinces:?}");
+        assert_eq!(got.len(), 64, "lose {lose}: only the newest 64");
+        assert!(
+            d.store[136..200]
+                .iter()
+                .all(|p| got.contains(&prefix_of(p))),
+            "lose {lose}"
+        );
+        assert_eq!(h.ms.cursor(), 200);
+    }
+}
+
+/// Synced in E1, then the depot is wiped into E2 with `n` packets and the
+/// member learns E2 from a code 1 status. Returns when it was confirmed.
+fn code_1_change(n: u32) -> (H, Depot, Millis) {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(1000, 1000 + n);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    assert_eq!(d.requests_in(&out), 0);
+    let at = h.now;
+    (h, d, at)
+}
+
+#[test]
+fn deaf_to_announcements_it_does_not_stall_after_an_epoch_change() {
+    let (mut h, d, at) = code_1_change(200);
+    let mut requests = 0;
+    let mut first = None;
+    while h.now < at + 12 * 3_600_000 {
+        let Some(t) = h.ms.next_deadline() else {
+            break;
+        };
+        let out = h.run_until(t);
+        let n = d.requests_in(&out);
+        if n > 0 && first.is_none() {
+            first = Some(h.now);
+        }
+        requests += n;
+        // Nobody answers.
+    }
+    assert!(requests > 0, "stalled");
+    assert_eq!(
+        first,
+        Some(at + 30 * MIN),
+        "waits 30 minutes for an announcement"
+    );
+}
+
+#[test]
+fn after_30_minutes_without_an_announcement_it_scans_and_keeps_the_newest_64() {
+    for lose in [None, Some(2usize)] {
+        let (mut h, d, at) = code_1_change(200);
+        let mut out = h.run_until(at + 30 * MIN);
+        let (_, req, _) = d.request_in(&out).expect("scan starts");
+        assert!(matches!(req.op, Op::List { since: 0, .. }));
+        let mut got = Vec::new();
+        let mut page = 0;
+        for _ in 0..300 {
+            if let Some((_, req, _)) = d.request_in(&out)
+                && let Op::List { .. } = req.op
+            {
+                page += 1;
+                if Some(page) == lose {
+                    let (o, _) = h.next_request(&d);
+                    out = o;
+                    continue;
+                }
+            }
+            let replies = d.answer(&out);
+            if replies.is_empty() {
+                if h.ms.state() == SyncState::Idle {
+                    break;
+                }
+                let t = h.ms.next_deadline().unwrap();
+                out = h.run_until(t);
+            } else {
+                out = h.heard_all(&replies);
+            }
+            got.extend(delivered(&out));
+        }
+        assert_eq!(got.len(), 64, "lose {lose:?}: only the newest 64");
+        assert!(
+            d.store[136..200]
+                .iter()
+                .all(|p| got.contains(&prefix_of(p))),
+            "lose {lose:?}"
+        );
+        assert_eq!(h.ms.cursor(), 200);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+}
+
+#[test]
+fn an_announcement_inside_the_30_minutes_ends_the_wait() {
+    let (mut h, mut d, at) = code_1_change(200);
+    h.now = at + 10 * MIN;
+    let out = h.heard(&d.announce(0));
+    let (_, req, _) = d.request_in(&out).unwrap();
+    assert!(matches!(req.op, Op::List { since: 128, .. }));
+}
