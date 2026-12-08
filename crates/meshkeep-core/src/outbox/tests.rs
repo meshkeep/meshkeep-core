@@ -647,14 +647,85 @@ fn transmitted_report_moves_to_sent() {
 }
 
 #[test]
-fn no_echo_after_check0_is_sent() {
+fn no_echo_after_check0_moves_on_but_shows_queued() {
     let mut h = H::new(&[D1]);
-    h.send("hello");
+    let (id, _) = h.send("hello");
     assert!(states(&h.advance(h.timers.check0 - 1)).is_empty());
-    assert_eq!(
-        states(&h.advance(1)),
-        vec![OutboxState::Sent, OutboxState::Waiting]
-    );
+    // The timer moves the machine on; no state change is shown.
+    assert!(states(&h.advance(1)).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Waiting));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+}
+
+#[test]
+fn no_echo_no_depot_timer_fired_checking_shows_queued() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let (id, _) = h.send("hello");
+    let out = h.advance(h.timers.check0);
+    assert!(d.check_in(&out).is_some(), "the internal check still runs");
+    assert!(states(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    // A depot answer that it does not hold the piece confirms nothing.
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    assert!(!states(&out).contains(&OutboxState::Checking));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+}
+
+#[test]
+fn echo_after_timer_fired_shows_checking() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let (id, out) = h.send("hello");
+    let f = floods(&out);
+    h.advance(h.timers.check0);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    let out = h.heard(&echo(&f[0]));
+    assert_eq!(states(&out), vec![OutboxState::Checking]);
+    assert!(!persists(&out).is_empty(), "confirmation persisted");
+}
+
+#[test]
+fn echo_after_timer_fired_without_path_shows_waiting() {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    let f = floods(&out);
+    h.advance(h.timers.check0);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Waiting));
+    assert_eq!(states(&h.heard(&echo(&f[0]))), vec![OutboxState::Waiting]);
+}
+
+#[cfg(feature = "raptorq")]
+#[test]
+fn check_answer_holding_a_piece_is_a_depot_listing() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let text: String = core::iter::repeat_n('x', 200).collect();
+    let (id, out) = h.send(&text);
+    let f = floods(&out);
+    // Every piece but the last heard repeated.
+    for p in &f[..f.len() - 1] {
+        h.heard(&echo(p));
+    }
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    let out = h.advance(h.timers.check0);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    // The depot answers that it holds the last piece only: that confirms
+    // the last piece went out, so the message shows Checking.
+    d.held.push(content_hash(&f[f.len() - 1].payload));
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    assert_eq!(states(&out)[0], OutboxState::Checking);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
 }
 
 #[test]
@@ -720,7 +791,7 @@ fn no_path_waits_then_held() {
     let mut h = H::new(&[D1]);
     let (id, _) = h.send("hello");
     h.advance(h.timers.check0);
-    assert_eq!(h.ob.state(&id), Some(OutboxState::Waiting));
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Waiting));
     assert!(states(&h.advance(h.timers.no_depot_wait - 1)).is_empty());
     assert_eq!(states(&h.advance(1)), vec![OutboxState::Held]);
     // Held sends nothing on its own.
@@ -734,9 +805,10 @@ fn waiting_path_learned_checks_with_jitter() {
     h.confirm(D1, E1);
     let (id, _) = h.send("hello");
     h.advance(h.timers.check0);
-    assert_eq!(h.ob.state(&id), Some(OutboxState::Waiting));
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Waiting));
     let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
-    assert_eq!(states(&out), vec![OutboxState::Checking]);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
+    assert!(states(&out).is_empty(), "still shown Queued");
     let t = h.now;
     let out = h.run_until(t + h.timers.req_wait / 4);
     assert!(d.check_in(&out).is_some(), "check within the jitter");
@@ -750,8 +822,9 @@ fn waiting_path_still_held_checks_when_epoch_confirmed() {
     h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
     let (id, _) = h.send("hello");
     h.advance(h.timers.check0);
-    assert_eq!(h.ob.state(&id), Some(OutboxState::Waiting));
-    assert_eq!(states(&h.confirm(D1, E1)), vec![OutboxState::Checking]);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Waiting));
+    assert!(states(&h.confirm(D1, E1)).is_empty(), "still shown Queued");
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
 }
 
 #[test]
@@ -1069,11 +1142,11 @@ fn no_answer_backs_off_doubling_to_check_max_then_waits() {
         assert!(d.check_in(&out).is_some());
         // Step to each deadline until the next check or Waiting.
         let mut next = Vec::new();
-        while d.check_in(&next).is_none() && h.ob.state(&id) == Some(OutboxState::Checking) {
+        while d.check_in(&next).is_none() && h.ob.phase_of(&id) == Some(Phase::Checking) {
             let t = h.ob.next_deadline().unwrap();
             next = h.run_until(t);
         }
-        if h.ob.state(&id) == Some(OutboxState::Waiting) {
+        if h.ob.phase_of(&id) == Some(Phase::Waiting) {
             break;
         }
         let gap = h.now - sent_at - h.timers.req_wait;
@@ -1155,8 +1228,8 @@ fn keep_max_holds_while_checking() {
     let (id, _) = h.send("hello");
     let mut seen_checking = false;
     while h.now < 11 * MIN {
-        let out = h.advance(10 * S);
-        seen_checking |= states(&out).contains(&OutboxState::Checking);
+        h.advance(10 * S);
+        seen_checking |= h.ob.phase_of(&id) == Some(Phase::Checking);
     }
     assert!(seen_checking);
     assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
@@ -1188,7 +1261,9 @@ fn held_path_learned_checks() {
     h.advance(h.timers.check0 + h.timers.no_depot_wait);
     assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
     let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
-    assert_eq!(states(&out), vec![OutboxState::Checking]);
+    // Never confirmed sent, so Checking shows as Queued.
+    assert_eq!(states(&out), vec![OutboxState::Queued]);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
 }
 
 #[test]
@@ -1198,7 +1273,8 @@ fn held_try_again_waits_with_one_zero_hop() {
     h.advance(h.timers.check0 + h.timers.no_depot_wait);
     assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
     let out = h.input(OutboxInput::UserRetry { message: id });
-    assert_eq!(states(&out), vec![OutboxState::Waiting]);
+    assert_eq!(states(&out), vec![OutboxState::Queued]);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Waiting));
     let r = resends(&out);
     assert_eq!(r.len(), 1);
     assert_eq!(attempt_of(&r[0]), 0);
@@ -1374,7 +1450,9 @@ fn long_message_is_stored_only_when_every_piece_is_held() {
     d2.store(&out);
     let p1: Vec<Prefix> = d1.held.iter().map(|h| h.prefix()).collect();
     h.heard(&d1.announce_via(&empty_path(), &empty_path(), &p1[..3]));
-    assert_eq!(h.ob.state(&id), Some(OutboxState::Sent));
+    // One piece not yet confirmed transmitted: still shown Queued.
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Sent));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
     h.heard(&d1.announce_via(&empty_path(), &empty_path(), &p1[3..]));
     assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
     h.heard(&d2.announce_via(&empty_path(), &empty_path(), &p1[..2]));
@@ -1406,9 +1484,9 @@ fn restart_after_flood_never_floods_again() {
     let mut d = Depot::new(D1, E1);
     let (id, out) = h.send("hello");
     let recs = persists(&out);
-    // Power lost before any echo.
+    // Power lost before any echo: never confirmed, so shown Queued.
     let out = h.restart(&recs);
-    assert_eq!(states(&out), vec![OutboxState::Sent]);
+    assert_eq!(states(&out), vec![OutboxState::Queued]);
     assert!(floods(&out).is_empty());
     // Timers re-armed from the restart; depot reachable again.
     h.confirm(D1, E1);
@@ -1416,7 +1494,8 @@ fn restart_after_flood_never_floods_again() {
     let out = h.advance(h.timers.check0);
     assert!(d.check_in(&out).is_some());
     assert!(floods(&out).is_empty());
-    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
     // A new message after restart takes the next free sequence or stream.
     let (id2, _) = h.send("again");
     assert_ne!(id2, id);
@@ -1975,10 +2054,79 @@ mod view_feed {
     }
 
     #[test]
+    fn no_echo_no_depot_timer_fired_view_shows_queued() {
+        let mut h = H::new(&[D1]);
+        let mut v = ChannelView::new();
+        let mut d = Depot::new(D1, E1);
+        h.confirm(D1, E1);
+        h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+        let (_, out) = send(&mut h, &mut v, "hello");
+        let f = floods(&out);
+        let out = h.advance(h.timers.check0);
+        assert!(d.check_in(&out).is_some(), "the internal check still runs");
+        feed(&mut v, &out);
+        assert_eq!(shown(&v), Some(OutboxState::Queued));
+        // The echo arrives: shown as sent (Checking, since a check is out).
+        feed(&mut v, &h.heard(&echo(&f[0])));
+        assert_eq!(shown(&v), Some(OutboxState::Checking));
+    }
+
+    #[test]
+    fn echo_view_shows_sent() {
+        let mut h = H::new(&[D1]);
+        let mut v = ChannelView::new();
+        let (_, out) = send(&mut h, &mut v, "hello");
+        let f = floods(&out);
+        feed(&mut v, &h.advance(h.timers.check0 - 1));
+        assert_eq!(shown(&v), Some(OutboxState::Queued));
+        feed(&mut v, &h.heard(&echo(&f[0])));
+        assert_eq!(shown(&v), Some(OutboxState::Sent));
+    }
+
+    #[test]
+    fn transmit_report_view_shows_sent() {
+        let mut h = H::new(&[D1]);
+        let mut v = ChannelView::new();
+        let (_, out) = send(&mut h, &mut v, "hello");
+        let f = floods(&out);
+        let handle = handle_of(&out, &f[0]);
+        feed(&mut v, &h.input(OutboxInput::Transmitted { handle }));
+        assert_eq!(shown(&v), Some(OutboxState::Sent));
+    }
+
+    #[test]
+    fn depot_listing_after_timer_view_shows_stored() {
+        let mut h = H::new(&[D1]);
+        let mut v = ChannelView::new();
+        let mut d = Depot::new(D1, E1);
+        h.confirm(D1, E1);
+        let (_, out) = send(&mut h, &mut v, "hello");
+        d.store(&out);
+        feed(&mut v, &h.advance(h.timers.check0));
+        assert_eq!(shown(&v), Some(OutboxState::Queued));
+        feed(&mut v, &h.heard(&d.announce()));
+        assert_eq!(shown(&v), Some(OutboxState::Stored(1)));
+    }
+
+    #[test]
+    fn restart_keeps_confirmed_sent() {
+        let mut h = H::new(&[D1]);
+        let (id, out) = h.send("hello");
+        let f = floods(&out);
+        let out = h.heard(&echo(&f[0]));
+        let recs = persists(&out);
+        assert_eq!(recs.len(), 1, "confirmation persisted once");
+        let out = h.restart(&recs);
+        assert_eq!(states(&out), vec![OutboxState::Sent]);
+        assert_eq!(h.ob.state(&id), Some(OutboxState::Sent));
+    }
+
+    #[test]
     fn waiting_then_held_then_discarded() {
         let mut h = H::new(&[D1]);
         let mut v = ChannelView::new();
-        let (id, _) = send(&mut h, &mut v, "hello");
+        let (id, out) = send(&mut h, &mut v, "hello");
+        feed(&mut v, &h.heard(&echo(&floods(&out)[0])));
         feed(&mut v, &h.advance(h.timers.check0));
         assert_eq!(shown(&v), Some(OutboxState::Waiting));
         feed(&mut v, &h.advance(h.timers.no_depot_wait));
