@@ -8,7 +8,8 @@ cd "$(dirname "$0")/../.."
 fail=0
 bad() { echo "FAIL $*"; fail=1; }
 
-# 1. Under crates/, only the wrapper and its crate manifest may name raptorq.
+# 1. Under crates/, only the wrapper and its crate manifest may name raptorq
+#    (lower case, as code and manifests spell it; prose "RaptorQ" is fine).
 #    The one exception is the Cargo feature gate itself, `feature = "raptorq"`
 #    in a cfg attribute, which names the build option and not the crate: those
 #    occurrences are removed before the check, so any other mention (a path,
@@ -20,10 +21,10 @@ while IFS= read -r f; do
     # Also allowed: another crate's Cargo.toml enabling meshkeep-core's own
     # raptorq feature, on the meshkeep-core dependency line only.
     if sed -E -e 's/feature[[:space:]]*=[[:space:]]*"raptorq"//g' \
-              -e '/^[[:space:]]*meshkeep-core[[:space:]]*=[[:space:]]*\{.*path[[:space:]]*=[[:space:]]*"\.\.\/meshkeep-core".*features[[:space:]]*=/ { /package[[:space:]]*=/ ! s/features[[:space:]]*=[[:space:]]*\[([^]]*)"raptorq"([^]]*)\]/features = [\1\2]/ }' "$f" | grep -Iqi raptorq; then
+              -e '/^[[:space:]]*meshkeep-core[[:space:]]*=[[:space:]]*\{.*path[[:space:]]*=[[:space:]]*"\.\.\/meshkeep-core".*features[[:space:]]*=/ { /package[[:space:]]*=/ ! s/features[[:space:]]*=[[:space:]]*\[([^]]*)"raptorq"([^]]*)\]/features = [\1\2]/ }' "$f" | grep -Iq raptorq; then
         bad "$f names raptorq outside crates/meshkeep-core/src/fec/"
     fi
-done < <(grep -rIil raptorq crates || true)
+done < <(grep -rIl raptorq crates || true)
 
 # 2. The suite tests only through the wrapper.
 if grep -rIqE '^\s*raptorq\s*=' conformance/rfc6330/Cargo.toml ||
