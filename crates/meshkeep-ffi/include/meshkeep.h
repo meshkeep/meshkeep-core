@@ -17,7 +17,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 2
+#define MK_ABI_MINOR 3
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -160,6 +160,59 @@ typedef struct mk_core mk_core;
  Capability: the radio runs the depot role.
  */
 #define MK_CAP_DEPOT 4
+
+/*
+ Record classes of the companion sub-protocol server, added in ABI 0.3:
+ 5 the provisioning password, 6 the depot settings, 7 a depot channel
+ record as provisioned (id: the depot ID, then zeros). Give them back with
+ `mk_restore` like the others; `mk_start` provisions every depot channel
+ record it was given. A depot wipe deletes classes 4 to 7.
+ */
+#define MK_CLASS_PASSWORD 5
+
+#define MK_CLASS_SETTINGS 6
+
+#define MK_CLASS_DEPOT_RECORD 7
+
+/*
+ `mk_proto_rx` transport: USB or hardware serial.
+ */
+#define MK_TRANSPORT_SERIAL 0
+
+/*
+ `mk_proto_rx` transport: BLE, paired with upstream's passkey. A link
+ without that pairing is `MK_TRANSPORT_STATION`.
+ */
+#define MK_TRANSPORT_BLE 1
+
+/*
+ `mk_proto_rx` transport: the `/mk` WebSocket through the radio's own
+ access point.
+ */
+#define MK_TRANSPORT_OWN_AP 2
+
+/*
+ `mk_proto_rx` transport: the `/mk` WebSocket from a station network.
+ Not trusted: no password or key crosses it.
+ */
+#define MK_TRANSPORT_STATION 3
+
+/*
+ Largest companion frame, without the serial `<` or `>` and length.
+ */
+#define MK_PROTO_FRAME_MAX 173
+
+/*
+ `mk_proto_poll` flag: before sending the frame, delete every record of
+ classes 4 to 7, erase the store and make both durable; after it, reboot.
+ Take no further output from the library in between.
+ */
+#define MK_PROTO_WIPE 1
+
+/*
+ `mk_platform.features` bit: the radio has ESP-NOW.
+ */
+#define MK_FEATURE_ESPNOW 1
 
 /*
  The format byte of the hand-written command and event encoding. It is
@@ -332,6 +385,10 @@ typedef struct {
    member's messages. Added in ABI 0.1 after the sketch.
    */
   uint8_t own_prefix[4];
+  /*
+   `MK_FEATURE_*` bits. Added in ABI 0.3.
+   */
+  uint32_t features;
 } mk_platform;
 
 /*
@@ -454,7 +511,8 @@ int32_t mk_init(uint32_t abi_major, uint32_t abi_minor, const mk_platform *platf
 int32_t mk_restore(mk_core *c, const uint8_t *key, const uint8_t *value, size_t len);
 
 /*
- Arms the machines.
+ Provisions every depot channel record given back by `mk_restore`, then
+ arms the machines.
  */
 int32_t mk_start(mk_core *c, mk_now n);
 
@@ -545,6 +603,52 @@ int32_t mk_depot_announcements_read(const mk_core *c,
                                     uint8_t *out,
                                     size_t cap,
                                     size_t *len);
+
+/*
+ One companion frame from a client, without the serial `<` or `>` and
+ length. `client` is the host's ID for the connection; `transport` is
+ `MK_TRANSPORT_*`. Returns 1 for a Meshkeep frame, whose one reply comes
+ from `mk_proto_poll`, or 0 for any other frame, which the host handles as
+ stock. Give every frame a client sends: a stock frame discards a partial
+ Meshkeep transfer, and `CMD_DEVICE_QUERY` or `CMD_APP_START` ends the
+ session. Drain `mk_poll_output` afterwards as after any call.
+ */
+int32_t mk_proto_rx(mk_core *c,
+                    mk_now n,
+                    uint8_t client,
+                    uint8_t transport,
+                    const uint8_t *frame,
+                    size_t len);
+
+/*
+ Takes the next frame to send. Returns 1 and fills `client`, the frame
+ and `flags`, 0 if none is ready, or an error. A reply that reports a
+ write waits until `mk_persist_done` says it is durable. On
+ `MK_ERR_BUFFER` the frame stays queued and `*len` is its size. With
+ `MK_PROTO_WIPE` in `flags`: wipe, then send, then reboot. A frame for a
+ client that has gone is dropped, but its flags still apply.
+ */
+int32_t mk_proto_poll(mk_core *c,
+                      mk_now n,
+                      uint8_t *client,
+                      uint8_t *buf,
+                      size_t cap,
+                      size_t *len,
+                      uint8_t *flags);
+
+/*
+ The client's session ended: its connection closed, its DTR dropped, a CLI
+ line came on its serial port, or its WebSocket closed. Ends its unlock
+ and discards a partial transfer.
+ */
+int32_t mk_proto_session_end(mk_core *c, uint8_t client);
+
+/*
+ The depot settings in effect: ESP-NOW 0 off or 1 on, and its channel 1 to
+ 13; both 0 without `MK_FEATURE_ESPNOW`. Read again after each
+ `DEPOT_SETTINGS` reply: they take effect at once.
+ */
+int32_t mk_depot_settings_read(const mk_core *c, uint8_t *espnow, uint8_t *channel);
 
 #ifdef __cplusplus
 }  // extern "C"

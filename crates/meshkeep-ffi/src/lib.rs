@@ -16,6 +16,7 @@ extern crate alloc;
 
 mod codec;
 mod node;
+mod proto;
 mod rt;
 mod store;
 
@@ -23,6 +24,7 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use meshkeep_core::Now;
+use meshkeep_core::proto::{self as sp, Server, Transport};
 
 use node::Node;
 use rt::{Hooks, PlatformRng, Racy};
@@ -30,7 +32,7 @@ use rt::{Hooks, PlatformRng, Racy};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 2;
+pub const MK_ABI_MINOR: u32 = 3;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -103,6 +105,46 @@ pub const MK_CAP_DEPOT: u64 = 4;
 /// Record class of a depot channel's epoch record; the id is the depot ID,
 /// then zeros. Classes 1 to 3 are the member's.
 pub(crate) const CLASS_DEPOT: u8 = 4;
+
+/// Record classes of the companion sub-protocol server, added in ABI 0.3:
+/// 5 the provisioning password, 6 the depot settings, 7 a depot channel
+/// record as provisioned (id: the depot ID, then zeros). Give them back with
+/// `mk_restore` like the others; `mk_start` provisions every depot channel
+/// record it was given. A depot wipe deletes classes 4 to 7.
+pub const MK_CLASS_PASSWORD: u8 = 5;
+pub const MK_CLASS_SETTINGS: u8 = 6;
+pub const MK_CLASS_DEPOT_RECORD: u8 = 7;
+
+/// `mk_proto_rx` transport: USB or hardware serial.
+pub const MK_TRANSPORT_SERIAL: u8 = 0;
+/// `mk_proto_rx` transport: BLE, paired with upstream's passkey. A link
+/// without that pairing is `MK_TRANSPORT_STATION`.
+pub const MK_TRANSPORT_BLE: u8 = 1;
+/// `mk_proto_rx` transport: the `/mk` WebSocket through the radio's own
+/// access point.
+pub const MK_TRANSPORT_OWN_AP: u8 = 2;
+/// `mk_proto_rx` transport: the `/mk` WebSocket from a station network.
+/// Not trusted: no password or key crosses it.
+pub const MK_TRANSPORT_STATION: u8 = 3;
+
+/// Largest companion frame, without the serial `<` or `>` and length.
+pub const MK_PROTO_FRAME_MAX: usize = 173;
+/// `mk_proto_poll` flag: before sending the frame, delete every record of
+/// classes 4 to 7, erase the store and make both durable; after it, reboot.
+/// Take no further output from the library in between.
+pub const MK_PROTO_WIPE: u8 = 1;
+
+/// `mk_platform.features` bit: the radio has ESP-NOW.
+pub const MK_FEATURE_ESPNOW: u32 = 1;
+
+// The header carries literals; they must be the server's values.
+const _: () = assert!(
+    MK_CLASS_PASSWORD == sp::CLASS_PASSWORD
+        && MK_CLASS_SETTINGS == sp::CLASS_SETTINGS
+        && MK_CLASS_DEPOT_RECORD == sp::CLASS_DEPOT_RECORD
+        && MK_PROTO_FRAME_MAX == sp::F_MAX
+        && MK_TRANSPORT_STATION == sp::Transport::Station as u8
+);
 
 /// The format byte of the hand-written command and event encoding. It is
 /// outside the range 1 to 0x7f that the core's future `postcard` encodings
@@ -220,6 +262,8 @@ pub struct mk_platform {
     /// The first four bytes of this radio's public key, which name the
     /// member's messages. Added in ABI 0.1 after the sketch.
     pub own_prefix: [u8; 4],
+    /// `MK_FEATURE_*` bits. Added in ABI 0.3.
+    pub features: u32,
 }
 
 /// Counters and flags. Fields only ever append; `size` is set by the caller
@@ -281,6 +325,11 @@ pub struct mk_depot_channel {
 /// The node, opaque to C.
 pub struct mk_core {
     node: Node<PlatformRng>,
+    /// The companion sub-protocol server. Its record writes share the one
+    /// persist in flight with the node's.
+    server: Server,
+    /// The server's write is the one in flight.
+    server_inflight: bool,
 }
 
 static CORE: Racy<Option<mk_core>> = Racy::new(None);
@@ -405,6 +454,7 @@ pub unsafe extern "C" fn mk_init(
     let panic = field!(platform, size, panic, *const u8).flatten();
     let store = field!(platform, size, store, *const u8).unwrap_or(core::ptr::null());
     let own_prefix = field!(platform, size, own_prefix, [u8; 4]).unwrap_or([0; 4]);
+    let features = field!(platform, size, features, u32).unwrap_or(0);
     if random.is_none() || alloc.is_none() || free.is_none() || panic.is_none() {
         return MK_ERR_ARG;
     }
@@ -432,9 +482,17 @@ pub unsafe extern "C" fn mk_init(
     // A quarter of the budget bounds the RAM log; the rest is the machines'.
     let log_cap = (budget != 0).then_some(budget / 4);
     let node = Node::new(PlatformRng, own_prefix, geometry, log_cap);
+    let server = Server::new(sp::Config {
+        depot: geometry.is_some(),
+        espnow: features & MK_FEATURE_ESPNOW != 0,
+    });
     // SAFETY: single-threaded contract, `Entered` held.
     let slot = unsafe { &mut *CORE.get() };
-    let core = slot.insert(mk_core { node });
+    let core = slot.insert(mk_core {
+        node,
+        server,
+        server_inflight: false,
+    });
     // SAFETY: `out` is non-null.
     unsafe { *out = core };
     MK_OK
@@ -454,15 +512,38 @@ pub unsafe extern "C" fn mk_restore(
     let r = with_core(c, |core| {
         let k: [u8; MK_KEY_LEN] = slice(key, MK_KEY_LEN)?.try_into().map_err(|_| MK_ERR_ARG)?;
         let v = slice(value, len)?;
-        core.node.restore(&node::record_key(&k), v)
+        let key = node::record_key(&k);
+        if core.node.started() {
+            return Err(MK_ERR_STATE);
+        }
+        match core.server.restore(&key, v) {
+            Ok(true) => Ok(()),
+            Ok(false) => core.node.restore(&key, v),
+            Err(e) => Err(node::code(&e)),
+        }
     });
     done("mk_restore", r)
 }
 
-/// Arms the machines.
+/// Provisions every depot channel record given back by `mk_restore`, then
+/// arms the machines.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_start(c: *mut mk_core, n: mk_now) -> i32 {
-    let r = with_core(c, |core| core.node.start(now(n)));
+    let r = with_core(c, |core| {
+        if core.node.started() {
+            return Err(MK_ERR_STATE);
+        }
+        for rec in core.server.depot_records() {
+            // A record the node refuses is logged and skipped; the rest
+            // still start.
+            if let Err(e) = core.node.configure(now(n), MK_CFG_DEPOT_CHANNEL, rec) {
+                rt::log(1, format_args!("mk_start: depot channel record: error {e}"));
+            }
+        }
+        core.node.start(now(n))?;
+        core.server.start(now(n));
+        Ok(())
+    });
     done("mk_start", r)
 }
 
@@ -513,15 +594,26 @@ pub unsafe extern "C" fn mk_rx(
 /// after any other call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_tick(c: *mut mk_core, n: mk_now) -> i32 {
-    let r = with_core(c, |core| core.node.tick(now(n)));
+    let r = with_core(c, |core| {
+        core.node.tick(now(n))?;
+        core.server.tick(now(n));
+        Ok(())
+    });
     done("mk_tick", r)
 }
 
 /// When to call `mk_tick` next, in monotonic ms, or `MK_NO_DEADLINE`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_next_deadline(c: *const mk_core) -> u64 {
-    with_core(c, |core| Ok(core.node.next_deadline()))
-        .map_or(MK_NO_DEADLINE, |d| d.unwrap_or(MK_NO_DEADLINE))
+    with_core(c, |core| {
+        let a = core.node.next_deadline();
+        let b = core.server.next_deadline();
+        Ok(match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
+    })
+    .map_or(MK_NO_DEADLINE, |d| d.unwrap_or(MK_NO_DEADLINE))
 }
 
 /// Takes the next output. Returns 1 and fills the item, 0 if none is
@@ -540,6 +632,32 @@ pub unsafe extern "C" fn mk_poll_output(
     let r = with_core(c, |core| {
         if kind.is_null() || key.is_null() || len.is_null() || (buf.is_null() && cap > 0) {
             return Err(MK_ERR_ARG);
+        }
+        // One persist in flight across the node and the server.
+        if core.server_inflight {
+            return Ok(0);
+        }
+        if !core.node.persist_in_flight()
+            && let Some((k, v)) = core.server.peek_output()
+        {
+            // SAFETY: `len` is non-null.
+            unsafe { *len = v.len() };
+            if v.len() > cap {
+                return Err(MK_ERR_BUFFER);
+            }
+            let mut kb = [0u8; MK_KEY_LEN];
+            kb[0] = k.class;
+            kb[1..].copy_from_slice(&k.id);
+            // SAFETY: pointers checked; `cap` bytes are writable and the
+            // value fits.
+            unsafe {
+                *kind = MK_OUT_PERSIST;
+                put(key, &kb);
+                put(buf, v);
+            }
+            core.server.poll_output();
+            core.server_inflight = true;
+            return Ok(1);
         }
         match core.node.poll_output(cap) {
             Err(MK_ERR_BUFFER) => {
@@ -570,7 +688,15 @@ pub unsafe extern "C" fn mk_poll_output(
 /// Answers the last persist: `ok` only once the record is durable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_persist_done(c: *mut mk_core, n: mk_now, ok: bool) -> i32 {
-    let r = with_core(c, |core| core.node.persist_done(now(n), ok));
+    let r = with_core(c, |core| {
+        if core.server_inflight {
+            core.server_inflight = false;
+            core.server.persist_done(now(n), ok);
+            Ok(())
+        } else {
+            core.node.persist_done(now(n), ok)
+        }
+    });
     done("mk_persist_done", r)
 }
 
@@ -589,6 +715,10 @@ pub unsafe extern "C" fn mk_poll_tx(
     let r = with_core(c, |core| {
         if len.is_null() || tx_class.is_null() || (buf.is_null() && cap > 0) {
             return Err(MK_ERR_ARG);
+        }
+        // Outputs before transmits, the server's records included.
+        if core.node.started() && (core.server_inflight || core.server.output_ready()) {
+            return Ok(0);
         }
         match core.node.poll_transmit(now(n), cap) {
             Err(MK_ERR_BUFFER) => {
@@ -645,13 +775,7 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
         let d = node.depot_summary();
         let m = node.member_status().unwrap_or_default();
         let (used, peak, budget) = rt::heap();
-        let mut caps = 0;
-        if node.roles() & 1 != 0 {
-            caps |= MK_CAP_OUTBOX | MK_CAP_MEMBER_SYNC;
-        }
-        if node.roles() & 2 != 0 {
-            caps |= MK_CAP_DEPOT;
-        }
+        let caps = proto::capabilities(node.roles());
         let mut s = mk_status {
             size: core::mem::size_of::<mk_status>() as u32,
             abi_version: mk_abi_version(),
@@ -667,7 +791,7 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
             rx_ignored: node.counters.rx_ignored,
             capabilities: caps,
             command_version: codec::FORMAT,
-            faults: u8::from(m.storage_fault),
+            faults: u8::from(m.storage_fault) | core.server.faults(),
             heap_budget: budget as u32,
             heap_used: used as u32,
             heap_peak: peak as u32,
@@ -763,6 +887,120 @@ pub unsafe extern "C" fn mk_depot_announcements_read(
         Ok(())
     });
     done("mk_depot_announcements_read", r)
+}
+
+/// One companion frame from a client, without the serial `<` or `>` and
+/// length. `client` is the host's ID for the connection; `transport` is
+/// `MK_TRANSPORT_*`. Returns 1 for a Meshkeep frame, whose one reply comes
+/// from `mk_proto_poll`, or 0 for any other frame, which the host handles as
+/// stock. Give every frame a client sends: a stock frame discards a partial
+/// Meshkeep transfer, and `CMD_DEVICE_QUERY` or `CMD_APP_START` ends the
+/// session. Drain `mk_poll_output` afterwards as after any call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_proto_rx(
+    c: *mut mk_core,
+    n: mk_now,
+    client: u8,
+    transport: u8,
+    frame: *const u8,
+    len: usize,
+) -> i32 {
+    let r = with_core(c, |core| {
+        if !core.node.started() {
+            return Err(MK_ERR_STATE);
+        }
+        let t = Transport::from_u8(transport).ok_or(MK_ERR_ARG)?;
+        let f = slice(frame, len)?;
+        let mut rng = PlatformRng;
+        Ok(
+            match core
+                .server
+                .rx(now(n), client, t, f, &mut core.node, &mut rng)
+            {
+                sp::Rx::Meshkeep => 1,
+                sp::Rx::Stock => 0,
+            },
+        )
+    });
+    r.unwrap_or_else(|e| done("mk_proto_rx", Err(e)))
+}
+
+/// Takes the next frame to send. Returns 1 and fills `client`, the frame
+/// and `flags`, 0 if none is ready, or an error. A reply that reports a
+/// write waits until `mk_persist_done` says it is durable. On
+/// `MK_ERR_BUFFER` the frame stays queued and `*len` is its size. With
+/// `MK_PROTO_WIPE` in `flags`: wipe, then send, then reboot. A frame for a
+/// client that has gone is dropped, but its flags still apply.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_proto_poll(
+    c: *mut mk_core,
+    n: mk_now,
+    client: *mut u8,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+    flags: *mut u8,
+) -> i32 {
+    let r = with_core(c, |core| {
+        if client.is_null() || len.is_null() || flags.is_null() || (buf.is_null() && cap > 0) {
+            return Err(MK_ERR_ARG);
+        }
+        core.server.tick(now(n));
+        let Some(rp) = core.server.peek() else {
+            return Ok(0);
+        };
+        // SAFETY: pointers checked.
+        unsafe { *len = rp.frame.len() };
+        if rp.frame.len() > cap {
+            return Err(MK_ERR_BUFFER);
+        }
+        // SAFETY: pointers checked; `cap` bytes are writable and the frame
+        // fits.
+        unsafe {
+            *client = rp.client;
+            *flags = if rp.wipe { MK_PROTO_WIPE } else { 0 };
+            put(buf, &rp.frame);
+        }
+        core.server.poll();
+        Ok(1)
+    });
+    r.unwrap_or_else(|e| done("mk_proto_poll", Err(e)))
+}
+
+/// The client's session ended: its connection closed, its DTR dropped, a CLI
+/// line came on its serial port, or its WebSocket closed. Ends its unlock
+/// and discards a partial transfer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_proto_session_end(c: *mut mk_core, client: u8) -> i32 {
+    let r = with_core(c, |core| {
+        core.server.session_end(client);
+        Ok(())
+    });
+    done("mk_proto_session_end", r)
+}
+
+/// The depot settings in effect: ESP-NOW 0 off or 1 on, and its channel 1 to
+/// 13; both 0 without `MK_FEATURE_ESPNOW`. Read again after each
+/// `DEPOT_SETTINGS` reply: they take effect at once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_depot_settings_read(
+    c: *const mk_core,
+    espnow: *mut u8,
+    channel: *mut u8,
+) -> i32 {
+    let r = with_core(c, |core| {
+        if espnow.is_null() || channel.is_null() {
+            return Err(MK_ERR_ARG);
+        }
+        let s = core.server.settings();
+        // SAFETY: non-null.
+        unsafe {
+            *espnow = s.espnow;
+            *channel = s.channel;
+        }
+        Ok(())
+    });
+    done("mk_depot_settings_read", r)
 }
 
 #[cfg(test)]

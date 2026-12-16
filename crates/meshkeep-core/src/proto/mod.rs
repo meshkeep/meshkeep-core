@@ -1,0 +1,1119 @@
+//! The radio side of the Meshkeep companion sub-protocol: frames, chunking,
+//! sessions, and the depot ops behind the provisioning password
+//! (meshkeep-spec `docs/companion-protocol.md`, `docs/wire-format.md`
+//! section 8, ADR 0033).
+//!
+//! Sans-IO. The host gives [`Server::rx`] each frame a client sends, with the
+//! client's ID and the transport it came over, and sends whatever
+//! [`Server::poll`] returns. Frames exclude the serial `<` or `>` and length.
+//! The node the depot ops act on is reached through [`Backend`].
+//!
+//! The server keeps three kinds of keyed record, written through
+//! [`Server::poll_output`] and [`Server::persist_done`] like the core's own:
+//!
+//! | Class | Id | Value |
+//! |---|---|---|
+//! | 5 [`CLASS_PASSWORD`] | zeros | version 1, salt (16), verifier (32), failures (1) |
+//! | 6 [`CLASS_SETTINGS`] | zeros | version 1, ESP-NOW (1), ESP-NOW channel (1) |
+//! | 7 [`CLASS_DEPOT_RECORD`] | depot ID, then zeros | version 1, the depot channel record as provisioned |
+//!
+//! A reply that reports something persisted is returned only once that
+//! write is answered `ok`.
+
+pub mod pbkdf2;
+mod writer;
+
+#[cfg(test)]
+mod tests;
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use rand_core::{CryptoRng, RngCore};
+use subtle::ConstantTimeEq;
+
+use crate::error::Error;
+use crate::member::RecordKey;
+use crate::time::{Millis, Now};
+use crate::types::DepotId;
+
+use writer::Writer;
+
+/// Command code of every Meshkeep frame from the app.
+pub const CMD_MESHKEEP: u8 = 0xD0;
+/// Response code of every Meshkeep reply.
+pub const RESP_CODE_MESHKEEP: u8 = 0x50;
+/// Push code of Meshkeep pushes.
+pub const PUSH_CODE_MESHKEEP: u8 = 0xD0;
+/// Upstream `CMD_APP_START`: ends the client's session.
+pub const CMD_APP_START: u8 = 1;
+/// Upstream `CMD_DEVICE_QUERY`: ends the client's session.
+pub const CMD_DEVICE_QUERY: u8 = 22;
+
+/// This crate's version, major, minor and patch, as `HELLO` reports it.
+pub const CORE_VERSION: [u16; 3] = parse_version(env!("CARGO_PKG_VERSION"));
+
+const fn parse_version(v: &str) -> [u16; 3] {
+    let b = v.as_bytes();
+    let mut out = [0u16; 3];
+    let (mut i, mut part) = (0, 0);
+    while i < b.len() && part < 3 {
+        match b[i] {
+            b'.' => part += 1,
+            c @ b'0'..=b'9' => out[part] = out[part] * 10 + (c - b'0') as u16,
+            _ => break,
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Highest sub-protocol version this radio speaks.
+pub const PROTOCOL_VERSION: u8 = 1;
+/// Smallest frame budget F.
+pub const F_MIN: usize = 64;
+/// Largest frame budget F.
+pub const F_MAX: usize = 173;
+/// Most parts in one chunked transfer.
+pub const MAX_PARTS: u8 = 32;
+/// Largest core command or event, `MK_RECORD_MAX`.
+pub const MAX_TRANSFER: u16 = 1024;
+/// Most bytes one chunked transfer may carry here: a `CONFIGURE` kind byte
+/// and a record of up to `MAX_TRANSFER`.
+const TRANSFER_CAP: usize = 1 + MAX_TRANSFER as usize;
+
+pub const OP_HELLO: u8 = 0x01;
+pub const OP_STATUS: u8 = 0x02;
+pub const OP_SET_CLOCK: u8 = 0x03;
+pub const OP_CONFIGURE: u8 = 0x04;
+pub const OP_COMMAND: u8 = 0x05;
+pub const OP_READ_EVENTS: u8 = 0x06;
+pub const OP_DEPOT_INFO: u8 = 0x07;
+pub const OP_UNLOCK: u8 = 0x08;
+pub const OP_SET_PASSWORD: u8 = 0x09;
+pub const OP_DEPOT_CHANNEL: u8 = 0x0A;
+pub const OP_DEPOT_RESET: u8 = 0x0B;
+pub const OP_DEPOT_ANNOUNCEMENTS: u8 = 0x0C;
+pub const OP_DEPOT_SETTINGS: u8 = 0x0D;
+
+/// `CONFIGURE` kinds, as `mk_configure`'s.
+pub const CFG_DEPOT_CHANNEL: u8 = 1;
+pub const CFG_INVITE: u8 = 2;
+pub const CFG_REMOVE_CHANNEL: u8 = 3;
+pub const CFG_DEPOT_REMOVE: u8 = 4;
+
+pub const OK: u8 = 0;
+pub const CONTINUE: u8 = 1;
+pub const GAP: u8 = 2;
+pub const BAD_SEQUENCE: u8 = 3;
+pub const BAD_FRAME: u8 = 4;
+pub const UNKNOWN_OP: u8 = 5;
+pub const NO_SESSION: u8 = 6;
+pub const LOCKED: u8 = 7;
+pub const DENIED: u8 = 8;
+pub const NOT_ALLOWED: u8 = 9;
+
+/// Shortest and longest provisioning password, in bytes.
+pub const PASSWORD_MIN: usize = 8;
+pub const PASSWORD_MAX: usize = 63;
+/// PBKDF2-HMAC-SHA256 rounds for the password verifier.
+pub const PASSWORD_ITERATIONS: u32 = 4096;
+/// Wrong passwords in a row after which `UNLOCK` is held off.
+pub const MAX_FAILURES: u8 = 5;
+/// How long `UNLOCK` is held off after the last failure, monotonic ms.
+pub const HOLD_OFF_MS: Millis = 60_000;
+/// An unlock ends after this long with no depot op from its session.
+pub const UNLOCK_IDLE_MS: Millis = 10 * 60_000;
+
+/// Most depot channels a depot holds.
+pub const MAX_DEPOT_CHANNELS: u8 = 9;
+/// `DEPOT_RESET`'s body.
+pub const WIPE: &[u8; 4] = b"WIPE";
+
+/// Record class of the provisioning password.
+pub const CLASS_PASSWORD: u8 = 5;
+/// Record class of the depot settings.
+pub const CLASS_SETTINGS: u8 = 6;
+/// Record class of a depot channel record as provisioned; id is the depot
+/// ID, then zeros.
+pub const CLASS_DEPOT_RECORD: u8 = 7;
+const RECORD_VERSION: u8 = 1;
+const SALT_LEN: usize = 16;
+const VERIFIER_LEN: usize = 32;
+const PASSWORD_RECORD_LEN: usize = 1 + SALT_LEN + VERIFIER_LEN + 1;
+
+/// Capability bit: the radio runs the depot role.
+pub const CAP_DEPOT: u64 = 4;
+
+/// The link a frame came over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Transport {
+    /// USB or hardware serial.
+    Serial = 0,
+    /// BLE; upstream pairs with a passkey.
+    Ble = 1,
+    /// The web endpoint, reached through the radio's own access point.
+    OwnAp = 2,
+    /// The web endpoint, reached from a station network.
+    Station = 3,
+}
+
+impl Transport {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Serial,
+            1 => Self::Ble,
+            2 => Self::OwnAp,
+            3 => Self::Station,
+            _ => return None,
+        })
+    }
+
+    /// The password and keys may cross it.
+    pub fn trusted(self) -> bool {
+        self != Self::Station
+    }
+}
+
+/// What the server is built for, from the host at init.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Config {
+    /// The radio has the depot role.
+    pub depot: bool,
+    /// The depot has ESP-NOW.
+    pub espnow: bool,
+}
+
+/// `HELLO` fields the node knows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HelloInfo {
+    pub abi_version: u32,
+    pub capabilities: u64,
+    pub command_version: u8,
+    pub event_version: u8,
+    /// Bit 0 member. The server adds bit 1 when built as a depot.
+    pub roles: u8,
+    pub faults: u8,
+    pub clock: u8,
+    pub journal_id: u32,
+    pub first_sequence: u32,
+    pub next_sequence: u32,
+}
+
+/// `DEPOT_INFO` fields the node knows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DepotInfo {
+    pub channels: u8,
+    pub store_state: u8,
+    pub store_bytes: u32,
+    pub store_used: u32,
+    pub running_s: u32,
+    pub faults: u8,
+}
+
+/// One depot channel as `DEPOT_CHANNEL` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelRead {
+    pub hash: u8,
+    pub depot_id: [u8; 4],
+    pub epoch: u16,
+    pub held: u32,
+    pub oldest_s: u32,
+    pub path_count: u8,
+    pub digest: [u8; 4],
+}
+
+/// The node the depot ops act on.
+pub trait Backend {
+    fn hello(&self) -> HelloInfo;
+    fn depot_info(&self) -> DepotInfo;
+    /// `mk_configure` for kinds 1 and 4; an error is a negative ABI code.
+    fn configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32>;
+    /// The depot channel at `index` in slot order.
+    fn depot_channel(&self, index: u8) -> Option<ChannelRead>;
+    /// The last announcements of the depot channel at `index` in slot order:
+    /// appends k (1) and k entries of 7 bytes, or nothing past the last.
+    fn depot_announcements(&self, index: u8, out: &mut Vec<u8>);
+}
+
+/// One frame for the host to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub client: u8,
+    pub frame: Vec<u8>,
+    /// `DEPOT_RESET`: delete every depot-channel, password and settings
+    /// record, erase the store, make that durable, send the frame, reboot.
+    pub wipe: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub espnow: u8,
+    pub channel: u8,
+}
+
+const DEFAULT_SETTINGS: Settings = Settings {
+    espnow: 1,
+    channel: 1,
+};
+
+enum Password {
+    None,
+    Set {
+        salt: [u8; SALT_LEN],
+        verifier: [u8; VERIFIER_LEN],
+    },
+    /// The record is from a newer version or damaged: no password can be
+    /// checked and none set until `DEPOT_RESET`.
+    Unreadable,
+}
+
+struct Transfer {
+    op: u8,
+    tag: u8,
+    parts: u8,
+    next: u8,
+    data: Vec<u8>,
+}
+
+struct Session {
+    client: u8,
+    f: usize,
+    unlocked: bool,
+    last_depot_op: Millis,
+    transfer: Option<Transfer>,
+}
+
+struct Queued {
+    reply: Reply,
+    /// Held until every change up to this generation is durable.
+    wait: Option<u32>,
+}
+
+/// The sub-protocol server. One per radio.
+pub struct Server {
+    cfg: Config,
+    sessions: Vec<Session>,
+    password: Password,
+    failures: u8,
+    last_failure: Option<Millis>,
+    settings: Settings,
+    settings_unreadable: bool,
+    /// Depot channel records restored or written, by depot ID.
+    records: Vec<(DepotId, Vec<u8>)>,
+    /// Depot IDs whose record is from a newer version.
+    records_unreadable: Vec<DepotId>,
+    writer: Writer,
+    out: VecDeque<Queued>,
+    /// A `DEPOT_RESET` was answered: nothing more until the reboot.
+    wiping: bool,
+    pbkdf2_runs: u32,
+}
+
+/// What [`Server::rx`] made of a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rx {
+    /// A Meshkeep frame: one reply follows from [`Server::poll`].
+    Meshkeep,
+    /// Not Meshkeep: the host handles it as a stock frame.
+    Stock,
+}
+
+fn key(class: u8, id4: [u8; 4]) -> RecordKey {
+    let mut id = [0u8; 16];
+    id[..4].copy_from_slice(&id4);
+    RecordKey { class, id }
+}
+
+fn verifier(password: &[u8], salt: &[u8; SALT_LEN]) -> [u8; VERIFIER_LEN] {
+    let mut v = [0u8; VERIFIER_LEN];
+    pbkdf2::pbkdf2_hmac_sha256(password, salt, PASSWORD_ITERATIONS, &mut v);
+    v
+}
+
+/// A core error code (negative) as a status.
+fn core_status(code: i32) -> u8 {
+    0x80 | (code.unsigned_abs().min(0x7f) as u8)
+}
+
+fn is_chunked(op: u8) -> bool {
+    matches!(op, OP_CONFIGURE | OP_COMMAND | OP_UNLOCK | OP_SET_PASSWORD)
+}
+
+impl Server {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            sessions: Vec::new(),
+            password: Password::None,
+            failures: 0,
+            last_failure: None,
+            settings: DEFAULT_SETTINGS,
+            settings_unreadable: false,
+            records: Vec::new(),
+            records_unreadable: Vec::new(),
+            writer: Writer::default(),
+            out: VecDeque::new(),
+            wiping: false,
+            pbkdf2_runs: 0,
+        }
+    }
+
+    /// How many times a password has been through PBKDF2 since `new`.
+    pub fn pbkdf2_runs(&self) -> u32 {
+        self.pbkdf2_runs
+    }
+
+    /// Takes one stored record before [`Self::start`]. `Ok(false)` if the
+    /// class is not the server's. A newer record is `UnknownVersion`: keep
+    /// it; the server never writes over it. A damaged password record locks
+    /// the depot until `DEPOT_RESET`, rather than leave it open to a claim.
+    pub fn restore(&mut self, key: &RecordKey, value: &[u8]) -> Result<bool, Error> {
+        match key.class {
+            CLASS_PASSWORD => {
+                let r = Self::read_password(value);
+                match r {
+                    Ok((salt, verifier, failures)) => {
+                        self.password = Password::Set { salt, verifier };
+                        self.failures = failures;
+                    }
+                    Err(_) => self.password = Password::Unreadable,
+                }
+                r.map(|_| true)
+            }
+            CLASS_SETTINGS => match value {
+                [v, ..] if *v > RECORD_VERSION => {
+                    self.settings_unreadable = true;
+                    Err(Error::UnknownVersion)
+                }
+                [RECORD_VERSION, e @ 0..=1, c @ 1..=13, ..] => {
+                    self.settings = Settings {
+                        espnow: *e,
+                        channel: *c,
+                    };
+                    Ok(true)
+                }
+                _ => Err(Error::Invalid("settings record")),
+            },
+            CLASS_DEPOT_RECORD => {
+                let d = DepotId([key.id[0], key.id[1], key.id[2], key.id[3]]);
+                self.records.retain(|(r, _)| *r != d);
+                self.records_unreadable.retain(|r| *r != d);
+                match value.split_first() {
+                    Some((v, _)) if *v > RECORD_VERSION => {
+                        self.records_unreadable.push(d);
+                        Err(Error::UnknownVersion)
+                    }
+                    Some((&RECORD_VERSION, rec)) if !rec.is_empty() => {
+                        self.records.push((d, rec.to_vec()));
+                        Ok(true)
+                    }
+                    _ => Err(Error::Invalid("depot channel record")),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn read_password(v: &[u8]) -> Result<([u8; SALT_LEN], [u8; VERIFIER_LEN], u8), Error> {
+        let (&ver, _) = v.split_first().ok_or(Error::Truncated)?;
+        if ver > RECORD_VERSION {
+            return Err(Error::UnknownVersion);
+        }
+        if ver != RECORD_VERSION || v.len() < PASSWORD_RECORD_LEN {
+            return Err(Error::Invalid("password record"));
+        }
+        let mut salt = [0u8; SALT_LEN];
+        salt.copy_from_slice(&v[1..1 + SALT_LEN]);
+        let mut ver_ = [0u8; VERIFIER_LEN];
+        ver_.copy_from_slice(&v[1 + SALT_LEN..1 + SALT_LEN + VERIFIER_LEN]);
+        Ok((salt, ver_, v[1 + SALT_LEN + VERIFIER_LEN]))
+    }
+
+    /// Depot channel records restored, for the host to configure before it
+    /// starts the node.
+    pub fn depot_records(&self) -> impl Iterator<Item = &[u8]> {
+        self.records.iter().map(|(_, r)| r.as_slice())
+    }
+
+    /// Arms the hold-off: a depot that starts with 5 or more failures in a
+    /// row takes no guess for 60 s.
+    pub fn start(&mut self, now: Now) {
+        if self.failures >= MAX_FAILURES {
+            self.last_failure = Some(now.mono);
+        }
+    }
+
+    /// Depot settings in effect: ESP-NOW (0 off, 1 on) and its channel; both
+    /// 0 on a depot without ESP-NOW.
+    pub fn settings(&self) -> Settings {
+        if self.cfg.espnow {
+            self.settings
+        } else {
+            Settings {
+                espnow: 0,
+                channel: 0,
+            }
+        }
+    }
+
+    /// Bit 0: a write of the server's records has failed four times in a
+    /// row.
+    pub fn faults(&self) -> u8 {
+        u8::from(self.writer.fault())
+    }
+
+    /// The client's connection ended, its DTR dropped, it sent a stock
+    /// handshake command, or a CLI line came on its port.
+    pub fn session_end(&mut self, client: u8) {
+        self.sessions.retain(|s| s.client != client);
+    }
+
+    /// The next frame to send. Replies to one client keep their order; a
+    /// reply waiting for a write holds back only its own client's. A reply
+    /// for a client that has gone may still come: drop the frame but act on
+    /// `wipe`.
+    pub fn poll(&mut self) -> Option<Reply> {
+        let i = self.next_reply()?;
+        self.out.remove(i).map(|q| q.reply)
+    }
+
+    /// The frame [`Self::poll`] would return, left queued.
+    pub fn peek(&self) -> Option<&Reply> {
+        self.next_reply().map(|i| &self.out[i].reply)
+    }
+
+    fn next_reply(&self) -> Option<usize> {
+        let mut blocked: Vec<u8> = Vec::new();
+        for (i, q) in self.out.iter().enumerate() {
+            if blocked.contains(&q.reply.client) {
+                continue;
+            }
+            if q.wait.is_none_or(|g| self.writer.settled(g)) {
+                return Some(i);
+            }
+            blocked.push(q.reply.client);
+        }
+        None
+    }
+
+    /// A record write is ready for [`Self::poll_output`].
+    pub fn output_ready(&self) -> bool {
+        self.writer.ready()
+    }
+
+    /// A record write is waiting for [`Self::persist_done`].
+    pub fn in_flight(&self) -> bool {
+        self.writer.in_flight()
+    }
+
+    /// The next record to write; an empty value deletes it. Answer with
+    /// [`Self::persist_done`].
+    pub fn poll_output(&mut self) -> Option<(RecordKey, &[u8])> {
+        self.writer.poll()
+    }
+
+    /// The record [`Self::poll_output`] would return, not yet offered.
+    pub fn peek_output(&self) -> Option<(RecordKey, &[u8])> {
+        self.writer.peek()
+    }
+
+    /// `ok` only once the record is durable. A failed write is offered again
+    /// after 1 s, 10 s, 60 s, then every 10 minutes.
+    pub fn persist_done(&mut self, now: Now, ok: bool) {
+        self.writer.done(now.mono, ok);
+    }
+
+    pub fn tick(&mut self, now: Now) {
+        self.writer.tick(now.mono);
+    }
+
+    pub fn next_deadline(&self) -> Option<Millis> {
+        self.writer.next_deadline()
+    }
+
+    fn reply(&mut self, client: u8, op: u8, tag: u8, status: u8, body: &[u8], wait: Option<u32>) {
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&[RESP_CODE_MESHKEEP, op, tag, status]);
+        frame.extend_from_slice(body);
+        self.out.push_back(Queued {
+            reply: Reply {
+                client,
+                frame,
+                wipe: false,
+            },
+            wait,
+        });
+    }
+
+    fn session(&mut self, client: u8) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.client == client)
+    }
+
+    /// One frame from `client` over `transport`. Every Meshkeep frame gets
+    /// exactly one reply from [`Self::poll`].
+    pub fn rx<B: Backend>(
+        &mut self,
+        now: Now,
+        client: u8,
+        transport: Transport,
+        frame: &[u8],
+        backend: &mut B,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Rx {
+        let Some((&code, rest)) = frame.split_first() else {
+            return Rx::Stock;
+        };
+        if code != CMD_MESHKEEP {
+            // Any other frame discards a partial transfer; the handshake
+            // commands end the session.
+            if let Some(s) = self.session(client) {
+                s.transfer = None;
+            }
+            if code == CMD_APP_START || code == CMD_DEVICE_QUERY {
+                self.session_end(client);
+            }
+            return Rx::Stock;
+        }
+        let op = rest.first().copied().unwrap_or(0);
+        let tag = rest.get(1).copied().unwrap_or(0);
+        if self.wiping {
+            self.reply(client, op, tag, LOCKED, &[], None);
+            return Rx::Meshkeep;
+        }
+        if frame.len() < 3 {
+            if let Some(s) = self.session(client) {
+                s.transfer = None;
+            }
+            self.reply(client, op, tag, BAD_FRAME, &[], None);
+            return Rx::Meshkeep;
+        }
+        if op == OP_HELLO {
+            self.hello(client, tag, frame, backend);
+            return Rx::Meshkeep;
+        }
+        let Some(s) = self.session(client) else {
+            self.reply(client, op, tag, NO_SESSION, &[], None);
+            return Rx::Meshkeep;
+        };
+        // A frame of another op discards a partial transfer: a chunked one
+        // is a change of op, any other is handled as usual. A frame of the
+        // same op is checked against the transfer in `chunk`.
+        let had = s.transfer.as_ref().map(|t| t.op);
+        let continuing = had == Some(op);
+        if had.is_some() && !continuing {
+            s.transfer = None;
+            if is_chunked(op) {
+                self.reply(client, op, tag, BAD_SEQUENCE, &[], None);
+                return Rx::Meshkeep;
+            }
+        }
+        let f = s.f;
+        let status = match op {
+            OP_DEPOT_INFO
+            | OP_UNLOCK
+            | OP_SET_PASSWORD
+            | OP_DEPOT_CHANNEL
+            | OP_DEPOT_RESET
+            | OP_DEPOT_ANNOUNCEMENTS
+            | OP_DEPOT_SETTINGS
+                if !self.cfg.depot =>
+            {
+                Some(UNKNOWN_OP)
+            }
+            OP_DEPOT_INFO => {
+                self.touch(client, now);
+                if frame.len() > f {
+                    Some(BAD_FRAME)
+                } else {
+                    self.depot_info(client, tag, transport, backend);
+                    None
+                }
+            }
+            OP_UNLOCK | OP_SET_PASSWORD => {
+                self.touch(client, now);
+                self.password_op(now, client, op, tag, transport, frame, f, continuing, rng)
+            }
+            OP_CONFIGURE => {
+                self.configure(now, client, tag, transport, frame, f, continuing, backend)
+            }
+            OP_DEPOT_CHANNEL | OP_DEPOT_ANNOUNCEMENTS => {
+                self.touch(client, now);
+                if !self.unlocked(client, transport) {
+                    Some(LOCKED)
+                } else if frame.len() < 4 || frame.len() > f {
+                    Some(BAD_FRAME)
+                } else {
+                    self.channel_read(client, op, tag, frame[3], backend);
+                    None
+                }
+            }
+            OP_DEPOT_SETTINGS => {
+                self.touch(client, now);
+                self.depot_settings(client, tag, transport, frame, f)
+            }
+            OP_DEPOT_RESET => {
+                self.touch(client, now);
+                if transport != Transport::Serial {
+                    Some(NOT_ALLOWED)
+                } else if &frame[3..] != WIPE {
+                    Some(BAD_FRAME)
+                } else {
+                    self.wipe(client, tag);
+                    None
+                }
+            }
+            // STATUS to READ_EVENTS come with #75; anything else is unknown.
+            _ => Some(UNKNOWN_OP),
+        };
+        if let Some(st) = status {
+            self.reply(client, op, tag, st, &[], None);
+        }
+        Rx::Meshkeep
+    }
+
+    fn hello<B: Backend>(&mut self, client: u8, tag: u8, frame: &[u8], backend: &B) {
+        // Any HELLO drops the unlock and a partial transfer.
+        if let Some(s) = self.session(client) {
+            s.unlocked = false;
+            s.transfer = None;
+        }
+        let body = &frame[3..];
+        let ok = frame.len() <= F_MAX
+            && body.len() >= 5
+            && body[0..2] == *b"MK"
+            && body[2] >= 1
+            && (F_MIN..=F_MAX).contains(&usize::from(body[4]));
+        if !ok {
+            self.reply(client, OP_HELLO, tag, BAD_FRAME, &[], None);
+            return;
+        }
+        let f = usize::from(body[4]);
+        match self.session(client) {
+            Some(s) => s.f = f,
+            None => self.sessions.push(Session {
+                client,
+                f,
+                unlocked: false,
+                last_depot_op: 0,
+                transfer: None,
+            }),
+        }
+        let h = backend.hello();
+        let mut caps = h.capabilities;
+        let mut roles = h.roles & 1;
+        if self.cfg.depot {
+            caps |= CAP_DEPOT;
+            roles |= 2;
+        }
+        let mut b = Vec::with_capacity(40);
+        b.extend_from_slice(b"MK");
+        b.push(PROTOCOL_VERSION);
+        b.extend_from_slice(&h.abi_version.to_le_bytes());
+        for v in CORE_VERSION {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&caps.to_le_bytes());
+        b.push(h.command_version);
+        b.push(h.event_version);
+        b.extend_from_slice(&MAX_TRANSFER.to_le_bytes());
+        b.push(roles);
+        b.push(h.faults | self.faults());
+        b.push(h.clock);
+        b.extend_from_slice(&h.journal_id.to_le_bytes());
+        b.extend_from_slice(&h.first_sequence.to_le_bytes());
+        b.extend_from_slice(&h.next_sequence.to_le_bytes());
+        self.reply(client, OP_HELLO, tag, OK, &b, None);
+    }
+
+    /// A depot op from `client`: ends an unlock idle for 10 minutes, then
+    /// restarts the idle time.
+    fn touch(&mut self, client: u8, now: Now) {
+        if let Some(s) = self.session(client) {
+            if s.unlocked && now.mono.saturating_sub(s.last_depot_op) >= UNLOCK_IDLE_MS {
+                s.unlocked = false;
+            }
+            s.last_depot_op = now.mono;
+        }
+    }
+
+    fn unlocked(&self, client: u8, transport: Transport) -> bool {
+        transport.trusted()
+            && self
+                .sessions
+                .iter()
+                .any(|s| s.client == client && s.unlocked)
+    }
+
+    fn password_set(&self) -> bool {
+        !matches!(self.password, Password::None)
+    }
+
+    fn depot_info<B: Backend>(&mut self, client: u8, tag: u8, transport: Transport, backend: &B) {
+        let i = backend.depot_info();
+        let st = self.settings();
+        let mut b = Vec::with_capacity(21);
+        b.push(u8::from(self.password_set()));
+        b.push(u8::from(self.unlocked(client, transport)));
+        b.push(transport as u8);
+        b.push(i.channels);
+        b.push(MAX_DEPOT_CHANNELS);
+        b.push(i.store_state);
+        b.extend_from_slice(&i.store_bytes.to_le_bytes());
+        b.extend_from_slice(&i.store_used.to_le_bytes());
+        b.extend_from_slice(&i.running_s.to_le_bytes());
+        b.push(i.faults | self.faults());
+        b.push(st.espnow);
+        b.push(st.channel);
+        self.reply(client, OP_DEPOT_INFO, tag, OK, &b, None);
+    }
+
+    /// One part of a chunked op, after its checks at part 0. `Ok(Some)` with
+    /// the whole data at the last part; `Ok(None)` once `CONTINUE` is queued;
+    /// `Err` with the status to answer.
+    fn chunk(&mut self, client: u8, frame: &[u8], f: usize) -> Result<Option<Vec<u8>>, u8> {
+        let (op, tag) = (frame[1], frame[2]);
+        let s = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.client == client)
+            .ok_or(NO_SESSION)?;
+        if frame.len() > f || frame.len() < 6 || frame[4] == 0 || frame[4] > MAX_PARTS {
+            s.transfer = None;
+            return Err(BAD_FRAME);
+        }
+        let (part, parts, data) = (frame[3], frame[4], &frame[5..]);
+        match &mut s.transfer {
+            None if part != 0 => return Err(BAD_SEQUENCE),
+            None => {
+                s.transfer = Some(Transfer {
+                    op,
+                    tag,
+                    parts,
+                    next: 0,
+                    data: Vec::new(),
+                });
+            }
+            Some(t) if t.op != op || t.tag != tag || t.parts != parts || t.next != part => {
+                s.transfer = None;
+                return Err(BAD_SEQUENCE);
+            }
+            Some(_) => {}
+        }
+        let Some(t) = s.transfer.as_mut() else {
+            return Err(BAD_SEQUENCE);
+        };
+        if t.data.len() + data.len() > TRANSFER_CAP {
+            s.transfer = None;
+            return Err(BAD_FRAME);
+        }
+        t.data.extend_from_slice(data);
+        t.next += 1;
+        if t.next < t.parts {
+            self.reply(client, op, tag, CONTINUE, &[part], None);
+            return Ok(None);
+        }
+        Ok(s.transfer.take().map(|t| t.data))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn password_op(
+        &mut self,
+        now: Now,
+        client: u8,
+        op: u8,
+        tag: u8,
+        transport: Transport,
+        frame: &[u8],
+        f: usize,
+        continuing: bool,
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Option<u8> {
+        if !continuing {
+            // Checked at part 0, in the status order.
+            if !transport.trusted() {
+                return Some(NOT_ALLOWED);
+            }
+            if op == OP_SET_PASSWORD && self.password_set() && !self.unlocked(client, transport) {
+                return Some(LOCKED);
+            }
+        }
+        let data = match self.chunk(client, frame, f) {
+            Err(st) => return Some(st),
+            Ok(None) => return None,
+            Ok(Some(d)) => d,
+        };
+        if op == OP_UNLOCK {
+            self.unlock(now, client, tag, &data);
+            None
+        } else {
+            self.set_password(client, tag, transport, &data, rng)
+        }
+    }
+
+    fn held_off(&self, now: Now) -> bool {
+        self.failures >= MAX_FAILURES
+            && self
+                .last_failure
+                .is_some_and(|t| now.mono < t.saturating_add(HOLD_OFF_MS))
+    }
+
+    fn unlock(&mut self, now: Now, client: u8, tag: u8, password: &[u8]) {
+        let Password::Set { salt, verifier: v } = &self.password else {
+            // No password, or one that cannot be read: nothing to guess.
+            self.reply(client, OP_UNLOCK, tag, DENIED, &[], None);
+            return;
+        };
+        if self.held_off(now) {
+            self.reply(client, OP_UNLOCK, tag, DENIED, &[], None);
+            return;
+        }
+        let in_range = (PASSWORD_MIN..=PASSWORD_MAX).contains(&password.len());
+        let right = in_range && {
+            let got = verifier(password, salt);
+            self.pbkdf2_runs += 1;
+            bool::from(got.ct_eq(v))
+        };
+        if right {
+            if let Some(s) = self.session(client) {
+                s.unlocked = true;
+                s.last_depot_op = now.mono;
+            }
+            let wait = if self.failures != 0 {
+                self.failures = 0;
+                self.last_failure = None;
+                Some(self.write_password())
+            } else {
+                None
+            };
+            self.reply(client, OP_UNLOCK, tag, OK, &[], wait);
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            self.last_failure = Some(now.mono);
+            let wait = self.write_password();
+            self.reply(client, OP_UNLOCK, tag, DENIED, &[], Some(wait));
+        }
+    }
+
+    fn set_password(
+        &mut self,
+        client: u8,
+        tag: u8,
+        transport: Transport,
+        password: &[u8],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Option<u8> {
+        // The session may have been locked while the parts came.
+        if self.password_set() && !self.unlocked(client, transport) {
+            return Some(LOCKED);
+        }
+        if !(PASSWORD_MIN..=PASSWORD_MAX).contains(&password.len())
+            || core::str::from_utf8(password).is_err()
+        {
+            return Some(BAD_FRAME);
+        }
+        let mut salt = [0u8; SALT_LEN];
+        rng.fill_bytes(&mut salt);
+        self.pbkdf2_runs += 1;
+        self.password = Password::Set {
+            salt,
+            verifier: verifier(password, &salt),
+        };
+        self.failures = 0;
+        self.last_failure = None;
+        // A new password ends every other unlock.
+        for s in &mut self.sessions {
+            s.unlocked = s.client == client;
+        }
+        let wait = self.write_password();
+        self.reply(client, OP_SET_PASSWORD, tag, OK, &[], Some(wait));
+        None
+    }
+
+    fn write_password(&mut self) -> u32 {
+        let Password::Set { salt, verifier } = &self.password else {
+            return 0;
+        };
+        let mut v = Vec::with_capacity(PASSWORD_RECORD_LEN);
+        v.push(RECORD_VERSION);
+        v.extend_from_slice(salt);
+        v.extend_from_slice(verifier);
+        v.push(self.failures);
+        self.writer.write(key(CLASS_PASSWORD, [0; 4]), v)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn configure<B: Backend>(
+        &mut self,
+        now: Now,
+        client: u8,
+        tag: u8,
+        transport: Transport,
+        frame: &[u8],
+        f: usize,
+        continuing: bool,
+        backend: &mut B,
+    ) -> Option<u8> {
+        if !continuing && frame.get(3).is_some_and(|&p| p != 0) {
+            // A later part with no transfer: the kind is unknown, and both
+            // depot kinds need an unlocked session.
+            self.touch(client, now);
+            if !self.unlocked(client, transport) {
+                return Some(LOCKED);
+            }
+        } else if !continuing {
+            // The kind is the first data byte of part 0.
+            let Some(&kind) = frame.get(5) else {
+                return Some(BAD_FRAME);
+            };
+            match kind {
+                CFG_INVITE | CFG_REMOVE_CHANNEL => return Some(UNKNOWN_OP),
+                CFG_DEPOT_CHANNEL | CFG_DEPOT_REMOVE if self.cfg.depot => {}
+                _ => return Some(BAD_FRAME),
+            }
+            self.touch(client, now);
+            if kind == CFG_DEPOT_CHANNEL && !transport.trusted() {
+                return Some(NOT_ALLOWED);
+            }
+            if !self.unlocked(client, transport) {
+                return Some(LOCKED);
+            }
+        } else {
+            self.touch(client, now);
+        }
+        let data = match self.chunk(client, frame, f) {
+            Err(st) => return Some(st),
+            Ok(None) => return None,
+            Ok(Some(d)) => d,
+        };
+        if !self.unlocked(client, transport) {
+            return Some(LOCKED);
+        }
+        let (kind, bytes) = (data[0], &data[1..]);
+        let d = DepotId(match (kind, bytes) {
+            (CFG_DEPOT_CHANNEL, [_, a, b, c, d, ..]) | (CFG_DEPOT_REMOVE, [a, b, c, d]) => {
+                [*a, *b, *c, *d]
+            }
+            // Malformed: the node refuses it.
+            _ => [0; 4],
+        });
+        if self.records_unreadable.contains(&d) {
+            return Some(core_status(-6));
+        }
+        if let Err(c) = backend.configure(now, kind, bytes) {
+            return Some(core_status(c));
+        }
+        let k = key(CLASS_DEPOT_RECORD, d.0);
+        let held = self.records.iter().position(|(r, _)| *r == d);
+        let wait = if kind == CFG_DEPOT_CHANNEL {
+            match held {
+                Some(i) if self.records[i].1 == bytes => self.writer.pending(&k),
+                _ => {
+                    match held {
+                        Some(i) => self.records[i].1 = bytes.to_vec(),
+                        None => self.records.push((d, bytes.to_vec())),
+                    }
+                    let mut v = Vec::with_capacity(1 + bytes.len());
+                    v.push(RECORD_VERSION);
+                    v.extend_from_slice(bytes);
+                    Some(self.writer.write(k, v))
+                }
+            }
+        } else {
+            match held {
+                Some(i) => {
+                    self.records.remove(i);
+                    Some(self.writer.write(k, Vec::new()))
+                }
+                None => self.writer.pending(&k),
+            }
+        };
+        self.reply(client, OP_CONFIGURE, tag, OK, &[], wait);
+        None
+    }
+
+    fn channel_read<B: Backend>(&mut self, client: u8, op: u8, tag: u8, index: u8, backend: &B) {
+        let mut b = Vec::new();
+        b.push(backend.depot_info().channels);
+        if op == OP_DEPOT_CHANNEL {
+            if let Some(c) = backend.depot_channel(index) {
+                b.push(c.hash);
+                b.extend_from_slice(&c.depot_id);
+                b.extend_from_slice(&c.epoch.to_le_bytes());
+                b.extend_from_slice(&c.held.to_le_bytes());
+                b.extend_from_slice(&c.oldest_s.to_le_bytes());
+                b.push(c.path_count);
+                b.extend_from_slice(&c.digest);
+            }
+        } else {
+            backend.depot_announcements(index, &mut b);
+        }
+        self.reply(client, op, tag, OK, &b, None);
+    }
+
+    fn depot_settings(
+        &mut self,
+        client: u8,
+        tag: u8,
+        transport: Transport,
+        frame: &[u8],
+        f: usize,
+    ) -> Option<u8> {
+        if !self.unlocked(client, transport) {
+            return Some(LOCKED);
+        }
+        let body = &frame[3..];
+        if frame.len() > f || body.is_empty() || body.len() > 2 || !self.cfg.espnow {
+            return Some(BAD_FRAME);
+        }
+        let mut new = self.settings;
+        new.espnow = body[0];
+        if let Some(&c) = body.get(1) {
+            new.channel = c;
+        }
+        if new.espnow > 1 || !(1..=13).contains(&new.channel) {
+            return Some(BAD_FRAME);
+        }
+        if self.settings_unreadable {
+            return Some(core_status(-6));
+        }
+        let k = key(CLASS_SETTINGS, [0; 4]);
+        let wait = if new == self.settings {
+            self.writer.pending(&k)
+        } else {
+            self.settings = new;
+            Some(
+                self.writer
+                    .write(k, alloc::vec![RECORD_VERSION, new.espnow, new.channel]),
+            )
+        };
+        self.reply(client, OP_DEPOT_SETTINGS, tag, OK, &[], wait);
+        None
+    }
+
+    fn wipe(&mut self, client: u8, tag: u8) {
+        // The host deletes every record; nothing queued may outlive that.
+        self.writer.clear();
+        self.password = Password::None;
+        self.failures = 0;
+        self.last_failure = None;
+        self.settings = DEFAULT_SETTINGS;
+        self.settings_unreadable = false;
+        self.records.clear();
+        self.records_unreadable.clear();
+        for s in &mut self.sessions {
+            s.unlocked = false;
+            s.transfer = None;
+        }
+        self.wiping = true;
+        self.out.push_back(Queued {
+            reply: Reply {
+                client,
+                frame: alloc::vec![RESP_CODE_MESHKEEP, OP_DEPOT_RESET, tag, OK],
+                wipe: true,
+            },
+            wait: None,
+        });
+    }
+}

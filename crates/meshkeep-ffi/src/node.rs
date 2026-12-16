@@ -647,6 +647,15 @@ impl<R: RngCore> Node<R> {
         self.last_handle
     }
 
+    /// A persist is out and not yet answered.
+    pub fn persist_in_flight(&self) -> bool {
+        self.inflight.is_some()
+    }
+
+    pub fn started(&self) -> bool {
+        self.started.is_some()
+    }
+
     /// The size the last `MK_ERR_BUFFER` needed.
     pub fn needed(&self) -> usize {
         self.needed

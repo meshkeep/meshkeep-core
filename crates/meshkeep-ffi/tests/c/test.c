@@ -271,10 +271,139 @@ static void test_member(void) {
           MK_ERR_INPUT);
 }
 
+/* Answers every persist and keeps the epoch from a depot channel's record. */
+static void drain_keep_epoch(mk_core *c, uint8_t epoch[2]) {
+    uint8_t kind, key[MK_KEY_LEN], buf[MK_RECORD_MAX];
+    size_t len;
+    for (;;) {
+        int32_t r = mk_poll_output(c, &kind, key, buf, sizeof buf, &len);
+        CHECK(r >= 0);
+        if (r == 0) break;
+        if (kind != MK_OUT_PERSIST) continue;
+        if (key[0] == 4 && len >= 4) memcpy(epoch, buf + 2, 2);
+        CHECK(mk_persist_done(c, at(0), true) == MK_OK);
+    }
+}
+
+/* Sends one frame and returns the reply's length once every write is
+ * answered. */
+static size_t ask(mk_core *c, uint8_t client, uint8_t transport,
+                  const uint8_t *frame, size_t len, uint8_t *reply,
+                  uint8_t epoch[2]) {
+    CHECK(mk_proto_rx(c, at(0), client, transport, frame, len) == 1);
+    drain_keep_epoch(c, epoch);
+    uint8_t who = 0xff, flags = 0xff;
+    size_t got = 0;
+    CHECK(mk_proto_poll(c, at(0), &who, reply, MK_PROTO_FRAME_MAX, &got, &flags) == 1);
+    CHECK(who == client && flags == 0);
+    return got;
+}
+
+/* The claim-and-add sequence of wire format section 8, byte for byte, then
+ * a reset. */
+static void test_proto(void) {
+    mk_storage_ops ops;
+    memset(&ops, 0, sizeof ops);
+    ops.block_size = 4096;
+    ops.block_count = 40;
+    ops.prog_size = 4;
+    mk_platform p = platform(&ops);
+    p.features = MK_FEATURE_ESPNOW;
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    const uint8_t ser = MK_TRANSPORT_SERIAL;
+    uint8_t r[MK_PROTO_FRAME_MAX], f[MK_PROTO_FRAME_MAX], epoch[2] = {0, 0};
+    size_t n;
+
+    /* The stock handshake is not Meshkeep. */
+    static const uint8_t query[2] = {22, 3};
+    CHECK(mk_proto_rx(c, at(0), 1, ser, query, 2) == 0);
+
+    /* HELLO: magic, protocol 1, ABI, core version (skipped), capabilities
+     * depot, command and event version 0x81, max transfer 1024, roles depot,
+     * no faults, clock unset, empty journal. */
+    static const uint8_t hello[8] = {0xD0, 0x01, 0x10, 'M', 'K', 1, 0x81, 173};
+    n = ask(c, 1, ser, hello, sizeof hello, r, epoch);
+    CHECK(n == 44);
+    static const uint8_t hello_head[11] = {0x50, 0x01, 0x10, 0, 'M', 'K', 1,
+                                           MK_ABI_MINOR, 0, MK_ABI_MAJOR, 0};
+    static const uint8_t hello_tail[27] = {4, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x81,
+                                           0x00, 0x04, 0x02, 0, 0};
+    CHECK(memcmp(r, hello_head, 11) == 0);
+    CHECK(memcmp(r + 17, hello_tail, 27) == 0);
+
+    /* DEPOT_INFO: no password, locked, serial, 0 of 9 channels. */
+    static const uint8_t info[3] = {0xD0, 0x07, 0x11};
+    n = ask(c, 1, ser, info, sizeof info, r, epoch);
+    static const uint8_t info_want[25] = {0x50, 0x07, 0x11, 0, 0, 0, 0, 0, 9,
+                                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                          0, 0, 0, 1, 1};
+    CHECK(n == 25 && memcmp(r, info_want, 25) == 0);
+
+    /* SET_PASSWORD, one part. */
+    uint8_t setpw[5 + sizeof FIX_PASSWORD] = {0xD0, 0x09, 0x12, 0, 1};
+    memcpy(setpw + 5, FIX_PASSWORD, sizeof FIX_PASSWORD);
+    n = ask(c, 1, ser, setpw, sizeof setpw, r, epoch);
+    static const uint8_t ok12[4] = {0x50, 0x09, 0x12, 0};
+    CHECK(n == 4 && memcmp(r, ok12, 4) == 0);
+
+    /* CONFIGURE 0/2: kind 1 and 167 record bytes; 1/2: the other 18. */
+    CHECK(sizeof FIX_DEPOT_RECORD_PATHS == 185);
+    uint8_t head0[6] = {0xD0, 0x04, 0x13, 0, 2, 1};
+    memcpy(f, head0, 6);
+    memcpy(f + 6, FIX_DEPOT_RECORD_PATHS, 167);
+    n = ask(c, 1, ser, f, 173, r, epoch);
+    static const uint8_t cont[5] = {0x50, 0x04, 0x13, 1, 0};
+    CHECK(n == 5 && memcmp(r, cont, 5) == 0);
+    uint8_t head1[5] = {0xD0, 0x04, 0x13, 1, 2};
+    memcpy(f, head1, 5);
+    memcpy(f + 5, FIX_DEPOT_RECORD_PATHS + 167, 18);
+    n = ask(c, 1, ser, f, 23, r, epoch);
+    static const uint8_t ok13[4] = {0x50, 0x04, 0x13, 0};
+    CHECK(n == 4 && memcmp(r, ok13, 4) == 0);
+    CHECK(epoch[0] != 0 || epoch[1] != 0);
+
+    /* DEPOT_CHANNEL 0: 1, hash, D, epoch E, 0 held, 0 oldest, 3 paths,
+     * digest. */
+    static const uint8_t chan[4] = {0xD0, 0x0A, 0x14, 0};
+    n = ask(c, 1, ser, chan, sizeof chan, r, epoch);
+    uint8_t want[25] = {0x50, 0x0A, 0x14, 0, 1};
+    want[5] = FIX_DEPOT_RECORD_PATHS[0];
+    memcpy(want + 6, FIX_DEPOT_RECORD_PATHS + 1, 4);
+    memcpy(want + 10, epoch, 2);
+    want[20] = 3;
+    memcpy(want + 21, FIX_PATHS_DIGEST, 4);
+    CHECK(n == 25 && memcmp(r, want, 25) == 0);
+
+    /* HELLO drops the unlock. */
+    n = ask(c, 1, ser, hello, sizeof hello, r, epoch);
+    CHECK(r[3] == 0);
+    static const uint8_t chan2[4] = {0xD0, 0x0A, 0x16, 0};
+    n = ask(c, 1, ser, chan2, sizeof chan2, r, epoch);
+    CHECK(n == 4 && r[3] == 7); /* LOCKED */
+
+    /* DEPOT_RESET: not over BLE; over serial with the wipe flag. */
+    static const uint8_t wipe[7] = {0xD0, 0x0B, 0x30, 'W', 'I', 'P', 'E'};
+    n = ask(c, 2, MK_TRANSPORT_BLE, hello, sizeof hello, r, epoch);
+    n = ask(c, 2, MK_TRANSPORT_BLE, wipe, sizeof wipe, r, epoch);
+    CHECK(n == 4 && r[3] == 9); /* NOT_ALLOWED */
+    CHECK(mk_proto_rx(c, at(0), 1, ser, wipe, sizeof wipe) == 1);
+    uint8_t who = 0, flags = 0;
+    CHECK(mk_proto_poll(c, at(0), &who, r, sizeof r, &n, &flags) == 1);
+    CHECK(who == 1 && flags == MK_PROTO_WIPE && n == 4 && r[3] == 0);
+
+    uint8_t on = 9, ch = 9;
+    CHECK(mk_depot_settings_read(c, &on, &ch) == MK_OK);
+    CHECK(on == 1 && ch == 1);
+    CHECK(mk_proto_session_end(c, 1) == MK_OK);
+}
+
 int main(void) {
     test_abi_checks();
     test_depot();
     test_member();
+    test_proto();
     printf("ok\n");
     return 0;
 }
