@@ -1446,6 +1446,10 @@ mod push {
     }
 
     fn need_from_other(d: &Depot, batch_id: u16, count: u8) -> RawPacket {
+        need_naming(d, batch_id, count, 0)
+    }
+
+    fn need_naming(d: &Depot, batch_id: u16, count: u8, missing: u32) -> RawPacket {
         let req = Request {
             tag: [0x0e; 4],
             depot_time: 0,
@@ -1453,7 +1457,7 @@ mod push {
             op: Op::Need {
                 batch_id,
                 count,
-                missing: 0,
+                missing,
             },
         };
         let p = req.seal(&d.keys(), d.id, d.epoch).unwrap();
@@ -1488,6 +1492,23 @@ mod push {
         h.heard(&need_from_other(&d, batch.batch_id, 5));
         let out = h.run_until(at + 10 * S);
         assert_eq!(d.requests_in(&out), 1);
+    }
+
+    #[test]
+    fn a_need_naming_other_sources_does_not_suppress_ours() {
+        // We miss all 10 source symbols (bitmap 0x3ff). A need naming only
+        // some of them gets only those from the depot: ours still goes.
+        let (mut h, d, _, batch, at) = short_batch();
+        h.heard(&need_naming(&d, batch.batch_id, 32, 0x001));
+        let out = h.run_until(at + 10 * S);
+        assert_eq!(d.requests_in(&out), 1);
+        let (_, req, _) = d.request_in(&out).unwrap();
+        assert!(matches!(req.op, Op::Need { missing: 0x3ff, .. }));
+        // A need naming every source symbol we miss serves us.
+        let (mut h, d, _, batch, at) = short_batch();
+        h.heard(&need_naming(&d, batch.batch_id, 1, 0x7ff));
+        let out = h.run_until(at + 10 * S);
+        assert_eq!(d.requests_in(&out), 0, "suppressed");
     }
 
     #[test]
@@ -1688,9 +1709,15 @@ mod push_review {
         let (out, _) = h.next_request(&d);
         let (_, req, _) = d.request_in(&out).unwrap();
         assert!(matches!(req.op, Op::Push { .. }));
+        let path = h.paths.best(D).unwrap();
         let out = h.heard(&d.status(req.tag, StatusCode::Done, 0, 0));
         assert_eq!(d.requests_in(&out), 0, "no burst");
         assert_eq!(h.ms.state(), SyncState::Backoff);
+        // The status answers the push (what a depot without RaptorQ sends):
+        // the path is confirmed, not struck, and two later misses keep it.
+        h.paths.unanswered(D, &path);
+        h.paths.unanswered(D, &path);
+        assert_eq!(h.paths.best(D), Some(path));
         let at = h.now;
         let (out, when) = h.next_request(&d);
         assert!(when - at >= 2 * MIN);
