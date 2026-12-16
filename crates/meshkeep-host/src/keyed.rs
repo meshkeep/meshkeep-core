@@ -25,12 +25,14 @@ use std::io::{self, Write};
 use std::path::{Path as FsPath, PathBuf};
 
 use meshkeep_core::depot::MAX_EARLIER_EPOCHS;
-use meshkeep_core::depot::store::{MAX_CHANNELS, Slot};
+use meshkeep_core::depot::store::Slot;
 
 use crate::filestore::crc32;
 
 const VERSION: u8 = 1;
 const FIXED: usize = 1 + 4 + 1 + 4;
+/// Entries a record holds: slots are one byte and retired channels stay.
+const MAX_ENTRIES: usize = 255;
 const CHAN_FIXED: usize = 1 + 1 + 2 + 4 + 1;
 
 /// Why a record could not be read.
@@ -132,12 +134,17 @@ impl KeyedRecord {
         self.chans.retain(|c| c.slot != slot);
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    /// Fails rather than drop entries (and their remembered epochs) past
+    /// the limit.
+    pub fn encode(&self) -> Result<Vec<u8>, KeyedError> {
+        if self.chans.len() > MAX_ENTRIES {
+            return Err(KeyedError::Invalid);
+        }
         let mut v = Vec::with_capacity(FIXED + self.chans.len() * (CHAN_FIXED + 32));
         v.push(VERSION);
         v.extend_from_slice(&self.time.to_le_bytes());
-        v.push(self.chans.len().min(MAX_CHANNELS) as u8);
-        for c in self.chans.iter().take(MAX_CHANNELS) {
+        v.push(self.chans.len() as u8);
+        for c in &self.chans {
             v.push(c.slot);
             v.push(u8::from(c.epoch.is_some()));
             v.extend_from_slice(&c.epoch.unwrap_or(0).to_le_bytes());
@@ -150,7 +157,7 @@ impl KeyedRecord {
         }
         let crc = crc32(&[&v]);
         v.extend_from_slice(&crc.to_le_bytes());
-        v
+        Ok(v)
     }
 
     /// Reads a record. Any content is handled without panicking.
@@ -173,7 +180,7 @@ impl KeyedRecord {
         let mut r = Reader { b: body, at: 1 };
         let time = r.u32()?;
         let n = usize::from(r.u8()?);
-        if n > MAX_CHANNELS {
+        if n > MAX_ENTRIES {
             return Err(KeyedError::Invalid);
         }
         let mut chans: Vec<KeyedChan> = Vec::with_capacity(n);
@@ -284,10 +291,19 @@ impl KeyedFile {
         };
         let rec = match fs::read(path) {
             Ok(b) => KeyedRecord::decode(&b).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("keyed record {} is unusable: {e}", path.display()),
-                )
+                let name = path.file_name().map_or_else(
+                    || "keyed record".into(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let msg = if e == KeyedError::UnknownVersion {
+                    format!("{name} is from a newer version. Upgrade mkhost.")
+                } else {
+                    format!(
+                        "{name} is damaged ({e}). Stop mkhost, delete {}, start again: epochs are rebuilt from the log.",
+                        path.display()
+                    )
+                };
+                io::Error::new(io::ErrorKind::InvalidData, msg)
             })?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => KeyedRecord::default(),
             Err(e) => return Err(e),
@@ -387,8 +403,8 @@ mod tests {
         r.set_epoch(3, 7);
         r.raise_send(3, 7, 256);
         r.set_epoch(3, 8);
-        assert_eq!(KeyedRecord::decode(&r.encode()), Ok(r.clone()));
-        let b = r.encode();
+        assert_eq!(KeyedRecord::decode(&r.encode().unwrap()), Ok(r.clone()));
+        let b = r.encode().unwrap();
         for n in 0..b.len() {
             assert!(KeyedRecord::decode(&b[..n]).is_err());
         }

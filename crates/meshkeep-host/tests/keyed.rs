@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use meshkeep_core::depot::store::{Recovery, SEND_RESERVE, Slot, Store, StoreError};
+use meshkeep_core::depot::store::{Fault, Recovery, SEND_RESERVE, Slot, Store, StoreError};
 use meshkeep_core::{PacketHash, Path, StoreEpoch};
 use meshkeep_host::filestore::{Config, FileStore, MemDevice};
 use meshkeep_host::keyed::{
@@ -101,12 +101,12 @@ fn a_write_stopped_at_any_step_leaves_the_old_record_whole() {
             let d = Dir::new();
             let (mut f, _) = KeyedFile::open(&d.keyed()).unwrap();
             let old = sample();
-            f.write(&old.encode()).unwrap();
+            f.write(&old.encode().unwrap()).unwrap();
             let mut new = old.clone();
             new.raise_time(3600);
             new.set_epoch(B, 5);
             f.fail_at(step, crash);
-            let err = f.write(&new.encode()).unwrap_err();
+            let err = f.write(&new.encode().unwrap()).unwrap_err();
             let on_disk = fs::read(d.keyed()).unwrap();
             let got = KeyedRecord::decode(&on_disk)
                 .unwrap_or_else(|e| panic!("step {step} crash {crash}: {e}"));
@@ -125,7 +125,7 @@ fn a_write_stopped_at_any_step_leaves_the_old_record_whole() {
             // The next write works whatever was left behind.
             let (mut f2, rec) = KeyedFile::open(&d.keyed()).unwrap();
             assert_eq!(rec, got);
-            f2.write(&new.encode()).unwrap();
+            f2.write(&new.encode().unwrap()).unwrap();
             assert_eq!(disk(&d), new);
         }
     }
@@ -134,7 +134,7 @@ fn a_write_stopped_at_any_step_leaves_the_old_record_whole() {
 #[test]
 fn damaged_or_newer_records_are_refused_and_left_alone() {
     let d = Dir::new();
-    let good = sample().encode();
+    let good = sample().encode().unwrap();
     for i in 0..good.len() {
         let mut c = good.clone();
         c[i] ^= 0x10;
@@ -352,6 +352,9 @@ fn a_record_ahead_of_a_failed_directory_sync_is_never_lowered() {
     assert_eq!(ahead, SEND_RESERVE);
     // The log did not advance, but the record keeps what it holds.
     assert_eq!(s.send_ceiling(A), 0);
+    // The failed write faulted the store; recovery clears it.
+    assert_eq!(s.fault(), Some(Fault::Write));
+    s.recover().unwrap();
     let r = s.raise_ceilings(false, Some(A)).unwrap();
     assert_eq!(r.send, Some(SEND_RESERVE));
     assert!(disk(&d).chan(A).unwrap().send >= ahead);
@@ -375,5 +378,73 @@ fn log_write_failures_after_the_record_leave_a_safe_record() {
             assert!(s2.send_ceiling(A) >= SEND_RESERVE, "skip {skip}");
             assert!(s2.time_ceiling() >= rec.time, "skip {skip}");
         }
+    }
+}
+
+struct Xs(u64);
+
+impl rand_core::RngCore for Xs {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+/// A single failed keyed write while a depot takes its first epoch leaves it
+/// stuck, then recovery retries and it ends with an epoch.
+#[test]
+fn a_depot_recovers_from_one_failed_record_write() {
+    use meshkeep_core::depot::{Depot, DepotOutput, DepotState};
+    use meshkeep_core::{ChannelSecret, DepotChannelKeys, DepotId, MemberKeys};
+    let big = Config {
+        block_size: 4096,
+        block_count: 40,
+        prog_size: 256,
+    };
+    for step in STEPS {
+        let d = Dir::new();
+        let k = KeyedFile::open(&d.keyed()).unwrap();
+        let (store, _) =
+            FileStore::open_device_keyed(MemDevice::new(4096 * 40), big, ids(), Some(k)).unwrap();
+        let m = MemberKeys::derive(&ChannelSecret([7; 16]));
+        let mut dep = Depot::with_slot(
+            DepotChannelKeys::for_depot(&m, DepotId([1, 2, 3, 4])),
+            vec![],
+            store,
+            0,
+        );
+        let mut rng = Xs(0x5eed_0122_d390_7001);
+        dep.store_mut()
+            .keyed_file_mut()
+            .unwrap()
+            .fail_at(step, false);
+        let mut now = 0u64;
+        for _ in 0..200 {
+            let mut out = dep.on_tick(now, &mut rng);
+            while out.contains(&DepotOutput::Persist) {
+                out = dep.persist_done(now, true, &mut rng);
+            }
+            if dep.epoch().is_some() {
+                break;
+            }
+            now = dep.next_deadline().unwrap_or(now + 1).max(now);
+        }
+        assert!(dep.epoch().is_some(), "step {step}: no epoch");
+        assert_ne!(dep.state(), DepotState::Stuck, "step {step}");
+        assert_eq!(dep.store().epoch(0), dep.epoch(), "step {step}");
     }
 }

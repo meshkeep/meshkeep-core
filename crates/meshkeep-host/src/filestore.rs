@@ -596,7 +596,11 @@ impl<D: Device> FileStore<D> {
         if next == *held {
             return Ok(());
         }
-        match file.write(&next.encode()) {
+        let Ok(bytes) = next.encode() else {
+            self.fault = Some(Fault::Write);
+            return Err(StoreError::Write);
+        };
+        match file.write(&bytes) {
             Ok(()) => {
                 *held = next;
                 Ok(())
@@ -605,6 +609,8 @@ impl<D: Device> FileStore<D> {
                 if e.replaced {
                     *held = next;
                 }
+                // The store is stuck until recovery succeeds, which retries.
+                self.fault = Some(Fault::Write);
                 Err(StoreError::Write)
             }
         }
@@ -616,6 +622,11 @@ impl<D: Device> FileStore<D> {
     /// an epoch the record has retired (a log rolled back) is dropped so a
     /// new epoch is drawn, and the larger send ceiling wins. Returns the
     /// slots the record knows.
+    ///
+    /// Adopting a log epoch the record has never seen, at the log's own
+    /// ceiling, is safe only because the record is written before the log
+    /// and so never falls behind it: it can only be unknown when the record
+    /// was lost.
     fn reconcile_keyed(&mut self, new_log: bool) -> Vec<Slot> {
         let Some((_, rec)) = self.keyed.as_mut() else {
             return Vec::new();
@@ -1628,7 +1639,14 @@ impl<D: Device> Store for FileStore<D> {
             .position(|c| c.slot == slot)
             .ok_or(StoreError::UnknownChannel)?;
         let before = self.keyed.as_ref().map(|k| k.1.clone());
-        self.commit_keyed(|k| k.remove(slot))?;
+        if let Err(e) = self.commit_keyed(|k| k.remove(slot)) {
+            // The channel stays live: keep its entry and earlier epochs, even
+            // if the file already lost them.
+            if let (Some(b), Some(k)) = (before, self.keyed.as_mut()) {
+                k.1 = b;
+            }
+            return Err(e);
+        }
         let removed = self.chans.remove(at);
         self.checkpoint_or_undo(|s| {
             s.chans.insert(at, removed);

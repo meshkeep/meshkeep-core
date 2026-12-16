@@ -293,10 +293,12 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
         )?;
         let persist_path = data.join(PERSIST_FILE);
         let persisted = match fs::read(&persist_path) {
-            Ok(b) => Some(
-                DepotPersist::from_bytes(&b)
-                    .map_err(|_| CmdError::Store("keyed record is unreadable".into()))?,
-            ),
+            Ok(b) => Some(DepotPersist::from_bytes(&b).map_err(|_| {
+                CmdError::Store(format!(
+                    "{PERSIST_FILE} is unreadable. Stop mkhost, restore or delete {}, start again.",
+                    persist_path.display()
+                ))
+            })?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
