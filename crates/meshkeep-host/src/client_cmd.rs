@@ -35,6 +35,7 @@ use meshkeep_core::{
 use rand_core::RngCore;
 
 use crate::clock::MonotonicClock;
+pub use crate::clock::Time;
 use crate::depot_cmd::OsRng;
 
 fn new_rng() -> std::result::Result<OsRng, Error> {
@@ -46,43 +47,6 @@ const APP_VER: u8 = 3;
 const APP_NAME: &str = "mkhost";
 /// Sends a channel packet carries: the 16-bit data type of Meshkeep's records.
 const DATA_TYPE: u16 = channel::DATA_TYPE;
-
-/// Host time: monotonic milliseconds and the wall clock, both injected.
-pub trait Time {
-    fn mono_ms(&self) -> Millis;
-    fn unix(&self) -> u32;
-}
-
-/// The real clocks.
-pub struct HostTime {
-    start: std::time::Instant,
-}
-
-impl HostTime {
-    pub fn new() -> Self {
-        Self {
-            start: std::time::Instant::now(),
-        }
-    }
-}
-
-impl Default for HostTime {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Time for HostTime {
-    fn mono_ms(&self) -> Millis {
-        self.start.elapsed().as_millis() as Millis
-    }
-
-    fn unix(&self) -> u32 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as u32)
-    }
-}
 
 #[derive(Debug)]
 pub enum Error {
@@ -1160,7 +1124,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
                 &dir,
                 t,
                 MonotonicClock::new(),
-                &HostTime::new(),
+                &MonotonicClock::new(),
                 &mut new_rng()?,
                 &invite,
             )
@@ -1168,7 +1132,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
             lines.iter().for_each(|l| say(l));
         }
         Cmd::Send { text, wait_s } => {
-            let time: Box<dyn Time> = Box::new(HostTime::new());
+            let time: Box<dyn Time> = Box::new(MonotonicClock::new());
             let mut c = Client::start(dir, t, MonotonicClock::new(), time, new_rng()?).await?;
             c.send(&text).await?;
             let until = c.mono_ms() + wait_s * 1000;
@@ -1180,7 +1144,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
             .await?;
         }
         Cmd::Watch => {
-            let time: Box<dyn Time> = Box::new(HostTime::new());
+            let time: Box<dyn Time> = Box::new(MonotonicClock::new());
             let mut c = Client::start(dir, t, MonotonicClock::new(), time, new_rng()?).await?;
             for l in c.history_lines() {
                 say(&l);

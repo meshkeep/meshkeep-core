@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 jobs:
   test:
@@ -14,13 +15,22 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: thumbv7em-none-eabihf
+      - name: No real time in tests
+        run: tools/check-test-clocks.sh --self-test && tools/check-test-clocks.sh
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - run: cargo clippy -p meshkeep-core --no-default-features --features alloc --all-targets -- -D warnings
+      - run: cargo test -p meshkeep-core --no-default-features --features alloc
+      - name: Cache RFC 6330
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rfc6330.txt
+          key: rfc6330-${{ hashFiles('tools/fetch-rfc6330.sh') }}
       - name: Cross-check scripts
         run: |
           pip install cryptography
-          curl -sSfL -o "$RUNNER_TEMP/rfc6330.txt" https://www.rfc-editor.org/rfc/rfc6330.txt
+          tools/fetch-rfc6330.sh "$RUNNER_TEMP/rfc6330.txt"
           export RFC6330_TXT="$RUNNER_TEMP/rfc6330.txt"
           for f in tools/crosscheck/*.py; do python3 "$f"; done
       - run: cargo build -p meshkeep-core --no-default-features --target thumbv7em-none-eabihf

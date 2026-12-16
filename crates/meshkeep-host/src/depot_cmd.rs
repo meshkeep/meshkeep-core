@@ -740,7 +740,7 @@ async fn connect(
 
 /// `mkhost depot --config depot.toml --radio <serial path or host:port> --data <dir>`
 ///
-/// Runs until stopped; a lost radio connection is retried every 5 seconds.
+/// Runs until stopped; a lost radio connection is retried every 5 seconds of the host clock.
 pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
     let cfg_path = one_flag(args, "--config")?;
     let radio = one_flag(args, "--radio")?;
@@ -748,39 +748,73 @@ pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
     let prov = provisioning_from_toml(&fs::read_to_string(&cfg_path)?)?;
     let clock = MonotonicClock::new();
     let mut host = None;
+    reconnect_loop(
+        &clock,
+        || connect(&radio, clock),
+        async |comp| {
+            let h = match host.take() {
+                Some(mut h) => {
+                    DepotHost::set_companion(&mut h, comp);
+                    h
+                }
+                None => DepotHost::open(
+                    prov.clone(),
+                    &data,
+                    Config::host(DEFAULT_BLOCKS),
+                    comp,
+                    clock,
+                    OsRng::new()?,
+                    Box::new(|s| println!("{s}")),
+                )?,
+            };
+            let h = host.insert(h);
+            println!("radio connected");
+            if let Err(e) = h.run().await {
+                println!("radio lost: {e}");
+            }
+            Ok(true)
+        },
+    )
+    .await
+}
+
+/// Wait between radio connection attempts.
+const RECONNECT_MS: u64 = 5000;
+
+/// Connect, run the session, and on any loss or failure wait [`RECONNECT_MS`] on the clock and
+/// try again. Ends only when `session` returns `Ok(false)` or an error; the real session never
+/// returns `Ok(false)`.
+async fn reconnect_loop<C, T, Co, Fut, S>(
+    clock: &C,
+    mut connect: Co,
+    mut session: S,
+) -> Result<(), CmdError>
+where
+    C: HostClock,
+    Co: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, CmdError>>,
+    S: AsyncFnMut(T) -> Result<bool, CmdError>,
+{
     loop {
-        match connect(&radio, clock).await {
+        match connect().await {
             Ok(comp) => {
-                let h = match host.take() {
-                    Some(mut h) => {
-                        DepotHost::set_companion(&mut h, comp);
-                        h
-                    }
-                    None => DepotHost::open(
-                        prov.clone(),
-                        &data,
-                        Config::host(DEFAULT_BLOCKS),
-                        comp,
-                        clock,
-                        OsRng::new()?,
-                        Box::new(|s| println!("{s}")),
-                    )?,
-                };
-                let h = host.insert(h);
-                println!("radio connected");
-                if let Err(e) = h.run().await {
-                    println!("radio lost: {e}");
+                if !session(comp).await? {
+                    return Ok(());
                 }
             }
             Err(e) => println!("radio connect failed: {e}"),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        clock.sleep_ms(RECONNECT_MS).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meshkeep_companion::FakeClock;
+    use std::cell::Cell;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
 
     #[test]
     fn a_flag_is_not_taken_as_a_value() {
@@ -791,5 +825,45 @@ mod tests {
             one_flag(&a(&["--out", "--invite", "x"]), "--out"),
             Err(CmdError::Usage(_))
         ));
+    }
+
+    /// Poll once without a runtime: the fake clock needs no reactor.
+    fn poll_once<F: Future>(f: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        f.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn a_failed_connect_waits_five_fake_seconds_then_retries() {
+        let clock = FakeClock::new();
+        let attempts = Cell::new(0u32);
+        let connected = Cell::new(false);
+        let fut = reconnect_loop(
+            &clock,
+            || {
+                attempts.set(attempts.get() + 1);
+                let ok = attempts.get() >= 2;
+                async move {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(CmdError::Usage("no radio".into()))
+                    }
+                }
+            },
+            async |()| {
+                connected.set(true);
+                Ok(false)
+            },
+        );
+        let mut fut = pin!(fut);
+        assert!(poll_once(fut.as_mut()).is_pending());
+        assert_eq!(attempts.get(), 1);
+        clock.advance(RECONNECT_MS - 1);
+        assert!(poll_once(fut.as_mut()).is_pending());
+        assert_eq!(attempts.get(), 1);
+        clock.advance(1);
+        assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
+        assert_eq!(attempts.get(), 2);
+        assert!(connected.get());
     }
 }

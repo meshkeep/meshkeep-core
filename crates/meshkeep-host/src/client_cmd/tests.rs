@@ -2,8 +2,11 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fs;
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use meshkeep_companion::{FakeClock, Transport, codes};
@@ -197,9 +200,36 @@ fn keys() -> MemberKeys {
     MemberKeys::derive(&ChannelSecret(SECRET))
 }
 
+/// Removes the directories made by this test's thread when the thread ends, so reruns and
+/// parallel tests never share or inherit one.
+struct Cleanup(std::cell::RefCell<Vec<PathBuf>>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for p in self.0.borrow().iter() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+thread_local! {
+    static CLEANUP: Cleanup = const { Cleanup(std::cell::RefCell::new(Vec::new())) };
+}
+
+fn unique_dir(prefix: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&d);
+    CLEANUP.with(|c| c.0.borrow_mut().push(d.clone()));
+    d
+}
+
 fn temp(name: &str) -> StateDir {
-    let p = std::env::temp_dir().join(format!("mkhost-test-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&p);
+    let p = unique_dir(&format!("mkhost-test-{name}"));
     fs::create_dir_all(&p).unwrap();
     StateDir::new(p)
 }
