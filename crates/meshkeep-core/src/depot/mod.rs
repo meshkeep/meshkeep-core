@@ -35,6 +35,7 @@
 //! only its own link keys, so it cannot authenticate a peer (spec issue 135).
 
 pub mod announcer;
+pub mod blockstore;
 pub mod clock;
 pub mod limits;
 pub mod record;
