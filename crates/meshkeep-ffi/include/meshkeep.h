@@ -606,8 +606,8 @@ int32_t mk_depot_announcements_read(const mk_core *c,
 
 /*
  One companion frame from a client, without the serial `<` or `>` and
- length. `client` is the host's ID for the connection; `transport` is
- `MK_TRANSPORT_*`. Returns 1 for a Meshkeep frame, whose one reply comes
+ length. `transport` is `MK_TRANSPORT_*`; `client` is the host's ID for
+ the connection on that transport, and a session belongs to the pair. Returns 1 for a Meshkeep frame, whose one reply comes
  from `mk_proto_poll`, or 0 for any other frame, which the host handles as
  stock. Give every frame a client sends: a stock frame discards a partial
  Meshkeep transfer, and `CMD_DEVICE_QUERY` or `CMD_APP_START` ends the
@@ -621,8 +621,8 @@ int32_t mk_proto_rx(mk_core *c,
                     size_t len);
 
 /*
- Takes the next frame to send. Returns 1 and fills `client`, the frame
- and `flags`, 0 if none is ready, or an error. A reply that reports a
+ Takes the next frame to send. Returns 1 and fills `transport`, `client`,
+ the frame and `flags`, 0 if none is ready, or an error. A reply that reports a
  write waits until `mk_persist_done` says it is durable. On
  `MK_ERR_BUFFER` the frame stays queued and `*len` is its size. With
  `MK_PROTO_WIPE` in `flags`: wipe, then send, then reboot. A frame for a
@@ -630,6 +630,7 @@ int32_t mk_proto_rx(mk_core *c,
  */
 int32_t mk_proto_poll(mk_core *c,
                       mk_now n,
+                      uint8_t *transport,
                       uint8_t *client,
                       uint8_t *buf,
                       size_t cap,
@@ -641,7 +642,7 @@ int32_t mk_proto_poll(mk_core *c,
  line came on its serial port, or its WebSocket closed. Ends its unlock
  and discards a partial transfer.
  */
-int32_t mk_proto_session_end(mk_core *c, uint8_t client);
+int32_t mk_proto_session_end(mk_core *c, uint8_t transport, uint8_t client);
 
 /*
  The depot settings in effect: ESP-NOW 0 off or 1 on, and its channel 1 to

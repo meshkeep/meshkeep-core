@@ -50,17 +50,36 @@ pub const CMD_APP_START: u8 = 1;
 /// Upstream `CMD_DEVICE_QUERY`: ends the client's session.
 pub const CMD_DEVICE_QUERY: u8 = 22;
 
-/// This crate's version, major, minor and patch, as `HELLO` reports it.
-pub const CORE_VERSION: [u16; 3] = parse_version(env!("CARGO_PKG_VERSION"));
+/// The build's version as `HELLO` reports it: major, minor and patch from
+/// [`crate::CORE_VERSION`], read from its digits after a leading `v` (so
+/// `v0.3.0-2-g...` is 0.3.0 and `fieldtest-core-v1` is 1.0.0), or from its
+/// start when that is a digit; otherwise 0.0.0.
+pub const CORE_VERSION_NUMBERS: [u16; 3] = parse_version(crate::CORE_VERSION);
 
 const fn parse_version(v: &str) -> [u16; 3] {
     let b = v.as_bytes();
+    // Start after the last `v` that a digit follows, else at 0.
+    let mut i = 0;
+    let mut start = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'v' && b[i + 1].is_ascii_digit() {
+            start = i + 1;
+        }
+        i += 1;
+    }
     let mut out = [0u16; 3];
-    let (mut i, mut part) = (0, 0);
+    if b.is_empty() || !b[start].is_ascii_digit() {
+        return out;
+    }
+    let (mut i, mut part) = (start, 0);
     while i < b.len() && part < 3 {
         match b[i] {
             b'.' => part += 1,
-            c @ b'0'..=b'9' => out[part] = out[part] * 10 + (c - b'0') as u16,
+            c @ b'0'..=b'9' => {
+                out[part] = out[part]
+                    .saturating_mul(10)
+                    .saturating_add((c - b'0') as u16)
+            }
             _ => break,
         }
         i += 1;
@@ -240,6 +259,7 @@ pub trait Backend {
 /// One frame for the host to send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
+    pub transport: Transport,
     pub client: u8,
     pub frame: Vec<u8>,
     /// `DEPOT_RESET`: delete every depot-channel, password and settings
@@ -278,7 +298,7 @@ struct Transfer {
 }
 
 struct Session {
-    client: u8,
+    client: Peer,
     f: usize,
     unlocked: bool,
     last_depot_op: Millis,
@@ -310,6 +330,9 @@ pub struct Server {
     wiping: bool,
     pbkdf2_runs: u32,
 }
+
+/// A session's key: the transport and the host's client ID on it.
+type Peer = (Transport, u8);
 
 /// What [`Server::rx`] made of a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,8 +489,12 @@ impl Server {
 
     /// The client's connection ended, its DTR dropped, it sent a stock
     /// handshake command, or a CLI line came on its port.
-    pub fn session_end(&mut self, client: u8) {
-        self.sessions.retain(|s| s.client != client);
+    pub fn session_end(&mut self, transport: Transport, client: u8) {
+        self.end((transport, client));
+    }
+
+    fn end(&mut self, peer: Peer) {
+        self.sessions.retain(|s| s.client != peer);
     }
 
     /// The next frame to send. Replies to one client keep their order; a
@@ -485,15 +512,16 @@ impl Server {
     }
 
     fn next_reply(&self) -> Option<usize> {
-        let mut blocked: Vec<u8> = Vec::new();
+        let mut blocked: Vec<Peer> = Vec::new();
         for (i, q) in self.out.iter().enumerate() {
-            if blocked.contains(&q.reply.client) {
+            let peer = (q.reply.transport, q.reply.client);
+            if blocked.contains(&peer) {
                 continue;
             }
             if q.wait.is_none_or(|g| self.writer.settled(g)) {
                 return Some(i);
             }
-            blocked.push(q.reply.client);
+            blocked.push(peer);
         }
         None
     }
@@ -533,13 +561,14 @@ impl Server {
         self.writer.next_deadline()
     }
 
-    fn reply(&mut self, client: u8, op: u8, tag: u8, status: u8, body: &[u8], wait: Option<u32>) {
+    fn reply(&mut self, client: Peer, op: u8, tag: u8, status: u8, body: &[u8], wait: Option<u32>) {
         let mut frame = Vec::with_capacity(4 + body.len());
         frame.extend_from_slice(&[RESP_CODE_MESHKEEP, op, tag, status]);
         frame.extend_from_slice(body);
         self.out.push_back(Queued {
             reply: Reply {
-                client,
+                transport: client.0,
+                client: client.1,
                 frame,
                 wipe: false,
             },
@@ -547,7 +576,7 @@ impl Server {
         });
     }
 
-    fn session(&mut self, client: u8) -> Option<&mut Session> {
+    fn session(&mut self, client: Peer) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|s| s.client == client)
     }
 
@@ -562,6 +591,7 @@ impl Server {
         backend: &mut B,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Rx {
+        let client: Peer = (transport, client);
         let Some((&code, rest)) = frame.split_first() else {
             return Rx::Stock;
         };
@@ -572,7 +602,7 @@ impl Server {
                 s.transfer = None;
             }
             if code == CMD_APP_START || code == CMD_DEVICE_QUERY {
-                self.session_end(client);
+                self.end(client);
             }
             return Rx::Stock;
         }
@@ -673,7 +703,7 @@ impl Server {
         Rx::Meshkeep
     }
 
-    fn hello<B: Backend>(&mut self, client: u8, tag: u8, frame: &[u8], backend: &B) {
+    fn hello<B: Backend>(&mut self, client: Peer, tag: u8, frame: &[u8], backend: &B) {
         // Any HELLO drops the unlock and a partial transfer.
         if let Some(s) = self.session(client) {
             s.unlocked = false;
@@ -711,7 +741,7 @@ impl Server {
         b.extend_from_slice(b"MK");
         b.push(PROTOCOL_VERSION);
         b.extend_from_slice(&h.abi_version.to_le_bytes());
-        for v in CORE_VERSION {
+        for v in CORE_VERSION_NUMBERS {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b.extend_from_slice(&caps.to_le_bytes());
@@ -729,7 +759,7 @@ impl Server {
 
     /// A depot op from `client`: ends an unlock idle for 10 minutes, then
     /// restarts the idle time.
-    fn touch(&mut self, client: u8, now: Now) {
+    fn touch(&mut self, client: Peer, now: Now) {
         if let Some(s) = self.session(client) {
             if s.unlocked && now.mono.saturating_sub(s.last_depot_op) >= UNLOCK_IDLE_MS {
                 s.unlocked = false;
@@ -738,7 +768,7 @@ impl Server {
         }
     }
 
-    fn unlocked(&self, client: u8, transport: Transport) -> bool {
+    fn unlocked(&self, client: Peer, transport: Transport) -> bool {
         transport.trusted()
             && self
                 .sessions
@@ -750,7 +780,7 @@ impl Server {
         !matches!(self.password, Password::None)
     }
 
-    fn depot_info<B: Backend>(&mut self, client: u8, tag: u8, transport: Transport, backend: &B) {
+    fn depot_info<B: Backend>(&mut self, client: Peer, tag: u8, transport: Transport, backend: &B) {
         let i = backend.depot_info();
         let st = self.settings();
         let mut b = Vec::with_capacity(21);
@@ -772,7 +802,7 @@ impl Server {
     /// One part of a chunked op, after its checks at part 0. `Ok(Some)` with
     /// the whole data at the last part; `Ok(None)` once `CONTINUE` is queued;
     /// `Err` with the status to answer.
-    fn chunk(&mut self, client: u8, frame: &[u8], f: usize) -> Result<Option<Vec<u8>>, u8> {
+    fn chunk(&mut self, client: Peer, frame: &[u8], f: usize) -> Result<Option<Vec<u8>>, u8> {
         let (op, tag) = (frame[1], frame[2]);
         let s = self
             .sessions
@@ -821,7 +851,7 @@ impl Server {
     fn password_op(
         &mut self,
         now: Now,
-        client: u8,
+        client: Peer,
         op: u8,
         tag: u8,
         transport: Transport,
@@ -859,46 +889,45 @@ impl Server {
                 .is_some_and(|t| now.mono < t.saturating_add(HOLD_OFF_MS))
     }
 
-    fn unlock(&mut self, now: Now, client: u8, tag: u8, password: &[u8]) {
+    fn unlock(&mut self, now: Now, client: Peer, tag: u8, password: &[u8]) {
         let Password::Set { salt, verifier: v } = &self.password else {
             // No password, or one that cannot be read: nothing to guess.
             self.reply(client, OP_UNLOCK, tag, DENIED, &[], None);
             return;
         };
+        let (salt, v) = (*salt, *v);
         if self.held_off(now) {
             self.reply(client, OP_UNLOCK, tag, DENIED, &[], None);
             return;
         }
+        // Every checked guess counts before any answer goes out, right or
+        // wrong, so cutting the power before the answer buys no guess.
+        self.failures = self.failures.saturating_add(1);
+        self.last_failure = Some(now.mono);
+        let counted = self.write_password(true);
         let in_range = (PASSWORD_MIN..=PASSWORD_MAX).contains(&password.len());
         let right = in_range && {
-            let got = verifier(password, salt);
+            let got = verifier(password, &salt);
             self.pbkdf2_runs += 1;
-            bool::from(got.ct_eq(v))
+            bool::from(got.ct_eq(&v))
         };
         if right {
             if let Some(s) = self.session(client) {
                 s.unlocked = true;
                 s.last_depot_op = now.mono;
             }
-            let wait = if self.failures != 0 {
-                self.failures = 0;
-                self.last_failure = None;
-                Some(self.write_password())
-            } else {
-                None
-            };
-            self.reply(client, OP_UNLOCK, tag, OK, &[], wait);
+            self.failures = 0;
+            self.last_failure = None;
+            self.write_password(false);
+            self.reply(client, OP_UNLOCK, tag, OK, &[], Some(counted));
         } else {
-            self.failures = self.failures.saturating_add(1);
-            self.last_failure = Some(now.mono);
-            let wait = self.write_password();
-            self.reply(client, OP_UNLOCK, tag, DENIED, &[], Some(wait));
+            self.reply(client, OP_UNLOCK, tag, DENIED, &[], Some(counted));
         }
     }
 
     fn set_password(
         &mut self,
-        client: u8,
+        client: Peer,
         tag: u8,
         transport: Transport,
         password: &[u8],
@@ -926,12 +955,14 @@ impl Server {
         for s in &mut self.sessions {
             s.unlocked = s.client == client;
         }
-        let wait = self.write_password();
+        let wait = self.write_password(false);
         self.reply(client, OP_SET_PASSWORD, tag, OK, &[], Some(wait));
         None
     }
 
-    fn write_password(&mut self) -> u32 {
+    /// Queues the password record; `pinned` to have this very value
+    /// written, not merged into a later change.
+    fn write_password(&mut self, pinned: bool) -> u32 {
         let Password::Set { salt, verifier } = &self.password else {
             return 0;
         };
@@ -940,14 +971,19 @@ impl Server {
         v.extend_from_slice(salt);
         v.extend_from_slice(verifier);
         v.push(self.failures);
-        self.writer.write(key(CLASS_PASSWORD, [0; 4]), v)
+        let k = key(CLASS_PASSWORD, [0; 4]);
+        if pinned {
+            self.writer.write_pinned(k, v)
+        } else {
+            self.writer.write(k, v)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn configure<B: Backend>(
         &mut self,
         now: Now,
-        client: u8,
+        client: Peer,
         tag: u8,
         transport: Transport,
         frame: &[u8],
@@ -1033,7 +1069,7 @@ impl Server {
         None
     }
 
-    fn channel_read<B: Backend>(&mut self, client: u8, op: u8, tag: u8, index: u8, backend: &B) {
+    fn channel_read<B: Backend>(&mut self, client: Peer, op: u8, tag: u8, index: u8, backend: &B) {
         let mut b = Vec::new();
         b.push(backend.depot_info().channels);
         if op == OP_DEPOT_CHANNEL {
@@ -1054,7 +1090,7 @@ impl Server {
 
     fn depot_settings(
         &mut self,
-        client: u8,
+        client: Peer,
         tag: u8,
         transport: Transport,
         frame: &[u8],
@@ -1092,7 +1128,16 @@ impl Server {
         None
     }
 
-    fn wipe(&mut self, client: u8, tag: u8) {
+    fn wipe(&mut self, client: Peer, tag: u8) {
+        // Replies still waiting for a write report something the wipe
+        // undoes: they answer LOCKED instead, as every frame does from now.
+        for q in &mut self.out {
+            if q.wait.is_some_and(|g| !self.writer.settled(g)) {
+                q.reply.frame.truncate(3);
+                q.reply.frame.push(LOCKED);
+                q.wait = None;
+            }
+        }
         // The host deletes every record; nothing queued may outlive that.
         self.writer.clear();
         self.password = Password::None;
@@ -1109,7 +1154,8 @@ impl Server {
         self.wiping = true;
         self.out.push_back(Queued {
             reply: Reply {
-                client,
+                transport: client.0,
+                client: client.1,
                 frame: alloc::vec![RESP_CODE_MESHKEEP, OP_DEPOT_RESET, tag, OK],
                 wipe: true,
             },

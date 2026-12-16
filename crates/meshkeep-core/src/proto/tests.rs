@@ -267,7 +267,7 @@ fn claim_and_add_byte_for_byte() {
         0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0,
         0, 0x81, 0x81, 0x00, 0x04, 0x02, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 9, 0, 0, 0,
     ];
-    for (i, v) in CORE_VERSION.iter().enumerate() {
+    for (i, v) in CORE_VERSION_NUMBERS.iter().enumerate() {
         want[11 + 2 * i..13 + 2 * i].copy_from_slice(&v.to_le_bytes());
     }
     assert_eq!(r, want);
@@ -379,7 +379,7 @@ fn chunk_rules() {
     assert_eq!(h.status(0, 1, t, &parts[1]), OK);
     // The end of the session discards a transfer.
     assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
-    h.s.session_end(1);
+    h.s.session_end(t, 1);
     h.claim_again(1, t);
     assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
 }
@@ -404,7 +404,7 @@ fn allowed_table_on_each_transport() {
         let mut h = depot();
         // Claimed over serial by another client.
         h.claim(9, Transport::Serial);
-        h.s.session_end(9);
+        h.s.session_end(Transport::Serial, 9);
 
         // No session: everything but HELLO.
         for op in [
@@ -580,7 +580,7 @@ fn guessing_is_held_off() {
     let mut h = depot();
     let t = Transport::Ble;
     h.claim(1, t);
-    h.s.session_end(1);
+    h.s.session_end(t, 1);
     h.hello(0, 2, t, 173);
     let runs = h.s.pbkdf2_runs();
     for i in 0..5 {
@@ -609,7 +609,7 @@ fn restart_with_five_failures_is_held_off() {
     let mut h = depot();
     let t = Transport::Serial;
     h.claim(1, t);
-    h.s.session_end(1);
+    h.s.session_end(t, 1);
     h.hello(0, 2, t, 173);
     // Keep the password record as the host would.
     let mut stored = Vec::new();
@@ -634,12 +634,116 @@ fn restart_with_five_failures_is_held_off() {
     assert_eq!(r[3], DENIED);
     assert_eq!(h2.s.pbkdf2_runs(), runs);
     // Success clears the count, persisted before the OK.
+    // The guess counts first (6), then success clears the count.
     assert!(h2.rx(60_000, 1, t, &chunks(OP_UNLOCK, 1, PW, 173)[0]) == Rx::Meshkeep);
     assert!(h2.s.poll().is_none());
     let (_, v) = h2.s.poll_output().unwrap();
-    assert_eq!(*v.last().unwrap(), 0);
+    assert_eq!(*v.last().unwrap(), 6);
     h2.s.persist_done(at(60_000), true);
     assert_eq!(h2.s.poll().unwrap().frame[3], OK);
+    let (_, v) = h2.s.poll_output().unwrap();
+    assert_eq!(*v.last().unwrap(), 0);
+    h2.s.persist_done(at(60_000), true);
+    assert_eq!(h2.s.failures, 0);
+}
+
+/// A right guess is counted, durably, before its OK, so cutting the power
+/// before the answer buys no guess.
+#[test]
+fn a_right_guess_is_counted_before_its_ok() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    h.s.session_end(t, 1);
+    h.hello(0, 2, t, 173);
+    assert_eq!(h.s.failures, 0);
+    assert_eq!(
+        h.rx(0, 2, t, &chunks(OP_UNLOCK, 1, PW, 173)[0]),
+        Rx::Meshkeep
+    );
+    assert!(h.s.poll().is_none());
+    let (k, v) = h.s.poll_output().unwrap();
+    assert_eq!((k.class, v[49]), (CLASS_PASSWORD, 1));
+    // Not durable: no OK. A failed write keeps it held.
+    assert!(h.s.poll().is_none());
+    h.s.persist_done(at(0), false);
+    assert!(h.s.poll().is_none());
+    h.s.tick(at(1_000));
+    let (_, v) = h.s.poll_output().unwrap();
+    assert_eq!(v[49], 1);
+    assert!(h.s.poll().is_none());
+    h.s.persist_done(at(1_000), true);
+    assert_eq!(h.s.poll().unwrap().frame, [0x50, OP_UNLOCK, 1, OK]);
+    // Then the count is cleared by a second write.
+    let (_, v) = h.s.poll_output().unwrap();
+    assert_eq!(v[49], 0);
+    h.s.persist_done(at(1_000), true);
+    assert!(h.s.poll_output().is_none());
+
+    // A record kept from after the count but before the clear holds a count
+    // of 1: the guess was counted.
+    let mut h = depot();
+    h.claim(1, t);
+    h.s.session_end(t, 1);
+    h.hello(0, 2, t, 173);
+    h.rx(0, 2, t, &chunks(OP_UNLOCK, 1, PW, 173)[0]);
+    let (_, v) = h.s.poll_output().unwrap();
+    let kept = v.to_vec();
+    let mut h2 = depot();
+    assert_eq!(h2.s.restore(&key(CLASS_PASSWORD, [0; 4]), &kept), Ok(true));
+    assert_eq!(h2.s.failures, 1);
+}
+
+#[test]
+fn a_client_id_on_another_transport_is_another_session() {
+    let mut h = depot();
+    h.claim(1, Transport::Serial);
+    let chan = cmd(OP_DEPOT_CHANNEL, 1, &[0]);
+    assert_eq!(h.status(0, 1, Transport::Serial, &chan), OK);
+    assert_eq!(h.status(0, 1, Transport::Ble, &chan), NO_SESSION);
+    h.hello(0, 1, Transport::Ble, 173);
+    assert_eq!(h.status(0, 1, Transport::Ble, &chan), LOCKED);
+    // Ending one leaves the other.
+    h.s.session_end(Transport::Ble, 1);
+    assert_eq!(h.status(0, 1, Transport::Serial, &chan), OK);
+    let r = h.s.peek();
+    assert!(r.is_none());
+    h.rx(0, 1, Transport::Serial, &chan);
+    assert_eq!(h.s.poll().unwrap().transport, Transport::Serial);
+}
+
+#[test]
+fn a_reset_answers_held_replies_locked() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    h.hello(0, 2, Transport::Ble, 173);
+    // Client 2's UNLOCK waits for its count.
+    h.rx(0, 2, Transport::Ble, &chunks(OP_UNLOCK, 5, WRONG, 173)[0]);
+    assert!(h.s.poll().is_none());
+    // Settings for client 1, also waiting (queued behind the count).
+    h.rx(0, 1, t, &cmd(OP_DEPOT_SETTINGS, 6, &[0, 3]));
+    assert!(h.s.poll().is_none());
+    // Taken without answering the writes.
+    h.rx(0, 3, t, &hello(1, 173));
+    h.rx(0, 3, t, &cmd(OP_DEPOT_RESET, 7, WIPE));
+    let mut got = Vec::new();
+    while let Some(r) = h.s.poll() {
+        got.push((r.client, r.frame, r.wipe));
+    }
+    assert!(got.contains(&(2, vec![0x50, OP_UNLOCK, 5, LOCKED], false)));
+    assert!(got.contains(&(1, vec![0x50, OP_DEPOT_SETTINGS, 6, LOCKED], false)));
+    assert!(got.contains(&(3, vec![0x50, OP_DEPOT_RESET, 7, OK], true)));
+}
+
+#[test]
+fn hello_reports_the_build_version() {
+    assert_eq!(parse_version("v0.3.0-2-g1234abcd"), [0, 3, 0]);
+    assert_eq!(parse_version("fieldtest-core-v1"), [1, 0, 0]);
+    assert_eq!(parse_version("0.0.0"), [0, 0, 0]);
+    assert_eq!(parse_version("1.22.333"), [1, 22, 333]);
+    assert_eq!(parse_version("abc123def456"), [0, 0, 0]);
+    assert_eq!(parse_version(""), [0, 0, 0]);
 }
 
 #[test]
@@ -674,7 +778,7 @@ fn replies_wait_for_durable_records() {
     assert_eq!(h.s.poll().unwrap().frame, [0x50, 9, 1, OK]);
 
     // DENIED waits for the failure count too.
-    h.s.session_end(1);
+    h.s.session_end(t, 1);
     h.hello(0, 2, t, 173);
     h.rx(20_000, 2, t, &chunks(OP_UNLOCK, 4, WRONG, 173)[0]);
     assert!(h.s.poll().is_none());
@@ -826,7 +930,7 @@ fn unlock_lifetime() {
 
     // So does the end of the session, and a stock handshake command.
     h.claim_again(1, t);
-    h.s.session_end(1);
+    h.s.session_end(t, 1);
     h.hello(0, 1, t, 173);
     assert_eq!(channel(&mut h, 0, 1), LOCKED);
     h.claim_again(1, t);
@@ -892,6 +996,7 @@ fn depot_reset() {
     assert_eq!(
         r,
         Reply {
+            transport: Transport::Serial,
             client: 3,
             frame: vec![0x50, 0x0B, 7, OK],
             wipe: true

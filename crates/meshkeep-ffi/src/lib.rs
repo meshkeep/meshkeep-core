@@ -890,8 +890,8 @@ pub unsafe extern "C" fn mk_depot_announcements_read(
 }
 
 /// One companion frame from a client, without the serial `<` or `>` and
-/// length. `client` is the host's ID for the connection; `transport` is
-/// `MK_TRANSPORT_*`. Returns 1 for a Meshkeep frame, whose one reply comes
+/// length. `transport` is `MK_TRANSPORT_*`; `client` is the host's ID for
+/// the connection on that transport, and a session belongs to the pair. Returns 1 for a Meshkeep frame, whose one reply comes
 /// from `mk_proto_poll`, or 0 for any other frame, which the host handles as
 /// stock. Give every frame a client sends: a stock frame discards a partial
 /// Meshkeep transfer, and `CMD_DEVICE_QUERY` or `CMD_APP_START` ends the
@@ -925,8 +925,8 @@ pub unsafe extern "C" fn mk_proto_rx(
     r.unwrap_or_else(|e| done("mk_proto_rx", Err(e)))
 }
 
-/// Takes the next frame to send. Returns 1 and fills `client`, the frame
-/// and `flags`, 0 if none is ready, or an error. A reply that reports a
+/// Takes the next frame to send. Returns 1 and fills `transport`, `client`,
+/// the frame and `flags`, 0 if none is ready, or an error. A reply that reports a
 /// write waits until `mk_persist_done` says it is durable. On
 /// `MK_ERR_BUFFER` the frame stays queued and `*len` is its size. With
 /// `MK_PROTO_WIPE` in `flags`: wipe, then send, then reboot. A frame for a
@@ -935,6 +935,7 @@ pub unsafe extern "C" fn mk_proto_rx(
 pub unsafe extern "C" fn mk_proto_poll(
     c: *mut mk_core,
     n: mk_now,
+    transport: *mut u8,
     client: *mut u8,
     buf: *mut u8,
     cap: usize,
@@ -942,7 +943,12 @@ pub unsafe extern "C" fn mk_proto_poll(
     flags: *mut u8,
 ) -> i32 {
     let r = with_core(c, |core| {
-        if client.is_null() || len.is_null() || flags.is_null() || (buf.is_null() && cap > 0) {
+        if transport.is_null()
+            || client.is_null()
+            || len.is_null()
+            || flags.is_null()
+            || (buf.is_null() && cap > 0)
+        {
             return Err(MK_ERR_ARG);
         }
         core.server.tick(now(n));
@@ -957,6 +963,7 @@ pub unsafe extern "C" fn mk_proto_poll(
         // SAFETY: pointers checked; `cap` bytes are writable and the frame
         // fits.
         unsafe {
+            *transport = rp.transport as u8;
             *client = rp.client;
             *flags = if rp.wipe { MK_PROTO_WIPE } else { 0 };
             put(buf, &rp.frame);
@@ -971,9 +978,10 @@ pub unsafe extern "C" fn mk_proto_poll(
 /// line came on its serial port, or its WebSocket closed. Ends its unlock
 /// and discards a partial transfer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mk_proto_session_end(c: *mut mk_core, client: u8) -> i32 {
+pub unsafe extern "C" fn mk_proto_session_end(c: *mut mk_core, transport: u8, client: u8) -> i32 {
     let r = with_core(c, |core| {
-        core.server.session_end(client);
+        let t = Transport::from_u8(transport).ok_or(MK_ERR_ARG)?;
+        core.server.session_end(t, client);
         Ok(())
     });
     done("mk_proto_session_end", r)

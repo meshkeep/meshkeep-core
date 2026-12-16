@@ -21,6 +21,8 @@ struct Entry {
     first: u32,
     /// The newest change this write carries.
     last: u32,
+    /// Written as it is: later changes queue behind it, never into it.
+    pinned: bool,
 }
 
 #[derive(Default)]
@@ -37,18 +39,30 @@ impl Writer {
     /// Queues `value` for `key`, replacing a queued value for the same key.
     /// Returns the change's generation.
     pub fn write(&mut self, key: RecordKey, value: Vec<u8>) -> u32 {
+        self.push(key, value, false)
+    }
+
+    /// Queues `value` for `key` to be written as it is, before any later
+    /// change to the key. Returns the change's generation.
+    pub fn write_pinned(&mut self, key: RecordKey, value: Vec<u8>) -> u32 {
+        self.push(key, value, true)
+    }
+
+    fn push(&mut self, key: RecordKey, value: Vec<u8>, pinned: bool) -> u32 {
         self.next_gen += 1;
         let g = self.next_gen;
-        if let Some(e) = self.queue.iter_mut().find(|e| e.key == key) {
-            e.value = value;
-            e.last = g;
-        } else {
-            self.queue.push_back(Entry {
+        match self.queue.iter_mut().rev().find(|e| e.key == key) {
+            Some(e) if !pinned && !e.pinned => {
+                e.value = value;
+                e.last = g;
+            }
+            _ => self.queue.push_back(Entry {
                 key,
                 value,
                 first: g,
                 last: g,
-            });
+                pinned,
+            }),
         }
         g
     }
@@ -114,10 +128,9 @@ impl Writer {
         }
         // A newer value for the key supersedes the failed one but must now
         // also carry the changes the failed write held.
-        if let Some(q) = self.queue.iter_mut().find(|q| q.key == e.key) {
-            q.first = q.first.min(e.first);
-        } else {
-            self.queue.push_front(e);
+        match self.queue.iter_mut().find(|q| q.key == e.key) {
+            Some(q) if !e.pinned => q.first = q.first.min(e.first),
+            _ => self.queue.push_front(e),
         }
         self.failures = self.failures.saturating_add(1);
         let wait = PERSIST_RETRY

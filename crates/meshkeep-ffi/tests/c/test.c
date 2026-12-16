@@ -292,10 +292,10 @@ static size_t ask(mk_core *c, uint8_t client, uint8_t transport,
                   uint8_t epoch[2]) {
     CHECK(mk_proto_rx(c, at(0), client, transport, frame, len) == 1);
     drain_keep_epoch(c, epoch);
-    uint8_t who = 0xff, flags = 0xff;
+    uint8_t via = 0xff, who = 0xff, flags = 0xff;
     size_t got = 0;
-    CHECK(mk_proto_poll(c, at(0), &who, reply, MK_PROTO_FRAME_MAX, &got, &flags) == 1);
-    CHECK(who == client && flags == 0);
+    CHECK(mk_proto_poll(c, at(0), &via, &who, reply, MK_PROTO_FRAME_MAX, &got, &flags) == 1);
+    CHECK(via == transport && who == client && flags == 0);
     return got;
 }
 
@@ -389,14 +389,15 @@ static void test_proto(void) {
     n = ask(c, 2, MK_TRANSPORT_BLE, wipe, sizeof wipe, r, epoch);
     CHECK(n == 4 && r[3] == 9); /* NOT_ALLOWED */
     CHECK(mk_proto_rx(c, at(0), 1, ser, wipe, sizeof wipe) == 1);
-    uint8_t who = 0, flags = 0;
-    CHECK(mk_proto_poll(c, at(0), &who, r, sizeof r, &n, &flags) == 1);
-    CHECK(who == 1 && flags == MK_PROTO_WIPE && n == 4 && r[3] == 0);
+    uint8_t via = 0xff, who = 0, flags = 0;
+    CHECK(mk_proto_poll(c, at(0), &via, &who, r, sizeof r, &n, &flags) == 1);
+    CHECK(via == ser && who == 1 && flags == MK_PROTO_WIPE && n == 4 && r[3] == 0);
 
     uint8_t on = 9, ch = 9;
     CHECK(mk_depot_settings_read(c, &on, &ch) == MK_OK);
     CHECK(on == 1 && ch == 1);
-    CHECK(mk_proto_session_end(c, 1) == MK_OK);
+    CHECK(mk_proto_session_end(c, ser, 1) == MK_OK);
+    CHECK(mk_proto_session_end(c, 4, 1) == MK_ERR_ARG);
 }
 
 int main(void) {

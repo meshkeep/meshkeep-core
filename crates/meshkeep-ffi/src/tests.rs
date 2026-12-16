@@ -985,18 +985,19 @@ unsafe fn ask(
     unsafe {
         assert_eq!(mk_proto_rx(c, ms(t), client, tr, f.as_ptr(), f.len()), 1);
         recs.drain(c, t);
-        let (mut who, mut len, mut flags) = (0u8, 0usize, 0u8);
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
         let mut buf = [0u8; MK_PROTO_FRAME_MAX];
         let r = mk_proto_poll(
             c,
             ms(t),
+            &mut via,
             &mut who,
             buf.as_mut_ptr(),
             buf.len(),
             &mut len,
             &mut flags,
         );
-        assert_eq!((r, who, flags), (1, client, 0));
+        assert_eq!((r, via, who, flags), (1, tr, client, 0));
         buf[..len].to_vec()
     }
 }
@@ -1052,7 +1053,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         assert_eq!(mk_proto_rx(c, ms(0), 1, ser, [22u8, 3].as_ptr(), 2), 0);
 
         let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 3, 0, 0, 0];
-        for v in meshkeep_core::proto::CORE_VERSION {
+        for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
             want.extend_from_slice(&v.to_le_bytes());
         }
         want.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x81, 0x00, 0x04, 0x02, 0, 0]);
@@ -1112,7 +1113,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         );
         assert_eq!(mk_depot_settings_read(c, &mut on, &mut ch), MK_OK);
         assert_eq!((on, ch), (0, 6));
-        assert_eq!(mk_proto_session_end(c, 2), MK_OK);
+        assert_eq!(mk_proto_session_end(c, ble, 2), MK_OK);
 
         // A reboot: the records come back and the channel with them.
         let stored = core::mem::take(&mut recs.0);
@@ -1141,12 +1142,13 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         assert_eq!(ask(c, &mut recs, 0, 3, ble, &wipe)[3], 9);
         ask(c, &mut recs, 0, 4, ser, &hello);
         assert_eq!(mk_proto_rx(c, ms(0), 4, ser, wipe.as_ptr(), 7), 1);
-        let (mut who, mut len, mut flags) = (0u8, 0usize, 0u8);
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
         let mut buf = [0u8; MK_PROTO_FRAME_MAX];
         assert_eq!(
             mk_proto_poll(
                 c,
                 ms(0),
+                &mut via,
                 &mut who,
                 buf.as_mut_ptr(),
                 2,
@@ -1160,6 +1162,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
             mk_proto_poll(
                 c,
                 ms(0),
+                &mut via,
                 &mut who,
                 buf.as_mut_ptr(),
                 buf.len(),
@@ -1169,8 +1172,8 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
             1
         );
         assert_eq!(
-            (who, flags, &buf[..len]),
-            (4, MK_PROTO_WIPE, &[0x50, 0x0B, 0x30, 0][..])
+            (via, who, flags, &buf[..len]),
+            (ser, 4, MK_PROTO_WIPE, &[0x50, 0x0B, 0x30, 0][..])
         );
         assert_eq!(recs.drain(c, 0), 0);
     }
@@ -1213,10 +1216,11 @@ fn a_failed_password_write_holds_the_reply_and_the_transmits() {
         };
         let mut frame = [0u8; MK_PROTO_FRAME_MAX];
         let poll = |t, frame: &mut [u8; MK_PROTO_FRAME_MAX]| {
-            let (mut who, mut flags, mut len) = (0u8, 0u8, 0usize);
+            let (mut via, mut who, mut flags, mut len) = (0u8, 0u8, 0u8, 0usize);
             mk_proto_poll(
                 c,
                 ms(t),
+                &mut via,
                 &mut who,
                 frame.as_mut_ptr(),
                 frame.len(),
