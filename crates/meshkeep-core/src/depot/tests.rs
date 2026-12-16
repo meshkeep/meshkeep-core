@@ -958,6 +958,35 @@ fn store_loss_starts_a_new_epoch() {
 }
 
 #[test]
+fn replay_cache_does_not_carry_across_an_epoch_change() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let old = d.epoch().unwrap();
+    let list = Op::List { since: 0, max: 4 };
+    let r = request(7, stamp(MIN), old, list.clone(), &path(&[1, 2]));
+    let t = txs(&d.on_raw(MIN, &r, &mut rng));
+    assert_eq!(kind(&t[0].1), LinkKind::List);
+    // The tag is cached: a repeat is ignored.
+    assert!(d.on_raw(MIN, &r, &mut rng).is_empty());
+
+    // The same depot loses its log and takes a new epoch.
+    d.store_mut().lose_log();
+    d.on_raw(MIN, &grp(9, &Path::empty(2)), &mut rng);
+    d.persist_done(MIN, true, &mut rng);
+    let epoch = d.epoch().unwrap();
+    assert_ne!(epoch, old);
+
+    // The old-epoch request is not answered after the change: code 1 only.
+    let t = txs(&d.on_raw(2 * MIN, &r, &mut rng));
+    assert_eq!(open_status(&t[0].1).1.code, StatusCode::Stale);
+
+    // The same tag in the new epoch is a new request, not a replay.
+    let r2 = request(7, stamp(2 * MIN), epoch, list, &path(&[1, 2]));
+    let t = txs(&d.on_raw(2 * MIN, &r2, &mut rng));
+    assert_eq!(kind(&t[0].1), LinkKind::List);
+}
+
+#[test]
 fn lost_head_segment_starts_a_new_epoch() {
     let mut rng = rng();
     let (mut d, _) = with_three(&mut rng);
