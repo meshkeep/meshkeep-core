@@ -20,7 +20,7 @@ This repo holds the `no_std` core: shared types, key derivation, and whole raw p
 
 ## Version and field-test pin
 
-`meshkeep_core::CORE_VERSION` is `git describe --tags --always` at build time (`crates/meshkeep-core/build.rs`), else the crate version; set `MESHKEEP_CORE_VERSION` to override it when building from an archive. `mkhost --version` prints it, and `mkhost depot` logs it as its first line.
+`meshkeep_core::CORE_VERSION` is `git describe --tags --always --abbrev=12` at build time (`crates/meshkeep-core/build.rs`), and `CORE_COMMIT` is the 12-digit commit. Git is used only when the crate sits in its own repository, else the version is the crate version and the commit is `unknown`; set `MESHKEEP_CORE_VERSION` and `MESHKEEP_CORE_COMMIT` to override for archive builds. `mkhost --version` prints both, and `mkhost depot` logs the same line first.
 
 Field-test builds use tags `fieldtest-core-vN` (N from 1), made only on a `main` commit where CI passed. CI also runs on these tags. To make one, take the full SHA of that commit and run `git tag -a fieldtest-core-vN <full-sha> -m "field test core vN"` then `git push origin fieldtest-core-vN`.
 
@@ -29,7 +29,7 @@ The app (meshkeep-app) pins the core in `rust/Cargo.toml` by git `rev` set to th
     # fieldtest-core-v1
     meshkeep-core = { git = "https://github.com/meshkeep/meshkeep-core", rev = "<full 40-char sha of fieldtest-core-v1>" }
 
-The depot host runs a build of the same tag, so both print the same `CORE_VERSION`. The app's build-time check that the `rev` is a tagged commit is done in meshkeep-app.
+Cargo does not fetch tags for a git dependency, so the app's `CORE_VERSION` is a bare short SHA while a depot built from the tag shows the tag name. Compare `CORE_COMMIT`: it is identical on both when they are the same commit. The app's build-time check that the `rev` is a tagged commit is done in meshkeep-app.
 
 ## Licence
 

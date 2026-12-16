@@ -1,4 +1,4 @@
-//! `CORE_VERSION` is set and agrees with `git describe` when the build is from a git checkout.
+//! `CORE_VERSION` is set and `CORE_COMMIT` agrees with git when the build is from a git checkout.
 
 use std::process::Command;
 
@@ -6,15 +6,16 @@ use std::process::Command;
 fn core_version_is_non_empty() {
     assert!(!meshkeep_core::CORE_VERSION.is_empty());
     assert!(meshkeep_core::CORE_VERSION.is_ascii());
+    assert!(!meshkeep_core::CORE_COMMIT.is_empty());
 }
 
 #[test]
-fn core_version_matches_git_describe() {
-    if std::env::var_os("MESHKEEP_CORE_VERSION").is_some() {
+fn core_commit_matches_git() {
+    if std::env::var_os("MESHKEEP_CORE_COMMIT").is_some() {
         return;
     }
     let Ok(out) = Command::new("git")
-        .args(["describe", "--tags", "--always"])
+        .args(["rev-parse", "--short=12", "HEAD"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
     else {
@@ -24,5 +25,5 @@ fn core_version_matches_git_describe() {
         return;
     }
     let want = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(meshkeep_core::CORE_VERSION, want.trim());
+    assert_eq!(meshkeep_core::CORE_COMMIT, want.trim());
 }

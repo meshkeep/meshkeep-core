@@ -862,6 +862,9 @@ async fn the_queue_is_capped_and_drops_the_lowest_priority_oldest() {
 #[test]
 fn version_line_names_the_core_version() {
     let l = meshkeep_host::depot_cmd::version_line();
-    assert!(l.ends_with(meshkeep_core::CORE_VERSION), "{l}");
+    assert!(
+        l.contains(meshkeep_core::CORE_VERSION) && l.contains(meshkeep_core::CORE_COMMIT),
+        "{l}"
+    );
     assert!(!meshkeep_core::CORE_VERSION.is_empty());
 }

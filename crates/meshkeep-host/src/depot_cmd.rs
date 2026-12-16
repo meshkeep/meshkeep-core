@@ -751,7 +751,11 @@ async fn connect(
 
 /// The line `mkhost --version` prints and the depot logs first on start.
 pub fn version_line() -> String {
-    format!("mkhost meshkeep-core {}", meshkeep_core::CORE_VERSION)
+    format!(
+        "mkhost meshkeep-core {} ({})",
+        meshkeep_core::CORE_VERSION,
+        meshkeep_core::CORE_COMMIT
+    )
 }
 
 /// `mkhost depot --config depot.toml --radio <serial path or host:port> --data <dir>`
