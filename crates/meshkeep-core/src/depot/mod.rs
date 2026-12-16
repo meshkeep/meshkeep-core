@@ -37,12 +37,12 @@
 pub mod announcer;
 pub mod clock;
 pub mod limits;
+pub mod record;
 pub mod store;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "raptorq")]
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -51,15 +51,20 @@ use rand_core::RngCore;
 use crate::channel;
 use crate::error::Error;
 use crate::identity::{canonicalize, content_hash};
-use crate::keys::{DepotChannelKeys, LinkKeys};
+use crate::keys::DepotChannelKeys;
 use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};
 use crate::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 use crate::time::Millis;
 use crate::types::{DepotId, Path, Prefix, StoreEpoch};
 
-use announcer::{AnnounceTimers, Announcer};
+use announcer::{AnnounceKind, AnnounceTimers, Announcer};
 use clock::DepotClock;
 use limits::{Fresh, Freshness, Grant, ReplyLimits};
+pub use record::{DepotChannelRecord, MAX_RECORD_BYTES, depot_record};
+
+/// The depot channel record, as the host and the node call it.
+pub type Provisioning = DepotChannelRecord;
+
 use store::{Fault, Recovery, Slot, Store, StoreError};
 
 #[cfg(feature = "raptorq")]
@@ -201,74 +206,23 @@ impl DepotPersist {
     }
 }
 
-/// What a depot receives per channel (wire format section 8).
-#[derive(Clone, Debug)]
-pub struct Provisioning {
-    pub keys: DepotChannelKeys,
-    pub area_paths: Vec<Path>,
-}
+/// Announcements remembered per channel.
+pub const MAX_ANNOUNCEMENTS: usize = 8;
 
-impl Provisioning {
-    /// `channel hash (1) || depot ID (4) || K_depot (32) || K_lenc (16) ||
-    /// K_lmac (32) || a (1, at most 8) || a x (path_len (1) || path)`.
-    pub fn from_bytes(b: &[u8]) -> Result<Self, Error> {
-        const FIXED: usize = 1 + 4 + 32 + 16 + 32 + 1;
-        if b.len() < FIXED {
-            return Err(Error::Truncated);
-        }
-        let mut depot = [0u8; 32];
-        depot.copy_from_slice(&b[5..37]);
-        let mut enc = [0u8; 16];
-        enc.copy_from_slice(&b[37..53]);
-        let mut mac = [0u8; 32];
-        mac.copy_from_slice(&b[53..85]);
-        let count = usize::from(b[85]);
-        if count > MAX_AREA_PATHS {
-            return Err(Error::TooLong);
-        }
-        let mut at = FIXED;
-        let mut area_paths = Vec::with_capacity(count);
-        for _ in 0..count {
-            let &len = b.get(at).ok_or(Error::Truncated)?;
-            let hash_size = usize::from(len >> 6) + 1;
-            let bytes = usize::from(len & 0x3f) * hash_size;
-            let path = b.get(at + 1..at + 1 + bytes).ok_or(Error::Truncated)?;
-            area_paths.push(Path::from_wire(len, path)?);
-            at += 1 + bytes;
-        }
-        if at != b.len() {
-            return Err(Error::BadLength);
-        }
-        Ok(Self {
-            keys: DepotChannelKeys {
-                channel_hash: b[0],
-                depot_id: DepotId([b[1], b[2], b[3], b[4]]),
-                depot,
-                link: LinkKeys { enc, mac },
-            },
-            area_paths,
-        })
-    }
+/// `AnnouncementLog::where_` for an announcement along a reversed arrival path.
+pub const WHERE_ARRIVAL: u8 = 0xFF;
 
-    /// The bytes [`Self::from_bytes`] reads. More than 8 area paths is
-    /// [`Error::TooLong`].
-    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
-        if self.area_paths.len() > MAX_AREA_PATHS {
-            return Err(Error::TooLong);
-        }
-        let mut out = Vec::with_capacity(86);
-        out.push(self.keys.channel_hash);
-        out.extend_from_slice(&self.keys.depot_id.0);
-        out.extend_from_slice(&self.keys.depot);
-        out.extend_from_slice(&self.keys.link.enc);
-        out.extend_from_slice(&self.keys.link.mac);
-        out.push(self.area_paths.len() as u8);
-        for p in &self.area_paths {
-            out.push(p.path_len_byte());
-            out.extend_from_slice(p.bytes());
-        }
-        Ok(out)
-    }
+/// One announcement that was sent (wire format, `DEPOT_ANNOUNCEMENTS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnnouncementLog {
+    /// Running time in seconds when sent.
+    pub depot_time: u32,
+    /// 0 idle, 1 new prefixes.
+    pub kind: u8,
+    /// 0 zero-hop, 1 to 8 the area path's number, 0xFF a reversed arrival path.
+    pub where_: u8,
+    /// Prefixes listed.
+    pub prefixes: u8,
 }
 
 /// A push batch kept for needs.
@@ -288,6 +242,8 @@ pub struct Depot<S: Store> {
     restored: Option<DepotPersist>,
     started: bool,
     announcer: Announcer,
+    /// The last announcements sent, newest first. RAM only.
+    announced: VecDeque<AnnouncementLog>,
     clock: Option<DepotClock>,
     fresh: Freshness,
     limits: ReplyLimits,
@@ -310,6 +266,8 @@ pub struct Depot<S: Store> {
     stuck_retry_at: Option<Millis>,
     /// Local and running time at the last clock reading, for deadlines.
     last_local: Millis,
+    /// Local time of the last `on_tick`.
+    last_tick: Millis,
     last_run: Millis,
     #[cfg(feature = "raptorq")]
     batches: VecDeque<PushBatch>,
@@ -347,6 +305,7 @@ impl<S: Store> Depot<S> {
             restored: None,
             started: false,
             announcer,
+            announced: VecDeque::new(),
             clock: None,
             fresh: Freshness::new(0),
             limits: ReplyLimits::new(),
@@ -362,6 +321,7 @@ impl<S: Store> Depot<S> {
             state: DepotState::Running,
             stuck_retry_at: None,
             last_local: 0,
+            last_tick: 0,
             last_run: 0,
             #[cfg(feature = "raptorq")]
             batches: VecDeque::new(),
@@ -378,6 +338,41 @@ impl<S: Store> Depot<S> {
 
     pub fn slot(&self) -> Slot {
         self.slot
+    }
+
+    /// Running time in whole seconds at the last `on_tick`, 0 before the
+    /// first: the last clock reading plus the local time since.
+    pub fn running_secs(&self) -> u32 {
+        if !self.clock.as_ref().is_some_and(|c| c.started()) {
+            return 0;
+        }
+        let run = self
+            .last_run
+            .saturating_add(self.last_tick.saturating_sub(self.last_local));
+        u32::try_from(run / 1000).unwrap_or(u32::MAX)
+    }
+
+    /// The provisioned area paths.
+    pub fn area_paths(&self) -> &[Path] {
+        &self.area_paths
+    }
+
+    /// The depot channel's keys. Only the depot's own, never the secret.
+    pub fn keys(&self) -> &DepotChannelKeys {
+        &self.keys
+    }
+
+    /// Replaces the area paths, keeping epoch, store and announcer queue.
+    /// At most [`MAX_AREA_PATHS`] are kept.
+    pub fn set_area_paths(&mut self, area_paths: Vec<Path>) {
+        self.area_paths = area_paths.into_iter().take(MAX_AREA_PATHS).collect();
+        self.announcer.set_areas(self.area_paths.clone());
+    }
+
+    /// The last announcements sent, newest first, at most
+    /// [`MAX_ANNOUNCEMENTS`]. Kept in RAM, so a restart clears them.
+    pub fn announcements(&self) -> impl Iterator<Item = &AnnouncementLog> {
+        self.announced.iter()
     }
 
     pub fn state(&self) -> DepotState {
@@ -499,6 +494,7 @@ impl<S: Store> Depot<S> {
     /// Timers: record retries, recovery, the time ceiling, announcements.
     pub fn on_tick(&mut self, now: Millis, rng: &mut impl RngCore) -> Vec<DepotOutput> {
         let mut out = Vec::new();
+        self.last_tick = self.last_tick.max(now);
         self.begin(now, rng, &mut out);
         if self.pending.is_some()
             && !self.pending_saved
@@ -660,6 +656,10 @@ impl<S: Store> Depot<S> {
                 self.pending = None;
                 self.pending_saved = false;
                 self.epoch = Some(e);
+                // Arm the idle timer now, so a quiet depot has a deadline.
+                if self.announcer.next_deadline().is_none() {
+                    let _ = self.announcer.poll(now, |_| Vec::new());
+                }
                 self.send = self.store.send_ceiling(self.slot);
                 let s = if self.store.is_full(self.slot) {
                     DepotState::Full
@@ -950,6 +950,22 @@ impl<S: Store> Depot<S> {
                 true,
                 plan.via.bytes().len(),
             ) {
+                let where_ = match plan.kind {
+                    _ if plan.via.hops() == 0 => 0,
+                    AnnounceKind::NewPrefixes => WHERE_ARRIVAL,
+                    AnnounceKind::Idle => self
+                        .area_paths
+                        .iter()
+                        .position(|a| *a == plan.via)
+                        .map_or(WHERE_ARRIVAL, |i| i as u8 + 1),
+                };
+                self.announced.push_front(AnnouncementLog {
+                    depot_time,
+                    kind: u8::from(plan.kind == AnnounceKind::NewPrefixes),
+                    where_,
+                    prefixes: plan.prefixes.len() as u8,
+                });
+                self.announced.truncate(MAX_ANNOUNCEMENTS);
                 transmit(out, Priority::Announce, plan.via, &p);
             }
         }

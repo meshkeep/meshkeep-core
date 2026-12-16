@@ -329,6 +329,16 @@ impl MemStore {
         self.reserve
     }
 
+    /// Bytes of log space: every segment.
+    pub fn capacity_bytes(&self) -> u32 {
+        self.block_count.saturating_mul(self.block_bytes)
+    }
+
+    /// Bytes in live segments.
+    pub fn live_bytes(&self) -> u32 {
+        self.live_segments().saturating_mul(self.block_bytes)
+    }
+
     /// Segments in the live log.
     pub fn live_segments(&self) -> u32 {
         self.live.len() as u32

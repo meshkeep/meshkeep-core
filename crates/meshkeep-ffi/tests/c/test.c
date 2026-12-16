@@ -172,6 +172,55 @@ static void test_depot(void) {
     memcpy(foreign, FIX_SEALED_GRP_DATA, sizeof foreign);
     foreign[3] ^= 0xff; /* the channel hash byte follows the one path hash */
     CHECK(mk_rx(c, at(now), foreign, sizeof foreign, 0, 0) == MK_RX_IGNORED);
+
+    /* The depot channel as read back: hash, depot ID (bytes 1 to 4 of the
+     * record), a held packet, no area paths, and the digest of a lone zero
+     * count byte (SHA-256 starts 6e340b9c). */
+    mk_depot_channel ch;
+    memset(&ch, 0, sizeof ch);
+    CHECK(mk_depot_channel_read(c, 0, &ch) == 1);
+    CHECK(ch.channel_hash == FIX_DEPOT_PROVISIONING[0]);
+    CHECK(memcmp(ch.depot_id, FIX_DEPOT_PROVISIONING + 1, 4) == 0);
+    CHECK(ch.held_packets == 1 && ch.area_path_count == 0);
+    CHECK(ch.store_epoch != 0);
+    static const uint8_t digest0[4] = {0x6e, 0x34, 0x0b, 0x9c};
+    CHECK(memcmp(ch.area_paths_digest, digest0, 4) == 0);
+    CHECK(mk_depot_channel_read(c, 1, &ch) == 0);
+
+    /* Sending the record again changes nothing. */
+    CHECK(mk_configure(c, at(now), MK_CFG_DEPOT_CHANNEL, FIX_DEPOT_PROVISIONING,
+                       sizeof FIX_DEPOT_PROVISIONING) == MK_OK);
+    mk_depot_channel again;
+    CHECK(mk_depot_channel_read(c, 0, &again) == 1);
+    CHECK(again.store_epoch == ch.store_epoch);
+
+    /* The announcements: channels (1), k (1), then k entries of 7 bytes. */
+    uint8_t ann[64];
+    size_t alen = 0;
+    CHECK(mk_depot_announcements_read(c, 0, ann, sizeof ann, &alen) == MK_OK);
+    CHECK(alen >= 2 && ann[0] == 1 && ann[1] >= 1);
+    CHECK(alen == 2u + 7u * ann[1]);
+    /* Newest first: new prefixes along the arrival path (0xFF), then zero-hop,
+     * one prefix each. */
+    CHECK(ann[1] == 2);
+    CHECK(ann[6] == 1 && ann[7] == 0xFF && ann[8] == 1);
+    CHECK(ann[13] == 1 && ann[14] == 0 && ann[15] == 1);
+    CHECK(mk_depot_announcements_read(c, 0, ann, 1, &alen) == MK_ERR_BUFFER);
+    CHECK(alen >= 2);
+    CHECK(mk_depot_announcements_read(c, 5, ann, sizeof ann, &alen) == MK_OK);
+    CHECK(alen == 1 && ann[0] == 1);
+
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    CHECK(mk_status_read(c, &st) == MK_OK);
+    CHECK(st.store_bytes == 64u * 4096u && st.store_used > 0);
+    CHECK(st.running_s > 0);
+
+    /* Remove by depot ID: the channel goes, and removing it again is fine. */
+    CHECK(mk_configure(c, at(now), MK_CFG_DEPOT_REMOVE, FIX_DEPOT_PROVISIONING + 1, 4) == MK_OK);
+    CHECK(mk_depot_channel_read(c, 0, &ch) == 0);
+    CHECK(mk_configure(c, at(now), MK_CFG_DEPOT_REMOVE, FIX_DEPOT_PROVISIONING + 1, 4) == MK_OK);
+    CHECK(mk_configure(c, at(now), MK_CFG_DEPOT_REMOVE, FIX_DEPOT_PROVISIONING + 1, 3) == MK_ERR_INPUT);
 }
 
 /* A companion: submit a text and take the flood to transmit. */

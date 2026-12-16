@@ -17,7 +17,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 1
+#define MK_ABI_MINOR 2
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -97,9 +97,17 @@ typedef struct mk_core mk_core;
 #define MK_CFG_INVITE 2
 
 /*
- `mk_configure` kind: remove a depot channel; one byte, the channel hash.
+ `mk_configure` kind: the member leaves a channel; one byte, the channel
+ hash. Not done by this node yet (`MK_ERR_INPUT`), and never touches depot
+ channels: use `MK_CFG_DEPOT_REMOVE`.
  */
 #define MK_CFG_REMOVE_CHANNEL 3
+
+/*
+ `mk_configure` kind: remove a depot channel by depot ID; four bytes. `MK_OK`
+ also when the depot ID is not held.
+ */
+#define MK_CFG_DEPOT_REMOVE 4
 
 /*
  `mk_poll_output` kind: write this record; answer with `mk_persist_done`.
@@ -385,7 +393,40 @@ typedef struct {
   uint32_t heap_used;
   uint32_t heap_peak;
   int32_t last_error;
+  /*
+   Depot: log space in bytes. Added in ABI 0.2.
+   */
+  uint32_t store_bytes;
+  /*
+   Depot: bytes in live segments. Added in ABI 0.2.
+   */
+  uint32_t store_used;
+  /*
+   Depot: running time in seconds at the last tick, the highest of its
+   channels. Added in ABI 0.2.
+   */
+  uint32_t running_s;
 } mk_status;
+
+/*
+ One depot channel, for provisioning (`mk_depot_channel_read`).
+ */
+typedef struct {
+  uint8_t channel_hash;
+  uint8_t depot_id[4];
+  uint16_t store_epoch;
+  uint32_t held_packets;
+  /*
+   Running time in seconds at which the oldest held packet arrived, as in
+   `mk_status.oldest_held_s`; 0 when none is held.
+   */
+  uint32_t oldest_held_s;
+  uint8_t area_path_count;
+  /*
+   SHA-256 of the area path count and paths, bytes 0 to 3.
+   */
+  uint8_t area_paths_digest[4];
+} mk_depot_channel;
 
 #ifdef __cplusplus
 extern "C" {
@@ -485,6 +526,25 @@ int32_t mk_last_tx_handle(const mk_core *c, uint32_t *handle);
  Fills a status record.
  */
 int32_t mk_status_read(const mk_core *c, mk_status *out);
+
+/*
+ Fills `out` for the depot channel at `index` in slot order. Returns 1, or
+ 0 at or past the last.
+ */
+int32_t mk_depot_channel_read(const mk_core *c, uint8_t index, mk_depot_channel *out);
+
+/*
+ Fills `out` with the body of the `DEPOT_ANNOUNCEMENTS` response for the
+ depot channel at `index` in slot order: channels (1), then, if the index
+ names a channel, k (1) and k entries of depot time (4, little-endian),
+ kind (1), where (1) and prefixes (1), newest first. `*len` is the length
+ written, or on `MK_ERR_BUFFER` the length needed.
+ */
+int32_t mk_depot_announcements_read(const mk_core *c,
+                                    uint8_t index,
+                                    uint8_t *out,
+                                    size_t cap,
+                                    size_t *len);
 
 #ifdef __cplusplus
 }  // extern "C"

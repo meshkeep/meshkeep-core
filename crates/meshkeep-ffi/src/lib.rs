@@ -30,7 +30,7 @@ use rt::{Hooks, PlatformRng, Racy};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 1;
+pub const MK_ABI_MINOR: u32 = 2;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -66,8 +66,13 @@ pub const MK_ERR_FULL: i32 = -8;
 pub const MK_CFG_DEPOT_CHANNEL: u8 = 1;
 /// `mk_configure` kind: `MESHKEEP:` invite text.
 pub const MK_CFG_INVITE: u8 = 2;
-/// `mk_configure` kind: remove a depot channel; one byte, the channel hash.
+/// `mk_configure` kind: the member leaves a channel; one byte, the channel
+/// hash. Not done by this node yet (`MK_ERR_INPUT`), and never touches depot
+/// channels: use `MK_CFG_DEPOT_REMOVE`.
 pub const MK_CFG_REMOVE_CHANNEL: u8 = 3;
+/// `mk_configure` kind: remove a depot channel by depot ID; four bytes. `MK_OK`
+/// also when the depot ID is not held.
+pub const MK_CFG_DEPOT_REMOVE: u8 = 4;
 
 /// `mk_poll_output` kind: write this record; answer with `mk_persist_done`.
 pub const MK_OUT_PERSIST: u8 = 1;
@@ -95,8 +100,8 @@ pub const MK_CAP_MEMBER_SYNC: u64 = 2;
 /// Capability: the radio runs the depot role.
 pub const MK_CAP_DEPOT: u64 = 4;
 
-/// Record class of a depot channel's epoch record; the id is the channel
-/// hash, then zeros. Classes 1 to 3 are the member's.
+/// Record class of a depot channel's epoch record; the id is the depot ID,
+/// then zeros. Classes 1 to 3 are the member's.
 pub(crate) const CLASS_DEPOT: u8 = 4;
 
 /// The format byte of the hand-written command and event encoding. It is
@@ -248,6 +253,29 @@ pub struct mk_status {
     pub heap_used: u32,
     pub heap_peak: u32,
     pub last_error: i32,
+    /// Depot: log space in bytes. Added in ABI 0.2.
+    pub store_bytes: u32,
+    /// Depot: bytes in live segments. Added in ABI 0.2.
+    pub store_used: u32,
+    /// Depot: running time in seconds at the last tick, the highest of its
+    /// channels. Added in ABI 0.2.
+    pub running_s: u32,
+}
+
+/// One depot channel, for provisioning (`mk_depot_channel_read`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct mk_depot_channel {
+    pub channel_hash: u8,
+    pub depot_id: [u8; 4],
+    pub store_epoch: u16,
+    pub held_packets: u32,
+    /// Running time in seconds at which the oldest held packet arrived, as in
+    /// `mk_status.oldest_held_s`; 0 when none is held.
+    pub oldest_held_s: u32,
+    pub area_path_count: u8,
+    /// SHA-256 of the area path count and paths, bytes 0 to 3.
+    pub area_paths_digest: [u8; 4],
 }
 
 /// The node, opaque to C.
@@ -644,6 +672,9 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
             heap_used: used as u32,
             heap_peak: peak as u32,
             last_error: node.counters.last_error,
+            store_bytes: d.store_bytes,
+            store_used: d.store_used,
+            running_s: d.running_s,
         };
         // SAFETY: non-null; only the caller's `size` bytes are written.
         unsafe {
@@ -662,6 +693,76 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
         Ok(())
     });
     done("mk_status_read", r)
+}
+
+/// Fills `out` for the depot channel at `index` in slot order. Returns 1, or
+/// 0 at or past the last.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_depot_channel_read(
+    c: *const mk_core,
+    index: u8,
+    out: *mut mk_depot_channel,
+) -> i32 {
+    with_core(c, |core| {
+        if out.is_null() {
+            return Err(MK_ERR_ARG);
+        }
+        let Some(i) = core.node.depot_channel(index) else {
+            return Ok(0);
+        };
+        // SAFETY: non-null; one whole struct is written.
+        unsafe {
+            out.write(mk_depot_channel {
+                channel_hash: i.hash,
+                depot_id: i.id,
+                store_epoch: i.epoch,
+                held_packets: i.held,
+                oldest_held_s: i.oldest_s,
+                area_path_count: i.path_count,
+                area_paths_digest: i.digest,
+            })
+        };
+        Ok(1)
+    })
+    .unwrap_or_else(|e| e)
+}
+
+/// Fills `out` with the body of the `DEPOT_ANNOUNCEMENTS` response for the
+/// depot channel at `index` in slot order: channels (1), then, if the index
+/// names a channel, k (1) and k entries of depot time (4, little-endian),
+/// kind (1), where (1) and prefixes (1), newest first. `*len` is the length
+/// written, or on `MK_ERR_BUFFER` the length needed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_depot_announcements_read(
+    c: *const mk_core,
+    index: u8,
+    out: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> i32 {
+    let r = with_core(c, |core| {
+        if len.is_null() || (out.is_null() && cap > 0) {
+            return Err(MK_ERR_ARG);
+        }
+        let mut body = alloc::vec::Vec::new();
+        body.push(core.node.depot_count());
+        if let Some(log) = core.node.depot_announcements(index) {
+            body.push(log.len() as u8);
+            for a in &log {
+                body.extend_from_slice(&a.depot_time.to_le_bytes());
+                body.extend_from_slice(&[a.kind, a.where_, a.prefixes]);
+            }
+        }
+        // SAFETY: `len` is non-null.
+        unsafe { *len = body.len() };
+        if body.len() > cap {
+            return Err(MK_ERR_BUFFER);
+        }
+        // SAFETY: `cap` bytes are writable and the body fits.
+        unsafe { put(out, &body) };
+        Ok(())
+    });
+    done("mk_depot_announcements_read", r)
 }
 
 #[cfg(test)]

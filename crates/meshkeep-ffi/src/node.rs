@@ -12,21 +12,24 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use meshkeep_core::depot::record::paths_digest;
 use meshkeep_core::depot::store::{MAX_CHANNELS, MemStore, Store, StoreError};
-use meshkeep_core::depot::{Depot, DepotOutput, DepotPersist, DepotState, Priority, Provisioning};
+use meshkeep_core::depot::{
+    AnnouncementLog, Depot, DepotOutput, DepotPersist, DepotState, Priority, Provisioning,
+};
 use meshkeep_core::raw::PT_GRP_DATA;
 use meshkeep_core::{
-    ChannelSecret, Error, Invite, Member, MemberConfig, MemberKeys, MemberOutput, MemberTerms, Now,
-    RawPacket, RecordKey,
+    ChannelSecret, DepotId, Error, Invite, Member, MemberConfig, MemberKeys, MemberOutput,
+    MemberTerms, Now, RawPacket, RecordKey,
 };
 use rand_core::RngCore;
 
 use crate::codec::{self, Command};
 use crate::store::Shared;
 use crate::{
-    CLASS_DEPOT, MK_CFG_DEPOT_CHANNEL, MK_CFG_INVITE, MK_CFG_REMOVE_CHANNEL, MK_ERR_ARG,
-    MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT, MK_ERR_STATE, MK_ERR_STORAGE, MK_ERR_VERSION,
-    MK_OUT_EVENT, MK_OUT_PERSIST, MK_TX_MEMBER as TX_MEMBER,
+    CLASS_DEPOT, MK_CFG_DEPOT_CHANNEL, MK_CFG_DEPOT_REMOVE, MK_CFG_INVITE, MK_CFG_REMOVE_CHANNEL,
+    MK_ERR_ARG, MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT, MK_ERR_STATE, MK_ERR_STORAGE,
+    MK_ERR_VERSION, MK_OUT_EVENT, MK_OUT_PERSIST, MK_TX_MEMBER as TX_MEMBER,
 };
 
 /// Map a core error to the ABI code. Variants a newer core adds are input
@@ -60,13 +63,13 @@ pub struct Tx {
     pub class: u8,
     pub handle: Option<u32>,
     /// The depot channel it came from.
-    pub from: Option<u8>,
+    pub from: Option<DepotId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Src {
     Member,
-    Depot(u8),
+    Depot(DepotId),
     /// A record delete: nothing to answer.
     None,
 }
@@ -77,6 +80,7 @@ struct Held {
 }
 
 struct Chan {
+    id: DepotId,
     hash: u8,
     depot: Depot<Shared>,
 }
@@ -102,11 +106,11 @@ pub struct Node<R: RngCore> {
     member_secret: Option<ChannelSecret>,
     member_hash: Option<u8>,
     member_records: Vec<(RecordKey, Vec<u8>)>,
-    depot_records: Vec<(u8, DepotPersist)>,
+    depot_records: Vec<(DepotId, DepotPersist)>,
     log: Option<Rc<RefCell<MemStore>>>,
     chans: Vec<Chan>,
     out: VecDeque<Held>,
-    tx: VecDeque<(Priority, heapless::Vec<u8, 256>, u8)>,
+    tx: VecDeque<(Priority, heapless::Vec<u8, 256>, DepotId)>,
     held_out: Option<Held>,
     held_tx: Option<Tx>,
     inflight: Option<Src>,
@@ -173,9 +177,9 @@ impl<R: RngCore> Node<R> {
             }
             CLASS_DEPOT => {
                 let p = DepotPersist::from_bytes(value).map_err(|e| self.fail(code(&e)))?;
-                let hash = key.id[0];
-                self.depot_records.retain(|(h, _)| *h != hash);
-                self.depot_records.push((hash, p));
+                let id = DepotId([key.id[0], key.id[1], key.id[2], key.id[3]]);
+                self.depot_records.retain(|(d, _)| *d != id);
+                self.depot_records.push((id, p));
                 Ok(())
             }
             _ => Err(self.fail(MK_ERR_INPUT)),
@@ -195,7 +199,7 @@ impl<R: RngCore> Node<R> {
         }
         self.started = Some(now);
         for i in 0..self.chans.len() {
-            let h = self.chans[i].hash;
+            let h = self.chans[i].id;
             let outs = self.chans[i].depot.on_tick(now.mono, &mut self.rng);
             self.absorb(h, outs);
         }
@@ -206,8 +210,11 @@ impl<R: RngCore> Node<R> {
         let r = match kind {
             MK_CFG_DEPOT_CHANNEL => self.add_depot(now, bytes),
             MK_CFG_INVITE => self.set_invite(now, bytes),
-            MK_CFG_REMOVE_CHANNEL => match bytes {
-                [h] => self.remove_depot(*h),
+            // The member's leave, which this node does not do yet. It never
+            // touches depot channels: those go by kind 4 only.
+            MK_CFG_REMOVE_CHANNEL => Err(MK_ERR_INPUT),
+            MK_CFG_DEPOT_REMOVE => match bytes {
+                [a, b, c, d] => self.remove_depot(DepotId([*a, *b, *c, *d])),
                 _ => Err(MK_ERR_INPUT),
             },
             _ => Err(MK_ERR_INPUT),
@@ -283,17 +290,34 @@ impl<R: RngCore> Node<R> {
         Ok(l)
     }
 
+    /// Depot provisioning rules, keyed by depot ID (wire format section 8,
+    /// "Depot ID").
     fn add_depot(&mut self, now: Now, bytes: &[u8]) -> Result<(), i32> {
         let prov = Provisioning::from_bytes(bytes).map_err(|e| code(&e))?;
-        let hash = prov.keys.channel_hash;
-        if self.chans.iter().any(|c| c.hash == hash) {
-            return Err(MK_ERR_STATE);
+        let id = prov.keys.depot_id;
+        if let Some(c) = self.chans.iter_mut().find(|c| c.id == id) {
+            // Held D: the same channel replaces its area paths, anything
+            // else is refused.
+            if !prov.same_keys(c.depot.keys()) {
+                return Err(MK_ERR_INPUT);
+            }
+            c.depot.set_area_paths(prov.area_paths);
+            return Ok(());
+        }
+        // One channel is never held twice, under another D.
+        if self
+            .chans
+            .iter()
+            .any(|c| c.hash == prov.keys.channel_hash && c.depot.keys().depot == prov.keys.depot)
+        {
+            return Err(MK_ERR_INPUT);
         }
         if self.chans.len() >= MAX_CHANNELS {
             return Err(MK_ERR_FULL);
         }
+        let hash = prov.keys.channel_hash;
         let store = Shared(self.log()?);
-        let depot = match self.depot_records.iter().position(|(h, _)| *h == hash) {
+        let depot = match self.depot_records.iter().position(|(d, _)| *d == id) {
             Some(i) => {
                 let (_, p) = self.depot_records.swap_remove(i);
                 Depot::new(prov.keys, prov.area_paths, store, Some(p))
@@ -308,21 +332,27 @@ impl<R: RngCore> Node<R> {
                 Depot::with_slot(prov.keys, prov.area_paths, store, slot)
             }
         };
-        self.chans.push(Chan { hash, depot });
+        self.chans.push(Chan { id, hash, depot });
         if self.started.is_some() {
             let i = self.chans.len() - 1;
             let outs = self.chans[i].depot.on_tick(now.mono, &mut self.rng);
-            self.absorb(hash, outs);
+            self.absorb(id, outs);
         }
         Ok(())
     }
 
-    fn remove_depot(&mut self, hash: u8) -> Result<(), i32> {
-        let i = self
-            .chans
-            .iter()
-            .position(|c| c.hash == hash)
-            .ok_or(MK_ERR_INPUT)?;
+    /// Deletes the depot channel `id`: its record and keys, and its packets
+    /// stop being served. Also `Ok` when it is not held.
+    fn remove_depot(&mut self, id: DepotId) -> Result<(), i32> {
+        let stale = self.depot_records.len();
+        self.depot_records.retain(|(d, _)| *d != id);
+        let had_record = self.depot_records.len() != stale;
+        let Some(i) = self.chans.iter().position(|c| c.id == id) else {
+            if had_record {
+                self.push_record_delete(id);
+            }
+            return Ok(());
+        };
         // Remove from the log first: on failure the channel stays, so the
         // node and the log agree.
         let slot = self.chans[i].depot.slot();
@@ -331,28 +361,30 @@ impl<R: RngCore> Node<R> {
             st.remove_channel(slot).map_err(store_code)?;
         }
         self.chans.remove(i);
-        self.out.retain(|h| h.src != Src::Depot(hash));
-        self.tx.retain(|(_, _, from)| *from != hash);
-        if self.held_tx.as_ref().is_some_and(|t| t.from == Some(hash)) {
+        self.out.retain(|h| h.src != Src::Depot(id));
+        self.tx.retain(|(_, _, from)| *from != id);
+        if self.held_tx.as_ref().is_some_and(|t| t.from == Some(id)) {
             self.held_tx = None;
         }
-        if matches!(self.held_out, Some(Held { src: Src::Depot(h), .. }) if h == hash) {
+        if matches!(self.held_out, Some(Held { src: Src::Depot(h), .. }) if h == id) {
             self.held_out = None;
         }
-        if self.inflight == Some(Src::Depot(hash)) {
+        if self.inflight == Some(Src::Depot(id)) {
             self.inflight = None;
         }
-        let mut id = [0u8; 16];
-        id[0] = hash;
+        self.push_record_delete(id);
+        Ok(())
+    }
+
+    fn push_record_delete(&mut self, id: DepotId) {
         self.out.push_back(Held {
             out: Output {
                 kind: MK_OUT_PERSIST,
-                key: key_bytes(CLASS_DEPOT, &id),
+                key: depot_key(id),
                 value: Vec::new(),
             },
             src: Src::None,
         });
-        Ok(())
     }
 
     pub fn command(&mut self, now: Now, cmd: &[u8]) -> Result<(), i32> {
@@ -404,9 +436,10 @@ impl<R: RngCore> Node<R> {
             taken |= decoded && (acted || hash_in.is_some() && hash_in == self.member_hash);
         }
         for i in 0..self.chans.len() {
-            let h = self.chans[i].hash;
+            let h = self.chans[i].id;
+            let hash = self.chans[i].hash;
             let outs = self.chans[i].depot.on_raw(now.mono, &pkt, &mut self.rng);
-            taken |= !outs.is_empty() || hash_in == Some(h);
+            taken |= !outs.is_empty() || hash_in == Some(hash);
             self.absorb(h, outs);
         }
         if taken {
@@ -425,7 +458,7 @@ impl<R: RngCore> Node<R> {
             m.tick(now, &mut self.rng);
         }
         for i in 0..self.chans.len() {
-            let h = self.chans[i].hash;
+            let h = self.chans[i].id;
             let outs = self.chans[i].depot.on_tick(now.mono, &mut self.rng);
             self.absorb(h, outs);
         }
@@ -446,7 +479,7 @@ impl<R: RngCore> Node<R> {
         d
     }
 
-    fn absorb(&mut self, hash: u8, outs: Vec<DepotOutput>) {
+    fn absorb(&mut self, id: DepotId, outs: Vec<DepotOutput>) {
         for o in outs {
             match o {
                 DepotOutput::Transmit { priority, raw } => {
@@ -456,26 +489,25 @@ impl<R: RngCore> Node<R> {
                         .iter()
                         .position(|(p, _, _)| *p > priority)
                         .unwrap_or(self.tx.len());
-                    self.tx.insert(at, (priority, raw, hash));
+                    self.tx.insert(at, (priority, raw, id));
                 }
                 DepotOutput::Omitted { .. } => {}
                 DepotOutput::Persist => {
-                    let Some(c) = self.chans.iter().find(|c| c.hash == hash) else {
+                    let Some(c) = self.chans.iter().find(|c| c.id == id) else {
                         continue;
                     };
                     let Some(p) = c.depot.persist() else { continue };
-                    let mut id = [0u8; 16];
-                    id[0] = hash;
                     self.out.push_back(Held {
                         out: Output {
                             kind: MK_OUT_PERSIST,
-                            key: key_bytes(CLASS_DEPOT, &id),
+                            key: depot_key(id),
                             value: p.to_bytes().to_vec(),
                         },
-                        src: Src::Depot(hash),
+                        src: Src::Depot(id),
                     });
                 }
                 DepotOutput::StateChanged(s) => {
+                    let hash = self.chans.iter().find(|c| c.id == id).map_or(0, |c| c.hash);
                     self.out.push_back(Held {
                         out: Output {
                             kind: MK_OUT_EVENT,
@@ -556,7 +588,7 @@ impl<R: RngCore> Node<R> {
                 }
             }
             Src::Depot(h) => {
-                if let Some(i) = self.chans.iter().position(|c| c.hash == h) {
+                if let Some(i) = self.chans.iter().position(|c| c.id == h) {
                     let outs = self.chans[i]
                         .depot
                         .persist_done(now.mono, ok, &mut self.rng);
@@ -628,6 +660,40 @@ impl<R: RngCore> Node<R> {
         self.member.as_ref().map(Member::status)
     }
 
+    /// Depot channels in slot order.
+    fn by_slot(&self) -> Vec<&Chan> {
+        let mut v: Vec<&Chan> = self.chans.iter().collect();
+        v.sort_by_key(|c| c.depot.slot());
+        v
+    }
+
+    /// The depot channel at `index` in slot order.
+    pub fn depot_channel(&self, index: u8) -> Option<ChannelInfo> {
+        let c = *self.by_slot().get(usize::from(index))?;
+        let slot = c.depot.slot();
+        let st = c.depot.store();
+        Some(ChannelInfo {
+            hash: c.hash,
+            id: c.id.0,
+            epoch: c.depot.epoch().map_or(0, |e| e.0),
+            held: st.held(slot),
+            oldest_s: st.oldest_arrival(slot).map_or(0, |t| (t / 1000) as u32),
+            path_count: c.depot.area_paths().len() as u8,
+            digest: paths_digest(c.depot.area_paths()),
+        })
+    }
+
+    /// The last announcements of the channel at `index` in slot order,
+    /// newest first.
+    pub fn depot_announcements(&self, index: u8) -> Option<Vec<AnnouncementLog>> {
+        let c = *self.by_slot().get(usize::from(index))?;
+        Some(c.depot.announcements().copied().collect())
+    }
+
+    pub fn depot_count(&self) -> u8 {
+        self.chans.len() as u8
+    }
+
     pub fn depot_summary(&self) -> DepotSummary {
         let mut s = DepotSummary::default();
         for c in &self.chans {
@@ -651,6 +717,17 @@ impl<R: RngCore> Node<R> {
                 DepotState::Stuck => 2,
             });
         }
+        if let Some(l) = &self.log {
+            let l = l.borrow();
+            s.store_bytes = l.capacity_bytes();
+            s.store_used = l.live_bytes();
+        }
+        s.running_s = self
+            .chans
+            .iter()
+            .map(|c| c.depot.running_secs())
+            .max()
+            .unwrap_or(0);
         s.pending = self.tx.len() as u32 + u32::from(self.held_tx.is_some());
         s.outputs = self.out.len() as u32 + u32::from(self.held_out.is_some());
         s
@@ -665,6 +742,28 @@ pub struct DepotSummary {
     pub state: u8,
     pub pending: u32,
     pub outputs: u32,
+    pub store_bytes: u32,
+    pub store_used: u32,
+    pub running_s: u32,
+}
+
+/// One depot channel as `mk_depot_channel` reports it.
+pub struct ChannelInfo {
+    pub hash: u8,
+    pub id: [u8; 4],
+    pub epoch: u16,
+    pub held: u32,
+    pub oldest_s: u32,
+    pub path_count: u8,
+    pub digest: [u8; 4],
+}
+
+/// A depot channel's record key: the class and the depot ID, then zeros.
+fn depot_key(id: DepotId) -> [u8; 17] {
+    let mut k = [0u8; 17];
+    k[0] = CLASS_DEPOT;
+    k[1..5].copy_from_slice(&id.0);
+    k
 }
 
 fn key_bytes(class: u8, id: &[u8; 16]) -> [u8; 17] {

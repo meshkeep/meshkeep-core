@@ -11,7 +11,7 @@ use super::store::{Dropped, Fault, MemStore, Raised, Recovery, START_SKIP_S, Sto
 use super::*;
 use crate::identity::canonicalize;
 use crate::invite::{Invite, InviteUpdate};
-use crate::keys::{ChannelSecret, MemberKeys};
+use crate::keys::{ChannelSecret, LinkKeys, MemberKeys};
 use crate::link::{open_replay, peek};
 use crate::types::PacketHash;
 
@@ -1720,4 +1720,83 @@ fn without_raptorq_a_push_gets_a_code_0_status_and_a_need_nothing() {
         &reply,
     );
     assert!(txs(&d.on_raw(now, &need, &mut rng)).is_empty());
+}
+
+// ----- announcement log and area path replacement -----
+
+#[test]
+fn announcement_log_keeps_the_newest_eight_first() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0);
+    d.on_tick(0, &mut rng);
+    d.persist_done(0, true, &mut rng);
+    // Idle announcements: each is zero-hop plus area path 1.
+    advance(&mut d, &mut rng, S, 3 * HOUR);
+    let log: Vec<AnnouncementLog> = d.announcements().copied().collect();
+    assert_eq!(log.len(), MAX_ANNOUNCEMENTS);
+    assert!(log.windows(2).all(|w| w[0].depot_time >= w[1].depot_time));
+    // Newest first: the last one sent is area path 1, before it zero-hop.
+    assert_eq!((log[0].kind, log[0].where_), (0, 1));
+    assert_eq!((log[1].kind, log[1].where_), (0, 0));
+    assert_eq!(log[0].depot_time, log[1].depot_time);
+    assert!(log[0].depot_time > log[2].depot_time);
+}
+
+#[test]
+fn a_hold_announcement_is_logged_as_new_prefixes_by_arrival_path() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let arrival = path(&[0xa1, 0xa2, 0xb1, 0xb2]);
+    d.on_raw(5 * S, &grp(1, &arrival), &mut rng);
+    d.on_tick(25 * S, &mut rng);
+    let log: Vec<AnnouncementLog> = d.announcements().copied().collect();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        (log[0].kind, log[0].where_, log[0].prefixes),
+        (1, WHERE_ARRIVAL, 1)
+    );
+    assert_eq!((log[1].kind, log[1].where_, log[1].prefixes), (1, 0, 1));
+}
+
+#[test]
+fn replacing_area_paths_keeps_epoch_and_store() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    d.on_raw(S, &grp(1, &Path::empty(2)), &mut rng);
+    let epoch = d.epoch();
+    d.set_area_paths(vec![path(&[0xc1, 0xc2])]);
+    assert_eq!(d.area_paths(), &[path(&[0xc1, 0xc2])]);
+    assert_eq!(d.epoch(), epoch);
+    assert_eq!(d.store().held(0), 1);
+}
+
+#[test]
+fn a_new_epoch_arms_the_idle_deadline_at_once() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    d.on_tick(0, &mut rng);
+    d.persist_done(0, true, &mut rng);
+    assert!(d.epoch().is_some());
+    assert!(d.next_deadline().is_some());
+}
+
+#[test]
+fn the_announcement_log_holds_the_running_time_that_was_sent() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0);
+    d.on_tick(0, &mut rng);
+    d.persist_done(0, true, &mut rng);
+    let out = advance(&mut d, &mut rng, S, 31 * MIN);
+    let sent: Vec<u32> = txs(&out)
+        .iter()
+        .map(|(_, raw)| open_announce(raw).1.depot_time)
+        .collect();
+    assert!(!sent.is_empty());
+    let logged: Vec<u32> = d.announcements().map(|a| a.depot_time).collect();
+    let mut newest_first = sent.clone();
+    newest_first.reverse();
+    assert_eq!(logged, newest_first);
+    assert!(logged[0] >= START_SKIP_S);
+    // The last tick was a minute after the announcement.
+    assert_eq!(d.running_secs(), logged[0] + 60);
 }
