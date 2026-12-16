@@ -19,7 +19,7 @@
 //! - code 2 statuses are one per path per 10 minutes and at most
 //!   `OVER_LIMIT_PER_HOUR` an hour across all paths, so many fresh reply paths
 //!   cannot draw an unbounded number of them. The spec fixes no hourly figure;
-//!   6 matches the stale allowance.
+//!   20 is one per station of the largest net.
 //!
 //! Counts use rolling windows of 10 second buckets, one bucket wider than the
 //! window, so a packet is never released early: the limit applies for at
@@ -54,7 +54,7 @@ pub const MAX_PER_HOUR: u16 = 120;
 /// Stale statuses per hour across all paths.
 pub const STALE_PER_HOUR: u16 = 6;
 /// Code 2 (over limit) statuses per hour across all paths.
-pub const OVER_LIMIT_PER_HOUR: u16 = 6;
+pub const OVER_LIMIT_PER_HOUR: u16 = 20;
 /// Most reply paths tracked at once.
 pub const MAX_TRACKED_PATHS: usize = 64;
 
@@ -674,21 +674,21 @@ mod tests {
     #[test]
     fn over_limit_statuses_are_capped_per_hour_across_paths() {
         let mut l = ReplyLimits::new();
-        // Spend the hour's reply room on one path.
+        // Spend the hour's reply room across 8 paths.
         for n in 0..8u8 {
             assert_eq!(l.grant(0, &path(n), 15), Grant::Send(15));
         }
         let mut told = 0;
-        for n in 10..40u8 {
+        for n in 10..60u8 {
             if l.grant(MIN, &path(n), 1) == Grant::OverLimitStatus {
                 told += 1;
             }
         }
         assert_eq!(told, OVER_LIMIT_PER_HOUR);
         // A path not yet told stays silent while the cap holds.
-        assert_eq!(l.grant(30 * MIN, &path(50), 1), Grant::Silent);
+        assert_eq!(l.grant(30 * MIN, &path(70), 1), Grant::Silent);
         // The statuses age out after an hour, and the reply room with them.
-        assert_eq!(l.grant(HOUR + 20_000, &path(51), 1), Grant::Send(1));
+        assert_eq!(l.grant(HOUR + 20_000, &path(71), 1), Grant::Send(1));
     }
 
     #[test]

@@ -976,9 +976,13 @@ fn replay_cache_does_not_carry_across_an_epoch_change() {
     let epoch = d.epoch().unwrap();
     assert_ne!(epoch, old);
 
-    // The same tag in the new epoch is a new request, not a replay.
-    let r = request(7, stamp(2 * MIN), epoch, list, &path(&[1, 2]));
+    // The old-epoch request is not answered after the change: code 1 only.
     let t = txs(&d.on_raw(2 * MIN, &r, &mut rng));
+    assert_eq!(open_status(&t[0].1).1.code, StatusCode::Stale);
+
+    // The same tag in the new epoch is a new request, not a replay.
+    let r2 = request(7, stamp(2 * MIN), epoch, list, &path(&[1, 2]));
+    let t = txs(&d.on_raw(2 * MIN, &r2, &mut rng));
     assert_eq!(kind(&t[0].1), LinkKind::List);
 }
 
