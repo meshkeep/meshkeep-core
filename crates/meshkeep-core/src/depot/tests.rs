@@ -1337,7 +1337,8 @@ fn provisioning_bytes_and_revocation_by_invite_version() {
     // After the event the organiser removes the channel; a replacement
     // depot ID provisioned into the slot gets a new epoch, and requests
     // sealed for the old depot are ignored.
-    let store = d.remove().unwrap();
+    d.remove().unwrap();
+    let (store, _) = d.into_parts();
     assert_eq!(store.epoch(0), None);
     let new_id = DepotId([0x55; 4]);
     let mut d = Depot::with_slot(
@@ -1527,4 +1528,128 @@ fn a_get_never_makes_more_than_17_packets() {
     let t = txs(&d.on_raw(10 * S, &r, &mut rng));
     assert_eq!(t.len(), 16);
     assert!(t.iter().all(|(p, _)| *p == Priority::Replay));
+}
+
+// ----- follow-ups from the depot machine review (spec #135) -----
+
+/// A packet with a 2-byte record number, so tests can store hundreds.
+fn grp_n(i: u16, arrival: &Path) -> RawPacket {
+    let mut record = [0u8; 20];
+    record[..2].copy_from_slice(&i.to_le_bytes());
+    let payload = channel::seal(&member(), &record).unwrap();
+    RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: arrival.clone(),
+        payload,
+    }
+}
+
+#[test]
+fn evicted_prefixes_are_not_announced() {
+    let mut rng = rng();
+    // Five blocks: the log turns over many times inside one HOLD.
+    let mut d = running(MemStore::new(5, 4096).unwrap(), &mut rng);
+    for i in 0..400u16 {
+        d.on_raw(S + Millis::from(i), &grp_n(i, &Path::empty(2)), &mut rng);
+    }
+    assert!(d.store().is_full(0));
+    assert!(d.store().held(0) < 400);
+    let got = announcements_over(&mut d, &mut rng, S + 400);
+    let announced: Vec<Prefix> = got.into_iter().flat_map(|(_, p)| p).collect();
+    assert!(!announced.is_empty());
+    let mut buf = [0u8; 184];
+    for p in &announced {
+        assert!(
+            d.store_mut()
+                .get_by_prefix(0, p, &mut buf)
+                .unwrap()
+                .is_some(),
+            "announced a prefix the store no longer holds"
+        );
+    }
+}
+
+#[test]
+fn an_announcement_round_is_not_lost_to_a_failed_counter_raise() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let raw = grp(1, &path(&[0x01, 0x01]));
+    d.on_raw(S, &raw, &mut rng);
+    let prefix = hash_of(&raw).prefix();
+    // One counter value left under the ceiling, and the raise that HOLD
+    // needs fails: the store goes STUCK and recovers 10 minutes later.
+    let ceiling = d.store_mut().raise_send_ceiling(0).unwrap();
+    d.send = ceiling - 1;
+    d.store_mut().fail_next_writes(2);
+    // Up to the first idle announcement, which lists it again.
+    let carrying: Vec<Vec<u8>> = txs(&advance(&mut d, &mut rng, S, 25 * MIN))
+        .into_iter()
+        .map(|(_, raw)| (raw.path.bytes().to_vec(), open_announce(&raw).1))
+        .filter(|(_, a)| a.prefixes.contains(&prefix))
+        .map(|(via, _)| via)
+        .collect();
+    assert_eq!(d.state(), DepotState::Running);
+    // Both rounds, each zero-hop and along the arrival path.
+    let zero: Vec<u8> = vec![];
+    let back = vec![0x01, 0x01];
+    assert_eq!(carrying, vec![zero.clone(), back.clone(), zero, back]);
+}
+
+#[test]
+fn a_record_replaced_during_its_write_is_written_again_before_use() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    assert_eq!(d.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
+    let first = d.persist().unwrap().epoch;
+    // A second new epoch while the first record's write is unanswered (a
+    // new log found during the write): no second write is offered.
+    let mut out = Vec::new();
+    d.new_epoch(&mut rng, &mut out);
+    assert!(out.is_empty());
+    let second = d.persist().unwrap();
+    assert_ne!(second.epoch, first);
+    assert!(second.earlier.contains(&first));
+    // The write in flight held the first epoch: it is not used, and the
+    // current record is written next.
+    assert_eq!(
+        d.persist_done(S, true, &mut rng),
+        vec![DepotOutput::Persist]
+    );
+    assert_eq!(d.epoch(), None);
+    assert!(d.persist_done(2 * S, true, &mut rng).is_empty());
+    assert_eq!(d.epoch(), Some(second.epoch));
+}
+
+#[test]
+fn a_replaced_record_whose_write_failed_is_retried() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    d.on_tick(0, &mut rng);
+    let mut out = Vec::new();
+    d.new_epoch(&mut rng, &mut out);
+    let second = d.persist().unwrap().epoch;
+    assert!(d.persist_done(S, false, &mut rng).is_empty());
+    assert_eq!(d.next_deadline(), Some(2 * S));
+    assert_eq!(d.on_tick(2 * S, &mut rng), vec![DepotOutput::Persist]);
+    d.persist_done(2 * S, true, &mut rng);
+    assert_eq!(d.epoch(), Some(second));
+}
+
+#[test]
+fn a_failed_remove_keeps_the_store_and_can_be_retried() {
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    d.on_raw(S, &grp(1, &Path::empty(2)), &mut rng);
+    // A failed write leaves the store faulted until recovery.
+    d.store_mut().set_fail_writes(true);
+    assert!(d.store_mut().raise_ceilings(true, None).is_err());
+    d.store_mut().set_fail_writes(false);
+    assert!(d.remove().is_err());
+    // Nothing lost: the depot still holds its store and the channel.
+    assert!(d.store().epoch(0).is_some());
+    assert_eq!(d.store_mut().recover().unwrap(), Recovery::Intact);
+    d.remove().unwrap();
+    let (store, _) = d.into_parts();
+    assert_eq!(store.epoch(0), None);
 }

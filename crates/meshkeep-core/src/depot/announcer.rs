@@ -67,6 +67,8 @@ pub struct AnnouncePlan {
 #[derive(Clone, Debug)]
 struct Queued {
     prefix: Prefix,
+    /// The packet's arrival index in the store.
+    index: u32,
     seq: u64,
     /// The area the packet arrived along (arrival path reversed); none if zero-hop.
     area: Option<Path>,
@@ -128,9 +130,9 @@ impl Announcer {
     }
 
     /// A packet was heard as `GRP_DATA` and is durable: queue its prefix, with
-    /// its arrival path reversed for the HOLD announcements. Never call this for
-    /// a packet obtained by depot sync.
-    pub fn on_stored(&mut self, now: Millis, prefix: Prefix, arrival_path: &Path) {
+    /// its arrival index and its arrival path reversed for the HOLD
+    /// announcements. Never call this for a packet obtained by depot sync.
+    pub fn on_stored(&mut self, now: Millis, prefix: Prefix, index: u32, arrival_path: &Path) {
         self.arm_idle(now);
         if self.queue.iter().any(|q| q.prefix == prefix) {
             return;
@@ -152,6 +154,7 @@ impl Announcer {
         self.seq = self.seq.wrapping_add(1);
         self.queue.push(Queued {
             prefix,
+            index,
             seq: self.seq,
             area,
             round: 0,
@@ -159,6 +162,16 @@ impl Announcer {
         });
         if self.hold_deadline.is_none() {
             self.hold_deadline = Some(now.saturating_add(self.timers.hold));
+        }
+    }
+
+    /// The store no longer holds packets with an arrival index below
+    /// `oldest` (eviction drops a channel's oldest first): stop announcing
+    /// them.
+    pub fn forget_before(&mut self, oldest: u32) {
+        self.queue.retain(|q| q.index >= oldest);
+        if !self.queue.iter().any(|q| q.round == 0) {
+            self.hold_deadline = None;
         }
     }
 
@@ -318,7 +331,7 @@ mod tests {
     #[test]
     fn announced_twice_never_three_times() {
         let mut a = ann(vec![]);
-        a.on_stored(0, p(1), &path(&[1, 2]));
+        a.on_stored(0, p(1), 1, &path(&[1, 2]));
         assert!(a.poll(19_999, none).is_empty());
         assert_eq!(a.next_deadline(), Some(20_000));
         let first = a.poll(20_000, none);
@@ -339,7 +352,7 @@ mod tests {
     #[test]
     fn every_plan_carries_the_depot_time_in_seconds() {
         let mut a = ann(vec![]);
-        a.on_stored(7_200_000, p(1), &path(&[1, 2]));
+        a.on_stored(7_200_000, p(1), 1, &path(&[1, 2]));
         let plans = a.poll(7_220_999, none);
         assert_eq!(plans.len(), 2);
         assert!(plans.iter().all(|x| x.depot_time == 7_220));
@@ -352,9 +365,9 @@ mod tests {
     #[test]
     fn shared_chain_merged_and_order_kept() {
         let mut a = ann(vec![]);
-        a.on_stored(0, p(1), &path(&[1, 2, 3]));
-        a.on_stored(5_000, p(2), &path(&[2, 3]));
-        a.on_stored(6_000, p(3), &path(&[1, 2, 3]));
+        a.on_stored(0, p(1), 1, &path(&[1, 2, 3]));
+        a.on_stored(5_000, p(2), 1, &path(&[2, 3]));
+        a.on_stored(6_000, p(3), 1, &path(&[1, 2, 3]));
         // Reversed: [3,2,1], [3,2], [3,2,1]: the shorter is covered.
         let plans = a.poll(20_000, none);
         assert_eq!(vias(&plans), vec![vec![], vec![3, 2, 1]]);
@@ -365,7 +378,7 @@ mod tests {
     fn at_most_sixteen_per_announcement() {
         let mut a = ann(vec![]);
         for i in 0..20 {
-            a.on_stored(0, p(i), &Path::empty(1));
+            a.on_stored(0, p(i), 1, &Path::empty(1));
         }
         let first = a.poll(20_000, none);
         assert_eq!(first.len(), 1);
@@ -390,7 +403,7 @@ mod tests {
     #[test]
     fn idle_uses_provisioned_paths_only() {
         let mut a = ann(vec![path(&[7])]);
-        a.on_stored(0, p(1), &path(&[1, 2]));
+        a.on_stored(0, p(1), 1, &path(&[1, 2]));
         a.poll(20_000, none);
         a.poll(80_000, none);
         let plans = a.poll(80_000 + 1_800_000, none);
@@ -400,7 +413,7 @@ mod tests {
     #[test]
     fn hold_goes_along_arrival_path_and_idle_does_not() {
         let mut a = ann(vec![path(&[7])]);
-        a.on_stored(0, p(1), &path(&[1, 2]));
+        a.on_stored(0, p(1), 1, &path(&[1, 2]));
         let first = a.poll(20_000, none);
         assert_eq!(vias(&first), vec![vec![], vec![2, 1]]);
         let second = a.poll(80_000, none);
@@ -411,11 +424,38 @@ mod tests {
     }
 
     #[test]
+    fn forgotten_prefixes_are_not_announced() {
+        let mut a = ann(vec![]);
+        a.on_stored(0, p(1), 1, &path(&[1, 2]));
+        a.on_stored(0, p(2), 2, &path(&[3]));
+        a.on_stored(0, p(3), 3, &Path::empty(1));
+        a.forget_before(3);
+        let plans = a.poll(20_000, none);
+        // Only the zero-hop plan: the forgotten prefixes' paths go too.
+        assert_eq!(vias(&plans), vec![vec![]]);
+        assert_eq!(plans[0].prefixes.as_slice(), &[p(3)]);
+        // Waiting for its second announcement, then forgotten: nothing due
+        // but the idle timer.
+        a.forget_before(4);
+        assert!(a.queue.is_empty());
+        assert_eq!(a.next_deadline(), Some(20_000 + 1_800_000));
+    }
+
+    #[test]
+    fn forgetting_every_unannounced_prefix_clears_the_hold() {
+        let mut a = ann(vec![]);
+        a.on_stored(0, p(1), 1, &Path::empty(1));
+        a.forget_before(2);
+        assert_eq!(a.next_deadline(), Some(1_800_000));
+        assert!(a.poll(20_000, none).is_empty());
+    }
+
+    #[test]
     fn bounded_memory() {
         let mut a = Announcer::new(vec![], AnnounceTimers::default());
         for i in 0..2000u32 {
             let n = i as u8;
-            a.on_stored(0, Prefix([n, (i >> 8) as u8, 1, 0]), &path(&[n, 1]));
+            a.on_stored(0, Prefix([n, (i >> 8) as u8, 1, 0]), 1, &path(&[n, 1]));
         }
         assert!(a.queue.len() <= MAX_QUEUED);
     }
@@ -424,7 +464,7 @@ mod tests {
     fn overflow_evicts_announced_before_unannounced() {
         let mut a = ann(vec![]);
         for i in 0..10u8 {
-            a.on_stored(0, Prefix([i, 0, 9, 0]), &Path::empty(1));
+            a.on_stored(0, Prefix([i, 0, 9, 0]), 1, &Path::empty(1));
         }
         // Two polls: 10 prefixes are now waiting for their second announcement.
         a.poll(20_000, none);
@@ -432,6 +472,7 @@ mod tests {
             a.on_stored(
                 30_000,
                 Prefix([i as u8, (i >> 8) as u8, 8, 0]),
+                1,
                 &Path::empty(1),
             );
         }
@@ -453,7 +494,12 @@ mod tests {
     fn overflow_of_unannounced_is_counted() {
         let mut a = ann(vec![]);
         for i in 0..MAX_QUEUED + 3 {
-            a.on_stored(0, Prefix([i as u8, (i >> 8) as u8, 7, 0]), &Path::empty(1));
+            a.on_stored(
+                0,
+                Prefix([i as u8, (i >> 8) as u8, 7, 0]),
+                1,
+                &Path::empty(1),
+            );
         }
         assert_eq!(a.dropped_unannounced(), 3);
         assert_eq!(a.queue.len(), MAX_QUEUED);

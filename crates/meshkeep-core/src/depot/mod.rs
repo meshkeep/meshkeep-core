@@ -85,6 +85,9 @@ pub const MAX_NEED_ROUNDS: u8 = 3;
 const PERSIST_VERSION: u8 = 1;
 /// Longest stored payload, so that it can be replayed.
 const MAX_STORED: usize = link::replay::MAX_PAYLOAD;
+/// Most announcements one announcer round makes: zero-hop plus one per
+/// merged path, each queued prefix bringing at most one path.
+const MAX_ANNOUNCE_PLANS: u32 = 1 + announcer::MAX_PREFIXES as u32;
 /// Running time units of the oldest held age.
 const AGE_UNIT_MS: Millis = 600_000;
 
@@ -296,6 +299,9 @@ pub struct Depot<S: Store> {
     pending_saved: bool,
     earlier: heapless::Vec<StoreEpoch, MAX_EARLIER_EPOCHS>,
     awaiting_persist: bool,
+    /// The record changed while a write of it was unanswered: that write
+    /// holds an older record, so it is written again once answered.
+    persist_stale: bool,
     persist_failures: u8,
     persist_retry_at: Option<Millis>,
     /// The last send counter value used or skipped in this epoch.
@@ -349,6 +355,7 @@ impl<S: Store> Depot<S> {
             pending_saved: false,
             earlier: heapless::Vec::new(),
             awaiting_persist: false,
+            persist_stale: false,
             persist_failures: 0,
             persist_retry_at: None,
             send: 0,
@@ -402,12 +409,14 @@ impl<S: Store> Depot<S> {
     }
 
     /// The organiser removed the channel: its records become dead space.
-    /// Returns the store; the host deletes the keyed record.
-    pub fn remove(mut self) -> Result<S, StoreError> {
+    /// On `Ok` the host takes the store back with [`Self::into_parts`] and
+    /// deletes the keyed record. On `Err` nothing changed and the depot
+    /// keeps the store, so the host can call this again.
+    pub fn remove(&mut self) -> Result<(), StoreError> {
         if self.store.epoch(self.slot).is_some() {
             self.store.remove_channel(self.slot)?;
         }
-        Ok(self.store)
+        Ok(())
     }
 
     /// The keyed record to write: the epoch in use or the one drawn to
@@ -438,6 +447,20 @@ impl<S: Store> Depot<S> {
             return out;
         }
         self.awaiting_persist = false;
+        if core::mem::take(&mut self.persist_stale) {
+            // That write held an epoch since replaced: write the current
+            // record before anything relies on it.
+            self.persist_retry_at = None;
+            if ok {
+                self.persist_failures = 0;
+                self.awaiting_persist = true;
+                out.push(DepotOutput::Persist);
+            } else {
+                self.persist_retry_at = Some(now.saturating_add(PERSIST_RETRY[0]));
+                self.persist_failures = 1;
+            }
+            return finish(out);
+        }
         if ok {
             self.persist_failures = 0;
             self.persist_retry_at = None;
@@ -589,8 +612,14 @@ impl<S: Store> Depot<S> {
         self.batches.clear();
         self.persist_failures = 0;
         self.persist_retry_at = None;
-        self.awaiting_persist = true;
-        out.push(DepotOutput::Persist);
+        if self.awaiting_persist {
+            // Only one write is offered at a time (core interface): this
+            // record follows once the host answers the one in flight.
+            self.persist_stale = true;
+        } else {
+            self.awaiting_persist = true;
+            out.push(DepotOutput::Persist);
+        }
     }
 
     fn draw_epoch(&self, rng: &mut impl RngCore) -> StoreEpoch {
@@ -827,11 +856,14 @@ impl<S: Store> Depot<S> {
             .store
             .append(self.slot, hash, &canonical, &raw.path, run);
         self.sync_clock(now);
-        // Held counts and fingerprints come from the store; the list of
-        // dropped packets is not needed here.
+        // Held counts and fingerprints come from the store, and the announcer
+        // forgets evicted prefixes by arrival index (`forget_evicted`): the
+        // list is not needed, and on a shared log it may name other channels'
+        // packets, or miss ours dropped by another channel's append.
         let _ = self.store.drain_evictions();
-        if stored.is_ok() {
-            self.announcer.on_stored(now, hash.prefix(), &raw.path);
+        if let Ok(index) = stored {
+            self.announcer
+                .on_stored(now, hash.prefix(), index, &raw.path);
         }
         self.sync_state(now, out);
     }
@@ -867,6 +899,12 @@ impl<S: Store> Depot<S> {
         if self.store.fault().is_some() {
             // The read found the log damaged: take the fault path.
             self.sync_state(now, out);
+            return;
+        }
+        self.forget_evicted();
+        // Counter values for every plan this round can make, before the
+        // queue is taken: a raise failing midway would lose the round.
+        if !self.reserve_sends(now, MAX_ANNOUNCE_PLANS, out) {
             return;
         }
         let plans = self.announcer.poll(now, |n| {
@@ -912,6 +950,37 @@ impl<S: Store> Depot<S> {
                 plan.via.bytes().len(),
             ) {
                 transmit(out, Priority::Announce, plan.via, &p);
+            }
+        }
+    }
+
+    /// Drops queued prefixes whose packets were evicted, by any channel's
+    /// append or checkpoint: a channel's held indices are one contiguous run
+    /// ending at its newest index.
+    fn forget_evicted(&mut self) {
+        let newest = self.store.newest_index(self.slot);
+        let held = self.store.held(self.slot);
+        let oldest = newest.saturating_sub(held).saturating_add(1);
+        self.announcer.forget_before(oldest);
+    }
+
+    /// Makes sure `n` more send counter values are under a durable ceiling,
+    /// raising it first if not. False if they cannot be: nothing is sent.
+    fn reserve_sends(&mut self, now: Millis, n: u32, out: &mut Vec<DepotOutput>) -> bool {
+        let Some(need) = self.send.checked_add(n) else {
+            return false;
+        };
+        if need <= self.store.send_ceiling(self.slot) {
+            return true;
+        }
+        match self.store.raise_send_ceiling(self.slot) {
+            Ok(c) => {
+                self.sync_clock(now);
+                c >= need
+            }
+            Err(_) => {
+                self.sync_state(now, out);
+                false
             }
         }
     }
