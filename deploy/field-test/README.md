@@ -8,9 +8,16 @@ Nothing goes on air before bench test 4 (meshkeep/meshkeep-spec#32) passes.
 
 - A Debian or Ubuntu computer with systemd and a fixed place to sit.
 - A companion on USB serial running stock companion firmware at the version pinned in [firmware facts](https://github.com/meshkeep/meshkeep-spec/blob/main/docs/firmware-facts.md).
-- `mkhost` built from the same tagged meshkeep-core release as the test app: `cargo build --release -p meshkeep-host`, then copy `target/release/mkhost` to `/usr/local/bin/`.
+- `mkhost` built from the same tagged meshkeep-core release as the test app. Install Rust with [rustup](https://rustup.rs), then:
 
-The depot reads packets of at most 173 raw bytes and replays only along paths of at most 13 bytes. Every such limit is logged when it applies; see the [known limits](https://github.com/meshkeep/meshkeep-spec/blob/main/docs/bench.md#known-limits-of-the-host-depot).
+  ```
+  git clone --branch <release tag> https://github.com/meshkeep/meshkeep-core
+  cd meshkeep-core
+  cargo build --release -p meshkeep-host
+  sudo install target/release/mkhost /usr/local/bin/
+  ```
+
+A depot on a stock companion cannot store the longest messages or replay over the longest routes. Each time that happens it logs a line saying so; see the [known limits](https://github.com/meshkeep/meshkeep-spec/blob/main/docs/bench.md#known-limits-of-the-host-depot).
 
 ## Companion radio settings
 
@@ -31,13 +38,13 @@ An invite holds the channel secret. It is printed to stdout and written to the f
 2. Provision the depot from it. This prints the depot ID. The provisioning file holds the depot keys, never the channel secret.
 
    ```
-   mkhost provision --invite "$(cat invite.txt)" --out depot.toml
+   mkhost provision --invite-file invite.txt --out depot.toml
    ```
 
-3. Reissue the invite with that depot. This writes version 2, the invite you hand to members, and prints it with a QR code. The QR code is drawn with `#` for the light modules, so it scans on a dark terminal; on a light terminal, invert the colours.
+3. Reissue the invite with that depot. This writes version 2, the invite you hand to members, and prints it with a terminal QR code. The terminal QR code scans on a dark terminal only; `invite.svg` (mode 0600) is the same code as an image to share with members. Keep both private.
 
    ```
-   mkhost invite reissue --in invite.txt --add-depot <depot ID> --out invite.txt
+   mkhost invite reissue --in invite.txt --add-depot <depot ID> --out invite.txt --qr-svg invite.svg
    ```
 
 ## Install and start

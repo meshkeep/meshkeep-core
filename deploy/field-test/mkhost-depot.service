@@ -11,7 +11,7 @@ Group=meshkeep-depot
 SupplementaryGroups=dialout
 # Set the radio to the stable path of the companion, see the README.
 ExecStart=/usr/local/bin/mkhost depot --config /etc/meshkeep-depot/depot.toml --radio /dev/serial/by-id/CHANGE-ME --data /var/lib/meshkeep-depot
-Restart=on-failure
+Restart=always
 RestartSec=5
 # State lives in /var/lib/meshkeep-depot.
 StateDirectory=meshkeep-depot
@@ -21,6 +21,18 @@ UMask=0077
 StandardOutput=journal
 StandardError=journal
 NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

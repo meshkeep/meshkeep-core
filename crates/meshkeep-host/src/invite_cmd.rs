@@ -132,6 +132,16 @@ pub fn qr_text(text: &str) -> Result<String, CmdError> {
         .build())
 }
 
+/// The QR code as an SVG document, dark modules on white.
+pub fn qr_svg(text: &str) -> Result<String, CmdError> {
+    let code = qrcode::QrCode::new(text.as_bytes())
+        .map_err(|_| CmdError::Config("invite is too long for a QR code".into()))?;
+    Ok(code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(400, 400)
+        .build())
+}
+
 /// The text printed to stdout: the invite string, then the QR code.
 pub fn render(invite: &Invite) -> Result<String, CmdError> {
     let text = invite.to_text();
@@ -140,17 +150,42 @@ pub fn render(invite: &Invite) -> Result<String, CmdError> {
 
 fn write_private(path: &str, text: &str, overwrite: bool) -> Result<(), CmdError> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut o = fs::OpenOptions::new();
-    o.write(true).mode(0o600);
-    if overwrite {
-        o.create(true).truncate(true);
-    } else {
-        o.create_new(true);
+    if !overwrite && fs::symlink_metadata(path).is_ok() {
+        return Err(CmdError::Usage(format!("{path} exists, use another --out")));
     }
-    let mut f = o.open(path)?;
+    let tmp = format!("{path}.tmp");
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    f.write_all(format!("{text}\n").as_bytes())?;
+    f.write_all(text.as_bytes())?;
     f.sync_all()?;
+    if overwrite {
+        fs::rename(&tmp, path)?;
+    } else {
+        // hard_link fails if the path appeared meanwhile, so nothing is replaced.
+        let r = fs::hard_link(&tmp, path);
+        let _ = fs::remove_file(&tmp);
+        r.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                CmdError::Usage(format!("{path} exists, use another --out"))
+            }
+            _ => CmdError::Io(e),
+        })?;
+    }
+    Ok(())
+}
+
+/// Rejects any `--flag` not in `known`.
+fn check_flags(args: &[String], known: &[&str]) -> Result<(), CmdError> {
+    for a in args {
+        if a.starts_with("--") && !known.contains(&a.as_str()) {
+            return Err(CmdError::Usage(format!("unknown option {a}")));
+        }
+    }
     Ok(())
 }
 
@@ -179,6 +214,10 @@ pub fn cmd_invite(args: &[String]) -> Result<(), CmdError> {
     match args.first().map(String::as_str) {
         Some("create") => {
             let a = &args[1..];
+            check_flags(
+                a,
+                &["--event", "--from", "--until", "--espnow-channel", "--out", "--qr-svg"],
+            )?;
             let event = need_flag(a, &["--event"])?;
             let from = need_flag(a, &["--from"])?;
             let until = need_flag(a, &["--until"])?;
@@ -197,28 +236,40 @@ pub fn cmd_invite(args: &[String]) -> Result<(), CmdError> {
                 },
                 &mut OsRng::new()?,
             )?;
-            finish(&invite, opt_flag(a, &["--out"])?, false)
+            finish(&invite, opt_flag(a, &["--out"])?, opt_flag(a, &["--qr-svg"])?, false)
         }
         Some("reissue") => {
             let a = &args[1..];
+            check_flags(a, &["--in", "--add-depot", "--depot", "--out", "--qr-svg"])?;
             let inp = need_flag(a, &["--in"])?;
             let depot = need_flag(a, &["--add-depot", "--depot"])?;
             let invite = reissue(&fs::read_to_string(&inp)?, &depot)?;
-            finish(&invite, opt_flag(a, &["--out"])?, true)
+            finish(&invite, opt_flag(a, &["--out"])?, opt_flag(a, &["--qr-svg"])?, true)
         }
         _ => Err(CmdError::Usage(
-            "usage: mkhost invite create --event <name> --from <YYYY-MM-DD> --until <YYYY-MM-DD> [--espnow-channel <1-13>] [--out <file>]\n       mkhost invite reissue --in <file> --add-depot <id> [--out <file>]"
+            "usage: mkhost invite create --event <name> --from <YYYY-MM-DD> --until <YYYY-MM-DD> [--espnow-channel <1-13>] [--out <file>] [--qr-svg <file>]\n       mkhost invite reissue --in <file> --add-depot <id> [--out <file>] [--qr-svg <file>]"
                 .into(),
         )),
     }
 }
 
-fn finish(invite: &Invite, out: Option<String>, overwrite: bool) -> Result<(), CmdError> {
-    if let Some(path) = out {
-        write_private(&path, &invite.to_text(), overwrite)?;
+fn finish(
+    invite: &Invite,
+    out: Option<String>,
+    svg: Option<String>,
+    overwrite: bool,
+) -> Result<(), CmdError> {
+    let text = invite.to_text();
+    if let Some(path) = &out {
+        write_private(path, &format!("{text}\n"), overwrite)?;
+    }
+    if let Some(path) = &svg {
+        write_private(path, &qr_svg(&text)?, true)?;
     }
     print!("{}", render(invite)?);
-    eprintln!("mkhost: invite version {} written", invite.version);
+    if out.is_some() {
+        eprintln!("mkhost: invite version {} written", invite.version);
+    }
     Ok(())
 }
 
@@ -366,6 +417,34 @@ mod tests {
     }
 
     #[test]
+    fn svg_is_ascii_svg() {
+        let inv = create(&args(None), &mut TestRng(13)).unwrap();
+        let svg = qr_svg(&inv.to_text()).unwrap();
+        assert!(svg.is_ascii());
+        assert!(svg.contains("<svg"));
+    }
+
+    #[test]
+    fn unknown_flags_are_errors() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(check_flags(&a(&["--out", "x"]), &["--out"]).is_ok());
+        let e = check_flags(&a(&["--ot", "x"]), &["--out"]).unwrap_err();
+        assert!(e.to_string().contains("--ot"));
+    }
+
+    #[test]
+    fn existing_out_file_is_a_friendly_error() {
+        let dir = std::env::temp_dir().join(format!("mkhost-invite-exist-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("invite.txt");
+        let p = p.to_str().unwrap();
+        write_private(p, "x", false).unwrap();
+        let e = write_private(p, "y", false).unwrap_err();
+        assert!(e.to_string().ends_with("exists, use another --out"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn files_are_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("mkhost-invite-test-{}", std::process::id()));
@@ -376,7 +455,8 @@ mod tests {
         assert!(write_private(p, "MESHKEEP:B", false).is_err());
         write_private(p, "MESHKEEP:C", true).unwrap();
         assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(fs::read_to_string(p).unwrap(), "MESHKEEP:C\n");
+        assert_eq!(fs::read_to_string(p).unwrap(), "MESHKEEP:C");
+        assert!(!dir.join("invite.txt.tmp").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
