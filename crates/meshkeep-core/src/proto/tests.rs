@@ -1,0 +1,1094 @@
+//! Server tests on a fake clock, a fixed-seed RNG and a fake node.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rand_core::{CryptoRng, RngCore};
+
+use super::*;
+use crate::depot::record::DepotChannelRecord;
+use crate::keys::{ChannelSecret, DepotChannelKeys, MemberKeys};
+use crate::types::Path;
+
+struct Xorshift(u64);
+
+impl RngCore for Xorshift {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for Xorshift {}
+
+/// A node that holds depot channel records by depot ID, by the provisioning
+/// rules' simplest form.
+#[derive(Default)]
+struct Fake {
+    chans: Vec<Vec<u8>>,
+}
+
+impl Backend for Fake {
+    fn hello(&self) -> HelloInfo {
+        HelloInfo {
+            abi_version: 3,
+            capabilities: 0,
+            command_version: 0x81,
+            event_version: 0x81,
+            roles: 0,
+            faults: 0,
+            clock: 0,
+            journal_id: 0x0403_0201,
+            first_sequence: 5,
+            next_sequence: 9,
+        }
+    }
+    fn depot_info(&self) -> DepotInfo {
+        DepotInfo {
+            channels: self.chans.len() as u8,
+            store_state: 0,
+            store_bytes: 0x1000,
+            store_used: 0x20,
+            running_s: 7,
+            faults: 0,
+        }
+    }
+    fn configure(&mut self, _now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        match kind {
+            CFG_DEPOT_CHANNEL => {
+                DepotChannelRecord::from_bytes(bytes).map_err(|_| -5)?;
+                let n = self.chans.len();
+                match self.chans.iter_mut().find(|c| c[1..5] == bytes[1..5]) {
+                    Some(c) => *c = bytes.to_vec(),
+                    None if n >= 9 => return Err(-8),
+                    None => self.chans.push(bytes.to_vec()),
+                }
+                Ok(())
+            }
+            CFG_DEPOT_REMOVE if bytes.len() == 4 => {
+                self.chans.retain(|c| c[1..5] != *bytes);
+                Ok(())
+            }
+            _ => Err(-5),
+        }
+    }
+    fn depot_channel(&self, index: u8) -> Option<ChannelRead> {
+        let c = self.chans.get(usize::from(index))?;
+        Some(ChannelRead {
+            hash: c[0],
+            depot_id: [c[1], c[2], c[3], c[4]],
+            epoch: 0xBEEF,
+            held: 0,
+            oldest_s: 0,
+            path_count: c[85],
+            digest: [1, 2, 3, 4],
+        })
+    }
+    fn depot_announcements(&self, index: u8, out: &mut Vec<u8>) {
+        if usize::from(index) < self.chans.len() {
+            out.extend_from_slice(&[1, 10, 0, 0, 0, 0, 0, 1]);
+        }
+    }
+}
+
+const PW: &[u8] = b"correct horse";
+const WRONG: &[u8] = b"wrong horse";
+
+fn at(ms: Millis) -> Now {
+    Now::new(ms, None)
+}
+
+struct H {
+    s: Server,
+    b: Fake,
+    rng: Xorshift,
+}
+
+fn depot() -> H {
+    H::new(Config {
+        depot: true,
+        espnow: true,
+    })
+}
+
+impl H {
+    fn new(cfg: Config) -> Self {
+        let mut s = Server::new(cfg);
+        s.start(at(0));
+        Self {
+            s,
+            b: Fake::default(),
+            rng: Xorshift(0x1905_eed0_0000_0190),
+        }
+    }
+
+    fn rx(&mut self, t: Millis, client: u8, tr: Transport, frame: &[u8]) -> Rx {
+        self.s
+            .rx(at(t), tr, client, frame, &mut self.b, &mut self.rng)
+    }
+
+    /// Answers every record write `ok`; returns how many.
+    fn persist(&mut self, t: Millis, ok: bool) -> usize {
+        let mut n = 0;
+        while self.s.poll_output().is_some() {
+            self.s.persist_done(at(t), ok);
+            n += 1;
+            if !ok {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Sends one frame, writes what it asks, and returns the reply.
+    fn ask(&mut self, t: Millis, client: u8, tr: Transport, frame: &[u8]) -> Vec<u8> {
+        assert_eq!(self.rx(t, client, tr, frame), Rx::Meshkeep);
+        self.persist(t, true);
+        let r = self.s.poll().expect("a reply");
+        assert_eq!(r.client, client);
+        assert!(self.s.poll().is_none(), "one reply per frame");
+        r.frame
+    }
+
+    fn status(&mut self, t: Millis, client: u8, tr: Transport, frame: &[u8]) -> u8 {
+        let r = self.ask(t, client, tr, frame);
+        r[3]
+    }
+
+    /// Sends every part of a chunked op; returns the last reply.
+    fn chunked(&mut self, t: Millis, client: u8, tr: Transport, frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut last = Vec::new();
+        for (i, f) in frames.iter().enumerate() {
+            last = self.ask(t, client, tr, f);
+            if i + 1 < frames.len() {
+                if last[3] != CONTINUE {
+                    return last;
+                }
+                assert_eq!(last[4], i as u8);
+            }
+        }
+        last
+    }
+
+    fn hello(&mut self, t: Millis, client: u8, tr: Transport, f: u8) {
+        let r = self.ask(t, client, tr, &hello(1, f));
+        assert_eq!(r[3], OK);
+    }
+
+    fn claim(&mut self, client: u8, tr: Transport) {
+        self.hello(0, client, tr, 173);
+        let r = self.chunked(0, client, tr, &chunks(OP_SET_PASSWORD, 2, PW, 173));
+        assert_eq!(r[3], OK);
+    }
+}
+
+fn cmd(op: u8, tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![CMD_MESHKEEP, op, tag];
+    v.extend_from_slice(body);
+    v
+}
+
+fn hello(tag: u8, f: u8) -> Vec<u8> {
+    cmd(OP_HELLO, tag, &[b'M', b'K', 1, 0x81, f])
+}
+
+/// Splits `data` into parts of at most F - 5 bytes.
+fn chunks(op: u8, tag: u8, data: &[u8], f: usize) -> Vec<Vec<u8>> {
+    let parts: Vec<&[u8]> = data.chunks(f - 5).collect();
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let mut v = vec![CMD_MESHKEEP, op, tag, i as u8, parts.len() as u8];
+            v.extend_from_slice(d);
+            v
+        })
+        .collect()
+}
+
+fn configure(kind: u8, bytes: &[u8], tag: u8, f: usize) -> Vec<Vec<u8>> {
+    let mut d = vec![kind];
+    d.extend_from_slice(bytes);
+    chunks(OP_CONFIGURE, tag, &d, f)
+}
+
+const D: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+
+/// A depot channel record with three 32-hop area paths: 185 bytes, so two
+/// parts at F = 173.
+fn record(d: [u8; 4]) -> Vec<u8> {
+    let keys =
+        DepotChannelKeys::for_depot(&MemberKeys::derive(&ChannelSecret([7; 16])), DepotId(d));
+    let path = Path::from_wire(32, &[0xAB; 32]).unwrap();
+    let r = DepotChannelRecord {
+        keys,
+        area_paths: vec![path.clone(), path.clone(), path],
+    }
+    .to_bytes()
+    .unwrap();
+    assert_eq!(r.len(), 185);
+    r
+}
+
+const ALL: [Transport; 4] = [
+    Transport::Serial,
+    Transport::Ble,
+    Transport::OwnAp,
+    Transport::Station,
+];
+
+#[test]
+fn claim_and_add_byte_for_byte() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    let rec = record(D);
+
+    // HELLO: magic, protocol 1, ABI 3, this crate's version, capabilities depot,
+    // command and event version 0x81, max transfer 1024, roles depot, no
+    // faults, clock unset, journal 0x04030201 from 5 to 9.
+    let r = h.ask(0, 1, t, &[0xD0, 0x01, 0x10, b'M', b'K', 1, 0x81, 173]);
+    let mut want = [
+        0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0,
+        0, 0x81, 0x81, 0x00, 0x04, 0x02, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 9, 0, 0, 0,
+    ];
+    for (i, v) in CORE_VERSION_NUMBERS.iter().enumerate() {
+        want[11 + 2 * i..13 + 2 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(r, want);
+
+    // DEPOT_INFO: no password, locked, serial, 0 of 9 channels, running,
+    // store 0x1000 bytes with 0x20 used, 7 s running, no faults, ESP-NOW
+    // on, channel 1.
+    let r = h.ask(0, 1, t, &[0xD0, 0x07, 0x11]);
+    assert_eq!(
+        r,
+        [
+            0x50, 0x07, 0x11, 0x00, 0, 0, 0, 0, 9, 0, 0x00, 0x10, 0, 0, 0x20, 0, 0, 0, 7, 0, 0, 0,
+            0, 1, 1
+        ]
+    );
+
+    // SET_PASSWORD in one part at F = 173.
+    let mut f = vec![0xD0, 0x09, 0x12, 0, 1];
+    f.extend_from_slice(PW);
+    assert_eq!(h.ask(0, 1, t, &f), [0x50, 0x09, 0x12, 0x00]);
+
+    // CONFIGURE 0/2 and 1/2: kind 1 and the record, 168 data bytes then 18.
+    let mut p0 = vec![0xD0, 0x04, 0x13, 0, 2, 1];
+    p0.extend_from_slice(&rec[..167]);
+    assert_eq!(p0.len(), 173);
+    assert_eq!(h.ask(0, 1, t, &p0), [0x50, 0x04, 0x13, 0x01, 0x00]);
+    let mut p1 = vec![0xD0, 0x04, 0x13, 1, 2];
+    p1.extend_from_slice(&rec[167..]);
+    assert_eq!(h.ask(0, 1, t, &p1), [0x50, 0x04, 0x13, 0x00]);
+
+    // DEPOT_CHANNEL 0: 1 channel, then hash, D, epoch, held, oldest, path
+    // count, digest.
+    let r = h.ask(0, 1, t, &[0xD0, 0x0A, 0x14, 0]);
+    let mut want = vec![0x50, 0x0A, 0x14, 0x00, 1, rec[0]];
+    want.extend_from_slice(&D);
+    want.extend_from_slice(&[0xEF, 0xBE, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 2, 3, 4]);
+    assert_eq!(r, want);
+    assert_eq!(r.len(), 4 + 21);
+
+    // HELLO drops the unlock.
+    assert_eq!(h.ask(0, 1, t, &hello(0x15, 173))[3], OK);
+    assert_eq!(h.status(0, 1, t, &[0xD0, 0x0A, 0x16, 0]), LOCKED);
+}
+
+#[test]
+fn password_parts_at_each_frame_budget() {
+    let pw = [b'p'; 63];
+    let small = chunks(OP_SET_PASSWORD, 1, &pw, 64);
+    assert_eq!(small.len(), 2);
+    assert!(small.iter().all(|f| f.len() <= 64));
+    assert_eq!(chunks(OP_SET_PASSWORD, 1, &pw, 173).len(), 1);
+
+    let mut h = depot();
+    h.hello(0, 1, Transport::Ble, 64);
+    assert_eq!(h.chunked(0, 1, Transport::Ble, &small)[3], OK);
+    // A frame longer than F is refused.
+    h.hello(0, 1, Transport::Ble, 64);
+    let big = chunks(OP_UNLOCK, 2, &pw, 173);
+    assert_eq!(h.status(0, 1, Transport::Ble, &big[0]), BAD_FRAME);
+    assert_eq!(
+        h.chunked(0, 1, Transport::Ble, &chunks(OP_UNLOCK, 3, &pw, 64))[3],
+        OK
+    );
+
+    let mut h = depot();
+    h.hello(0, 1, Transport::Serial, 173);
+    let one = chunks(OP_SET_PASSWORD, 1, &pw, 173);
+    assert_eq!(h.chunked(0, 1, Transport::Serial, &one)[3], OK);
+}
+
+#[test]
+fn chunk_rules() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    let rec = record(D);
+    let parts = configure(CFG_DEPOT_CHANNEL, &rec, 9, 173);
+    // A part out of order.
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+    // A change of tag before the last part.
+    assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
+    let mut other = parts[1].clone();
+    other[2] = 10;
+    assert_eq!(h.status(0, 1, t, &other), BAD_SEQUENCE);
+    // The transfer is gone: the last part alone is out of order.
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+    // Another op between parts discards the transfer and is handled.
+    assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
+    assert_eq!(h.status(0, 1, t, &[0xD0, OP_DEPOT_INFO, 1]), OK);
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+    // So does a stock frame.
+    assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
+    assert_eq!(h.rx(0, 1, t, &[0x07]), Rx::Stock);
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+    // A chunked op of another kind is a change of op.
+    assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
+    assert_eq!(
+        h.status(0, 1, t, &chunks(OP_UNLOCK, 9, PW, 173)[0]),
+        BAD_SEQUENCE
+    );
+    // parts 0, parts 33, and a part with no data.
+    assert_eq!(h.status(0, 1, t, &[0xD0, 4, 1, 0, 0, 1]), BAD_FRAME);
+    assert_eq!(h.status(0, 1, t, &[0xD0, 4, 1, 0, 33, 1]), BAD_FRAME);
+    assert_eq!(h.status(0, 1, t, &[0xD0, 8, 1, 0, 1]), BAD_FRAME);
+    // One transfer per client: another client's parts do not disturb it.
+    h.hello(0, 2, t, 173);
+    assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
+    assert_eq!(h.status(0, 2, t, &[0xD0, OP_DEPOT_INFO, 1]), OK);
+    assert_eq!(h.status(0, 1, t, &parts[1]), OK);
+    // The end of the session discards a transfer.
+    assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
+    h.s.session_end(t, 1);
+    h.claim_again(1, t);
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+}
+
+impl H {
+    fn claim_again(&mut self, client: u8, tr: Transport) {
+        self.hello(0, client, tr, 173);
+        assert_eq!(
+            self.chunked(0, client, tr, &chunks(OP_UNLOCK, 3, PW, 173))[3],
+            OK
+        );
+    }
+}
+
+/// The allowed table, on each transport, in a locked and an unlocked
+/// session, and with no session.
+#[test]
+fn allowed_table_on_each_transport() {
+    let rec = record(D);
+    for tr in ALL {
+        let trusted = tr != Transport::Station;
+        let mut h = depot();
+        // Claimed over serial by another client.
+        h.claim(9, Transport::Serial);
+        h.s.session_end(Transport::Serial, 9);
+
+        // No session: everything but HELLO.
+        for op in [
+            OP_STATUS,
+            OP_CONFIGURE,
+            OP_DEPOT_INFO,
+            OP_UNLOCK,
+            OP_SET_PASSWORD,
+            OP_DEPOT_CHANNEL,
+            OP_DEPOT_RESET,
+            OP_DEPOT_ANNOUNCEMENTS,
+            OP_DEPOT_SETTINGS,
+        ] {
+            assert_eq!(h.status(0, 1, tr, &cmd(op, 1, &[0, 1, 1])), NO_SESSION);
+        }
+
+        h.hello(0, 1, tr, 173);
+        let refused = |locked: u8| if trusted { locked } else { NOT_ALLOWED };
+        // Locked.
+        assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_INFO, 1, &[])), OK);
+        assert_eq!(
+            h.status(
+                0,
+                1,
+                tr,
+                &chunks(OP_SET_PASSWORD, 1, b"new password", 173)[0]
+            ),
+            refused(LOCKED)
+        );
+        assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_CHANNEL, 1, &[0])), LOCKED);
+        assert_eq!(
+            h.status(0, 1, tr, &cmd(OP_DEPOT_ANNOUNCEMENTS, 1, &[0])),
+            LOCKED
+        );
+        assert_eq!(
+            h.status(0, 1, tr, &cmd(OP_DEPOT_SETTINGS, 1, &[1, 6])),
+            LOCKED
+        );
+        assert_eq!(
+            h.status(0, 1, tr, &configure(CFG_DEPOT_CHANNEL, &rec, 1, 173)[0]),
+            refused(LOCKED)
+        );
+        assert_eq!(
+            h.status(0, 1, tr, &configure(CFG_DEPOT_REMOVE, &D, 1, 173)[0]),
+            LOCKED
+        );
+        let reset = if tr == Transport::Serial {
+            OK
+        } else {
+            NOT_ALLOWED
+        };
+        // DEPOT_RESET needs no password; checked last, since it wipes.
+        assert_eq!(
+            h.status(0, 1, tr, &chunks(OP_UNLOCK, 1, PW, 173)[0]),
+            refused(OK)
+        );
+        if !trusted {
+            // Never unlocked: the depot ops stay locked.
+            assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_CHANNEL, 1, &[0])), LOCKED);
+            assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_RESET, 1, WIPE)), reset);
+            continue;
+        }
+        // Unlocked.
+        assert_eq!(
+            h.chunked(0, 1, tr, &configure(CFG_DEPOT_CHANNEL, &rec, 2, 173))[3],
+            OK
+        );
+        assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_CHANNEL, 1, &[0])), OK);
+        assert_eq!(
+            h.status(0, 1, tr, &cmd(OP_DEPOT_ANNOUNCEMENTS, 1, &[0])),
+            OK
+        );
+        assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_SETTINGS, 1, &[1, 6])), OK);
+        assert_eq!(
+            h.status(0, 1, tr, &configure(CFG_DEPOT_REMOVE, &D, 3, 173)[0]),
+            OK
+        );
+        assert_eq!(
+            h.status(
+                0,
+                1,
+                tr,
+                &chunks(OP_SET_PASSWORD, 1, b"new password", 173)[0]
+            ),
+            OK
+        );
+        let r = h.ask(0, 1, tr, &cmd(OP_DEPOT_RESET, 1, WIPE));
+        assert_eq!(r[3], reset);
+    }
+}
+
+#[test]
+fn set_password_on_an_unclaimed_depot() {
+    for tr in ALL {
+        let mut h = depot();
+        h.hello(0, 1, tr, 173);
+        let want = if tr.trusted() { OK } else { NOT_ALLOWED };
+        assert_eq!(
+            h.status(0, 1, tr, &chunks(OP_SET_PASSWORD, 1, PW, 173)[0]),
+            want
+        );
+    }
+    // UNLOCK with no password is DENIED, and counts nothing.
+    let mut h = depot();
+    h.hello(0, 1, Transport::Serial, 173);
+    assert_eq!(
+        h.status(0, 1, Transport::Serial, &chunks(OP_UNLOCK, 1, PW, 173)[0]),
+        DENIED
+    );
+    assert!(h.s.poll_output().is_none());
+}
+
+/// Each step of the status order: NO_SESSION, UNKNOWN_OP, NOT_ALLOWED,
+/// LOCKED, BAD_FRAME, with every later condition also true.
+#[test]
+fn status_order() {
+    let short = chunks(OP_SET_PASSWORD, 1, b"short", 173)[0].clone();
+    for tr in ALL {
+        // A radio without the depot role.
+        let mut h = H::new(Config::default());
+        assert_eq!(h.status(0, 1, tr, &short), NO_SESSION);
+        h.hello(0, 1, tr, 173);
+        assert_eq!(h.status(0, 1, tr, &short), UNKNOWN_OP);
+        assert_eq!(
+            h.status(0, 1, tr, &cmd(OP_DEPOT_RESET, 1, b"WIPX")),
+            UNKNOWN_OP
+        );
+        assert_eq!(
+            h.status(0, 1, tr, &configure(CFG_DEPOT_REMOVE, &D, 1, 173)[0]),
+            BAD_FRAME
+        );
+
+        let mut h = depot();
+        h.claim(9, Transport::Serial);
+        assert_eq!(h.status(0, 1, tr, &short), NO_SESSION);
+        h.hello(0, 1, tr, 173);
+        let st = h.status(0, 1, tr, &short);
+        if tr.trusted() {
+            assert_eq!(st, LOCKED);
+            h.claim_again(1, tr);
+            assert_eq!(h.status(0, 1, tr, &short), BAD_FRAME);
+            assert_eq!(
+                h.status(0, 1, tr, &cmd(OP_DEPOT_CHANNEL, 1, &[])),
+                BAD_FRAME
+            );
+            assert_eq!(
+                h.status(0, 1, tr, &cmd(OP_DEPOT_SETTINGS, 1, &[2])),
+                BAD_FRAME
+            );
+            assert_eq!(
+                h.status(0, 1, tr, &cmd(OP_DEPOT_SETTINGS, 1, &[1, 14])),
+                BAD_FRAME
+            );
+            assert_eq!(
+                h.status(0, 1, tr, &cmd(OP_DEPOT_SETTINGS, 1, &[])),
+                BAD_FRAME
+            );
+        } else {
+            assert_eq!(st, NOT_ALLOWED);
+            assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_CHANNEL, 1, &[])), LOCKED);
+        }
+        let reset = if tr == Transport::Serial {
+            BAD_FRAME
+        } else {
+            NOT_ALLOWED
+        };
+        assert_eq!(h.status(0, 1, tr, &cmd(OP_DEPOT_RESET, 1, b"WIPX")), reset);
+    }
+}
+
+#[test]
+fn guessing_is_held_off() {
+    let mut h = depot();
+    let t = Transport::Ble;
+    h.claim(1, t);
+    h.s.session_end(t, 1);
+    h.hello(0, 2, t, 173);
+    let runs = h.s.pbkdf2_runs();
+    for i in 0..5 {
+        let r = h.chunked(i * 1000, 2, t, &chunks(OP_UNLOCK, 1, WRONG, 173));
+        assert_eq!(r[3], DENIED);
+    }
+    assert_eq!(h.s.pbkdf2_runs(), runs + 5);
+    // Held off until 60 s after the last failure, at 4 s: not checked.
+    for ms in [4_001, 30_000, 63_999] {
+        let r = h.chunked(ms, 2, t, &chunks(OP_UNLOCK, 1, PW, 173));
+        assert_eq!(r[3], DENIED);
+        assert!(h.s.poll_output().is_none());
+    }
+    assert_eq!(h.s.pbkdf2_runs(), runs + 5);
+    // An out-of-range password is a failure without a PBKDF2 run.
+    let r = h.chunked(64_000, 2, t, &chunks(OP_UNLOCK, 1, b"short", 173));
+    assert_eq!(r[3], DENIED);
+    assert_eq!(h.s.pbkdf2_runs(), runs + 5);
+    let r = h.chunked(124_000, 2, t, &chunks(OP_UNLOCK, 1, PW, 173));
+    assert_eq!(r[3], OK);
+    assert_eq!(h.s.failures, 0);
+}
+
+#[test]
+fn restart_with_five_failures_is_held_off() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    h.s.session_end(t, 1);
+    h.hello(0, 2, t, 173);
+    // Keep the password record as the host would.
+    let mut stored = Vec::new();
+    for i in 0..5 {
+        assert!(h.rx(i, 2, t, &chunks(OP_UNLOCK, 1, WRONG, 173)[0]) == Rx::Meshkeep);
+        let (k, v) = h.s.poll_output().unwrap();
+        assert_eq!(k.class, CLASS_PASSWORD);
+        stored = v.to_vec();
+        h.s.persist_done(at(i), true);
+        assert_eq!(h.s.poll().unwrap().frame[3], DENIED);
+    }
+    assert_eq!(*stored.last().unwrap(), 5);
+
+    // A reboot: monotonic time starts again at 0.
+    let mut h2 = depot();
+    let key = key(CLASS_PASSWORD, [0; 4]);
+    assert_eq!(h2.s.restore(&key, &stored), Ok(true));
+    h2.s.start(at(0));
+    h2.hello(0, 1, t, 173);
+    let runs = h2.s.pbkdf2_runs();
+    let r = h2.chunked(59_999, 1, t, &chunks(OP_UNLOCK, 1, PW, 173));
+    assert_eq!(r[3], DENIED);
+    assert_eq!(h2.s.pbkdf2_runs(), runs);
+    // Success clears the count, persisted before the OK.
+    // The guess counts first (6), then success clears the count.
+    assert!(h2.rx(60_000, 1, t, &chunks(OP_UNLOCK, 1, PW, 173)[0]) == Rx::Meshkeep);
+    assert!(h2.s.poll().is_none());
+    let (_, v) = h2.s.poll_output().unwrap();
+    assert_eq!(*v.last().unwrap(), 6);
+    h2.s.persist_done(at(60_000), true);
+    assert_eq!(h2.s.poll().unwrap().frame[3], OK);
+    let (_, v) = h2.s.poll_output().unwrap();
+    assert_eq!(*v.last().unwrap(), 0);
+    h2.s.persist_done(at(60_000), true);
+    assert_eq!(h2.s.failures, 0);
+}
+
+/// A right guess is counted, durably, before its OK, so cutting the power
+/// before the answer buys no guess.
+#[test]
+fn a_right_guess_is_counted_before_its_ok() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    h.s.session_end(t, 1);
+    h.hello(0, 2, t, 173);
+    assert_eq!(h.s.failures, 0);
+    assert_eq!(
+        h.rx(0, 2, t, &chunks(OP_UNLOCK, 1, PW, 173)[0]),
+        Rx::Meshkeep
+    );
+    assert!(h.s.poll().is_none());
+    let (k, v) = h.s.poll_output().unwrap();
+    assert_eq!((k.class, v[49]), (CLASS_PASSWORD, 1));
+    // Not durable: no OK. A failed write keeps it held.
+    assert!(h.s.poll().is_none());
+    h.s.persist_done(at(0), false);
+    assert!(h.s.poll().is_none());
+    h.s.tick(at(1_000));
+    let (_, v) = h.s.poll_output().unwrap();
+    assert_eq!(v[49], 1);
+    assert!(h.s.poll().is_none());
+    h.s.persist_done(at(1_000), true);
+    assert_eq!(h.s.poll().unwrap().frame, [0x50, OP_UNLOCK, 1, OK]);
+    // Then the count is cleared by a second write.
+    let (_, v) = h.s.poll_output().unwrap();
+    assert_eq!(v[49], 0);
+    h.s.persist_done(at(1_000), true);
+    assert!(h.s.poll_output().is_none());
+
+    // A record kept from after the count but before the clear holds a count
+    // of 1: the guess was counted.
+    let mut h = depot();
+    h.claim(1, t);
+    h.s.session_end(t, 1);
+    h.hello(0, 2, t, 173);
+    h.rx(0, 2, t, &chunks(OP_UNLOCK, 1, PW, 173)[0]);
+    let (_, v) = h.s.poll_output().unwrap();
+    let kept = v.to_vec();
+    let mut h2 = depot();
+    assert_eq!(h2.s.restore(&key(CLASS_PASSWORD, [0; 4]), &kept), Ok(true));
+    assert_eq!(h2.s.failures, 1);
+}
+
+#[test]
+fn a_client_id_on_another_transport_is_another_session() {
+    let mut h = depot();
+    h.claim(1, Transport::Serial);
+    let chan = cmd(OP_DEPOT_CHANNEL, 1, &[0]);
+    assert_eq!(h.status(0, 1, Transport::Serial, &chan), OK);
+    assert_eq!(h.status(0, 1, Transport::Ble, &chan), NO_SESSION);
+    h.hello(0, 1, Transport::Ble, 173);
+    assert_eq!(h.status(0, 1, Transport::Ble, &chan), LOCKED);
+    // Ending one leaves the other.
+    h.s.session_end(Transport::Ble, 1);
+    assert_eq!(h.status(0, 1, Transport::Serial, &chan), OK);
+    let r = h.s.peek();
+    assert!(r.is_none());
+    h.rx(0, 1, Transport::Serial, &chan);
+    assert_eq!(h.s.poll().unwrap().transport, Transport::Serial);
+}
+
+#[test]
+fn a_reset_answers_held_replies_locked() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    h.hello(0, 2, Transport::Ble, 173);
+    // Client 2's UNLOCK waits for its count.
+    h.rx(0, 2, Transport::Ble, &chunks(OP_UNLOCK, 5, WRONG, 173)[0]);
+    assert!(h.s.poll().is_none());
+    // Settings for client 1, also waiting (queued behind the count).
+    h.rx(0, 1, t, &cmd(OP_DEPOT_SETTINGS, 6, &[0, 3]));
+    assert!(h.s.poll().is_none());
+    // Taken without answering the writes.
+    h.rx(0, 3, t, &hello(1, 173));
+    h.rx(0, 3, t, &cmd(OP_DEPOT_RESET, 7, WIPE));
+    let mut got = Vec::new();
+    while let Some(r) = h.s.poll() {
+        got.push((r.client, r.frame, r.wipe));
+    }
+    assert!(got.contains(&(2, vec![0x50, OP_UNLOCK, 5, LOCKED], false)));
+    assert!(got.contains(&(1, vec![0x50, OP_DEPOT_SETTINGS, 6, LOCKED], false)));
+    assert!(got.contains(&(3, vec![0x50, OP_DEPOT_RESET, 7, OK], true)));
+}
+
+#[test]
+fn hello_reports_the_build_version() {
+    assert_eq!(parse_version("v0.3.0-2-g1234abcd"), [0, 3, 0]);
+    assert_eq!(parse_version("fieldtest-core-v1"), [1, 0, 0]);
+    assert_eq!(parse_version("0.0.0"), [0, 0, 0]);
+    assert_eq!(parse_version("1.22.333"), [1, 22, 333]);
+    assert_eq!(parse_version("abc123def456"), [0, 0, 0]);
+    assert_eq!(parse_version(""), [0, 0, 0]);
+}
+
+#[test]
+fn replies_wait_for_durable_records() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.hello(0, 1, t, 173);
+    // SET_PASSWORD: no OK before the write is answered ok.
+    assert_eq!(
+        h.rx(0, 1, t, &chunks(OP_SET_PASSWORD, 1, PW, 173)[0]),
+        Rx::Meshkeep
+    );
+    assert!(h.s.poll().is_none());
+    assert!(h.s.output_ready());
+    let (k, v) = h.s.poll_output().unwrap();
+    assert_eq!((k.class, v.len()), (CLASS_PASSWORD, 50));
+    assert!(h.s.poll().is_none());
+    // A failed write: retried after 1 s, the reply still held.
+    h.s.persist_done(at(0), false);
+    assert!(h.s.poll().is_none());
+    assert!(h.s.poll_output().is_none());
+    assert_eq!(h.s.next_deadline(), Some(1_000));
+    h.s.tick(at(999));
+    assert!(h.s.poll_output().is_none());
+    h.s.tick(at(1_000));
+    assert!(h.s.poll_output().is_some());
+    h.s.persist_done(at(1_000), false);
+    assert_eq!(h.s.next_deadline(), Some(11_000));
+    h.s.tick(at(11_000));
+    assert!(h.s.poll_output().is_some());
+    h.s.persist_done(at(11_000), true);
+    assert_eq!(h.s.poll().unwrap().frame, [0x50, 9, 1, OK]);
+
+    // DENIED waits for the failure count too.
+    h.s.session_end(t, 1);
+    h.hello(0, 2, t, 173);
+    h.rx(20_000, 2, t, &chunks(OP_UNLOCK, 4, WRONG, 173)[0]);
+    assert!(h.s.poll().is_none());
+    let (_, v) = h.s.poll_output().unwrap();
+    assert_eq!(v[49], 1);
+    // Meanwhile another client's DEPOT_INFO is not held up.
+    h.hello(20_000, 3, t, 173);
+    h.rx(20_000, 3, t, &[0xD0, OP_DEPOT_INFO, 5]);
+    assert_eq!(h.s.poll().unwrap().client, 3);
+    assert!(h.s.poll().is_none());
+    h.s.persist_done(at(20_000), true);
+    assert_eq!(h.s.poll().unwrap().frame, [0x50, 8, 4, DENIED]);
+
+    // Four failures in a row set the fault bit; a success clears it.
+    h.claim_again(2, t);
+    h.rx(30_000, 2, t, &cmd(OP_DEPOT_SETTINGS, 6, &[0, 11]));
+    let mut ms = 30_000;
+    for _ in 0..4 {
+        h.s.tick(at(ms));
+        assert!(h.s.poll_output().is_some());
+        h.s.persist_done(at(ms), false);
+        ms = h.s.next_deadline().unwrap();
+    }
+    assert_eq!(h.s.faults(), 1);
+    assert_eq!(ms, 30_000 + 1_000 + 10_000 + 60_000 + 600_000);
+    assert!(h.s.poll().is_none());
+    h.s.tick(at(ms));
+    h.s.poll_output().unwrap();
+    h.s.persist_done(at(ms), true);
+    assert_eq!(h.s.faults(), 0);
+    assert_eq!(h.s.poll().unwrap().frame, [0x50, 0x0D, 6, OK]);
+    assert_eq!(
+        h.s.settings(),
+        Settings {
+            espnow: 0,
+            channel: 11
+        }
+    );
+}
+
+#[test]
+fn configure_persists_the_record() {
+    let mut h = depot();
+    let t = Transport::OwnAp;
+    h.claim(1, t);
+    let rec = record(D);
+    for f in &configure(CFG_DEPOT_CHANNEL, &rec, 1, 173) {
+        assert_eq!(h.rx(0, 1, t, f), Rx::Meshkeep);
+    }
+    assert_eq!(h.s.poll().unwrap().frame[3], CONTINUE);
+    assert!(h.s.poll().is_none());
+    let (k, v) = h.s.poll_output().unwrap();
+    assert_eq!(k, key(CLASS_DEPOT_RECORD, D));
+    assert_eq!((v[0], &v[1..]), (1, &rec[..]));
+    h.s.persist_done(at(0), true);
+    assert_eq!(h.s.poll().unwrap().frame[3], OK);
+    // The same record again writes nothing.
+    assert_eq!(
+        h.chunked(0, 1, t, &configure(CFG_DEPOT_CHANNEL, &rec, 2, 173))[3],
+        OK
+    );
+    assert!(h.s.poll_output().is_none());
+    // A refused record: the node's error, nothing written.
+    let r = h.chunked(0, 1, t, &configure(CFG_DEPOT_CHANNEL, &rec[..100], 3, 173));
+    assert_eq!(r[3], 0x85);
+    assert!(h.s.poll_output().is_none());
+    // Removal deletes it; removing it again writes nothing.
+    assert_eq!(
+        h.rx(0, 1, t, &configure(CFG_DEPOT_REMOVE, &D, 4, 173)[0]),
+        Rx::Meshkeep
+    );
+    assert!(h.s.poll().is_none());
+    let (k, v) = h.s.poll_output().unwrap();
+    assert_eq!((k, v.len()), (key(CLASS_DEPOT_RECORD, D), 0));
+    h.s.persist_done(at(0), true);
+    assert_eq!(h.s.poll().unwrap().frame[3], OK);
+    assert_eq!(
+        h.status(0, 1, t, &configure(CFG_DEPOT_REMOVE, &D, 5, 173)[0]),
+        OK
+    );
+    // Kinds 2 and 3 come with #75.
+    assert_eq!(
+        h.status(0, 1, t, &configure(CFG_INVITE, b"MESHKEEP:", 6, 173)[0]),
+        UNKNOWN_OP
+    );
+    assert_eq!(
+        h.status(0, 1, t, &configure(CFG_REMOVE_CHANNEL, &[1], 7, 173)[0]),
+        UNKNOWN_OP
+    );
+    assert_eq!(h.status(0, 1, t, &configure(9, &[1], 8, 173)[0]), BAD_FRAME);
+}
+
+#[test]
+fn restored_records_come_back() {
+    let rec = record(D);
+    let mut h = depot();
+    let mut v = vec![1];
+    v.extend_from_slice(&rec);
+    assert_eq!(h.s.restore(&key(CLASS_DEPOT_RECORD, D), &v), Ok(true));
+    assert_eq!(h.s.depot_records().collect::<Vec<_>>(), [&rec[..]]);
+    assert_eq!(
+        h.s.restore(&key(CLASS_SETTINGS, [0; 4]), &[1, 0, 13]),
+        Ok(true)
+    );
+    assert_eq!(
+        h.s.settings(),
+        Settings {
+            espnow: 0,
+            channel: 13
+        }
+    );
+    assert_eq!(h.s.restore(&key(1, [0; 4]), &[1]), Ok(false));
+    // Newer records are kept and never written over.
+    let other = [9, 9, 9, 9];
+    assert_eq!(
+        h.s.restore(&key(CLASS_DEPOT_RECORD, other), &[2, 1]),
+        Err(Error::UnknownVersion)
+    );
+    // A damaged password record locks the depot instead of opening it.
+    assert!(
+        h.s.restore(&key(CLASS_PASSWORD, [0; 4]), &[1, 2, 3])
+            .is_err()
+    );
+    let t = Transport::Serial;
+    h.hello(0, 1, t, 173);
+    let info = h.ask(0, 1, t, &cmd(OP_DEPOT_INFO, 1, &[]));
+    assert_eq!(info[4], 1);
+    assert_eq!(
+        h.status(0, 1, t, &chunks(OP_SET_PASSWORD, 1, PW, 173)[0]),
+        LOCKED
+    );
+    assert_eq!(h.status(0, 1, t, &chunks(OP_UNLOCK, 1, PW, 173)[0]), DENIED);
+    assert!(h.s.poll_output().is_none());
+}
+
+#[test]
+fn unlock_lifetime() {
+    let t = Transport::Serial;
+    let channel = |h: &mut H, ms: Millis, client: u8| {
+        h.status(ms, client, t, &cmd(OP_DEPOT_CHANNEL, 1, &[0]))
+    };
+
+    // HELLO ends it.
+    let mut h = depot();
+    h.claim(1, t);
+    assert_eq!(channel(&mut h, 0, 1), OK);
+    h.hello(0, 1, t, 173);
+    assert_eq!(channel(&mut h, 0, 1), LOCKED);
+
+    // So does the end of the session, and a stock handshake command.
+    h.claim_again(1, t);
+    h.s.session_end(t, 1);
+    h.hello(0, 1, t, 173);
+    assert_eq!(channel(&mut h, 0, 1), LOCKED);
+    h.claim_again(1, t);
+    assert_eq!(h.rx(0, 1, t, &[CMD_DEVICE_QUERY, 3]), Rx::Stock);
+    assert_eq!(channel(&mut h, 0, 1), NO_SESSION);
+
+    // Ten minutes with no depot op; any depot op restarts the time.
+    h.claim_again(1, t);
+    assert_eq!(channel(&mut h, 599_999, 1), OK);
+    assert_eq!(h.status(1_199_000, 1, t, &cmd(OP_DEPOT_INFO, 1, &[])), OK);
+    assert_eq!(channel(&mut h, 1_798_999, 1), OK);
+    assert_eq!(channel(&mut h, 2_398_999, 1), LOCKED);
+
+    // A second client is not unlocked by the first.
+    let mut h = depot();
+    h.claim(1, Transport::Serial);
+    h.hello(0, 2, Transport::Ble, 173);
+    assert_eq!(channel(&mut h, 0, 1), OK);
+    assert_eq!(
+        h.status(0, 2, Transport::Ble, &cmd(OP_DEPOT_CHANNEL, 1, &[0])),
+        LOCKED
+    );
+    let info = h.ask(0, 2, Transport::Ble, &cmd(OP_DEPOT_INFO, 1, &[]));
+    assert_eq!((info[4], info[5], info[6]), (1, 0, 1));
+    // A new password ends other unlocks.
+    h.claim_again(2, Transport::Ble);
+    assert_eq!(
+        h.status(
+            0,
+            2,
+            Transport::Ble,
+            &chunks(OP_SET_PASSWORD, 1, b"another one", 173)[0]
+        ),
+        OK
+    );
+    assert_eq!(channel(&mut h, 0, 1), LOCKED);
+}
+
+#[test]
+fn depot_reset() {
+    let mut h = depot();
+    h.claim(1, Transport::Ble);
+    h.hello(0, 2, Transport::OwnAp, 173);
+    h.hello(0, 3, Transport::Serial, 173);
+    assert_eq!(
+        h.status(0, 1, Transport::Ble, &cmd(OP_DEPOT_RESET, 1, WIPE)),
+        NOT_ALLOWED
+    );
+    assert_eq!(
+        h.status(0, 2, Transport::OwnAp, &cmd(OP_DEPOT_RESET, 1, WIPE)),
+        NOT_ALLOWED
+    );
+    assert_eq!(
+        h.status(0, 3, Transport::Serial, &cmd(OP_DEPOT_RESET, 1, b"WIPX")),
+        BAD_FRAME
+    );
+    assert_eq!(
+        h.status(0, 3, Transport::Serial, &cmd(OP_DEPOT_RESET, 1, b"WIPEE")),
+        BAD_FRAME
+    );
+    h.rx(0, 3, Transport::Serial, &cmd(OP_DEPOT_RESET, 7, WIPE));
+    let r = h.s.poll().unwrap();
+    assert_eq!(
+        r,
+        Reply {
+            transport: Transport::Serial,
+            client: 3,
+            frame: vec![0x50, 0x0B, 7, OK],
+            wipe: true
+        }
+    );
+    assert!(h.s.poll_output().is_none());
+    // Nothing more until the reboot.
+    assert_eq!(
+        h.status(0, 1, Transport::Ble, &cmd(OP_DEPOT_CHANNEL, 1, &[0])),
+        LOCKED
+    );
+}
+
+#[test]
+fn frames_and_hello() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    // Not Meshkeep.
+    assert_eq!(h.rx(0, 1, t, &[]), Rx::Stock);
+    assert_eq!(h.rx(0, 1, t, &[0x16]), Rx::Stock);
+    assert!(h.s.poll().is_none());
+    // Too short to carry an op and tag.
+    assert_eq!(h.ask(0, 1, t, &[0xD0, 1]), [0x50, 1, 0, BAD_FRAME]);
+    // HELLO with F outside 64 to 173, a wrong magic, or no F.
+    assert_eq!(h.status(0, 1, t, &hello(1, 63)), BAD_FRAME);
+    assert_eq!(h.status(0, 1, t, &hello(1, 174)), BAD_FRAME);
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_HELLO, 1, b"MX\x01\x81\xad")),
+        BAD_FRAME
+    );
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_HELLO, 1, b"MK\x01\x81")),
+        BAD_FRAME
+    );
+    assert_eq!(h.status(0, 1, t, &cmd(OP_DEPOT_INFO, 1, &[])), NO_SESSION);
+    h.hello(0, 1, t, 64);
+    // Ops of #75 and unknown ops.
+    for op in [
+        OP_STATUS,
+        OP_SET_CLOCK,
+        OP_COMMAND,
+        OP_READ_EVENTS,
+        0x0E,
+        0xFF,
+    ] {
+        assert_eq!(h.status(0, 1, t, &cmd(op, 1, &[0, 1, 1])), UNKNOWN_OP);
+    }
+    // A depot without ESP-NOW reports 0 and 0 and refuses settings.
+    let mut h = H::new(Config {
+        depot: true,
+        espnow: false,
+    });
+    h.claim(1, t);
+    let info = h.ask(0, 1, t, &cmd(OP_DEPOT_INFO, 1, &[]));
+    assert_eq!(info.len(), 4 + 21);
+    assert_eq!(&info[23..], [0, 0]);
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_DEPOT_SETTINGS, 1, &[1])),
+        BAD_FRAME
+    );
+    // Announcements: channels, then the node's entries.
+    let r = h.ask(0, 1, t, &cmd(OP_DEPOT_ANNOUNCEMENTS, 1, &[0]));
+    assert_eq!(r, [0x50, 0x0C, 1, OK, 0]);
+}
+
+#[test]
+fn settings_are_appended() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    assert_eq!(h.status(0, 1, t, &cmd(OP_DEPOT_SETTINGS, 1, &[1, 6])), OK);
+    // A shorter body leaves the channel as it was.
+    assert_eq!(h.status(0, 1, t, &cmd(OP_DEPOT_SETTINGS, 2, &[0])), OK);
+    assert_eq!(
+        h.s.settings(),
+        Settings {
+            espnow: 0,
+            channel: 6
+        }
+    );
+    // The same settings again write nothing.
+    assert_eq!(
+        h.rx(0, 1, t, &cmd(OP_DEPOT_SETTINGS, 3, &[0, 6])),
+        Rx::Meshkeep
+    );
+    assert!(h.s.poll_output().is_none());
+    assert_eq!(h.s.poll().unwrap().frame[3], OK);
+    // A body longer than this radio knows is refused.
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_DEPOT_SETTINGS, 4, &[1, 6, 0])),
+        BAD_FRAME
+    );
+    let info = h.ask(0, 1, t, &cmd(OP_DEPOT_INFO, 1, &[]));
+    assert_eq!(&info[23..], [0, 6]);
+}

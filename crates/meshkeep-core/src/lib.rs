@@ -25,6 +25,8 @@ pub mod message;
 pub mod outbox;
 #[cfg(feature = "alloc")]
 pub mod paths;
+#[cfg(feature = "alloc")]
+pub mod proto;
 pub mod raw;
 pub mod record;
 #[cfg(feature = "alloc")]

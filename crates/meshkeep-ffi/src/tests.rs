@@ -314,6 +314,7 @@ fn platform_copy(p: &mk_platform) -> mk_platform {
         panic: p.panic,
         store: p.store,
         own_prefix: p.own_prefix,
+        features: p.features,
     }
 }
 
@@ -360,19 +361,23 @@ fn the_c_entry_points_drive_a_depot() {
         panic: Some(c_panic),
         store: &ops,
         own_prefix: PREFIX,
+        features: 0,
     };
     let mut c: *mut mk_core = core::ptr::null_mut();
     unsafe {
         assert_eq!(mk_init(0, 9, &platform, &mut c), MK_ERR_ABI);
         assert_eq!(mk_init(1, 2, &platform, &mut c), MK_ERR_ABI);
-        assert_eq!(mk_init(0, 2, core::ptr::null(), &mut c), MK_ERR_ARG);
+        assert_eq!(
+            mk_init(0, MK_ABI_MINOR, core::ptr::null(), &mut c),
+            MK_ERR_ARG
+        );
         // The panic hook is required.
         let no_panic = mk_platform {
             panic: None,
             ..platform_copy(&platform)
         };
-        assert_eq!(mk_init(0, 2, &no_panic, &mut c), MK_ERR_ARG);
-        assert_eq!(mk_init(0, 2, &platform, &mut c), MK_OK);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &no_panic, &mut c), MK_ERR_ARG);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
         let t0 = mk_now {
             mono_ms: 0,
             unix_s: 0,
@@ -411,7 +416,7 @@ fn the_c_entry_points_drive_a_depot() {
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!((st.roles, st.held_packets, st.rx_taken), (2, 1, 1));
-        assert_eq!(st.abi_version, 2);
+        assert_eq!(st.abi_version, 3);
         assert_eq!(st.capabilities, MK_CAP_DEPOT);
         let t2 = mk_now {
             mono_ms: 25_000,
@@ -426,7 +431,7 @@ fn the_c_entry_points_drive_a_depot() {
         );
         assert_eq!(class, MK_TX_ANNOUNCE);
         assert_ne!(mk_next_deadline(c), MK_NO_DEADLINE);
-        assert_eq!(mk_abi_version(), 2);
+        assert_eq!(mk_abi_version(), 3);
     }
 }
 
@@ -456,6 +461,9 @@ fn the_c_fixtures_are_current() {
     s.push_str(&hex_array("FIX_DEPOT_PROVISIONING", &provisioning()));
     s.push_str(&hex_array("FIX_SEALED_GRP_DATA", &sealed_grp()));
     s.push_str(&hex_array("FIX_OWN_PREFIX", &PREFIX));
+    s.push_str(&hex_array("FIX_DEPOT_RECORD_PATHS", &record_with_paths()));
+    s.push_str(&hex_array("FIX_PATHS_DIGEST", &record_paths_digest()));
+    s.push_str(&hex_array("FIX_PASSWORD", PASSWORD));
     s.push_str(&alloc::format!(
         "static const char FIX_INVITE[] = \"{}\";\n",
         invite_text()
@@ -589,6 +597,7 @@ fn a_callback_that_calls_back_in_gets_an_error() {
         panic: Some(c_panic),
         store: core::ptr::null(),
         own_prefix: PREFIX,
+        features: 0,
     };
     let t = mk_now {
         mono_ms: 0,
@@ -598,7 +607,7 @@ fn a_callback_that_calls_back_in_gets_an_error() {
     // SAFETY: valid platform and buffers. Starting a member draws random
     // bytes, and the hook ticks the node from inside the call.
     unsafe {
-        assert_eq!(mk_init(0, 2, &platform, &mut core_ptr), MK_OK);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut core_ptr), MK_OK);
         assert_eq!(
             mk_configure(core_ptr, t, MK_CFG_INVITE, invite.as_ptr(), invite.len()),
             MK_OK
@@ -889,4 +898,354 @@ fn status_reports_log_space_and_running_time() {
     assert_eq!(s.store_bytes, 40 * 4096);
     assert!(s.store_used > 0);
     assert!(s.running_s >= 5);
+}
+
+// ---- the companion sub-protocol through the C entry points ----
+
+/// A depot channel record with three 32-hop area paths: 185 bytes, so two
+/// `CONFIGURE` parts at F = 173.
+pub fn record_with_paths() -> Vec<u8> {
+    let mut p = [0xABu8; 33];
+    p[0] = 32;
+    let r = record_for(SECRET, DEPOT.0, &[&p, &p, &p]);
+    assert_eq!(r.len(), 185);
+    r
+}
+
+pub const PASSWORD: &[u8] = b"correct horse";
+
+/// The digest `DEPOT_CHANNEL` reports for [`record_with_paths`].
+pub fn record_paths_digest() -> [u8; 4] {
+    meshkeep_core::depot::Provisioning::from_bytes(&record_with_paths())
+        .unwrap()
+        .paths_digest()
+}
+
+fn ms(t: u64) -> mk_now {
+    mk_now {
+        mono_ms: t,
+        unix_s: 0,
+    }
+}
+
+/// The host's record store, as a firmware keeps it.
+#[derive(Default)]
+struct Records(Vec<([u8; MK_KEY_LEN], Vec<u8>)>);
+
+impl Records {
+    /// Answers every persist `ok`, keeping or deleting the record.
+    unsafe fn drain(&mut self, c: *mut mk_core, t: u64) -> usize {
+        let (mut kind, mut key, mut len) = (0u8, [0u8; MK_KEY_LEN], 0usize);
+        let mut buf = [0u8; MK_RECORD_MAX];
+        let mut n = 0;
+        loop {
+            // SAFETY: the buffers are valid for their lengths.
+            let r = unsafe {
+                mk_poll_output(
+                    c,
+                    &mut kind,
+                    key.as_mut_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut len,
+                )
+            };
+            assert!(r >= 0);
+            if r == 0 {
+                return n;
+            }
+            if kind != MK_OUT_PERSIST {
+                continue;
+            }
+            n += 1;
+            self.0.retain(|(k, _)| *k != key);
+            if len > 0 {
+                self.0.push((key, buf[..len].to_vec()));
+            }
+            // SAFETY: `c` is the node.
+            assert_eq!(unsafe { mk_persist_done(c, ms(t), true) }, MK_OK);
+        }
+    }
+
+    fn get(&self, class: u8) -> Option<&Vec<u8>> {
+        self.0.iter().find(|(k, _)| k[0] == class).map(|(_, v)| v)
+    }
+}
+
+/// Sends a frame; returns the reply once every write is answered.
+unsafe fn ask(
+    c: *mut mk_core,
+    recs: &mut Records,
+    t: u64,
+    client: u8,
+    tr: u8,
+    f: &[u8],
+) -> Vec<u8> {
+    // SAFETY: `c` is the node; the buffers are valid.
+    unsafe {
+        assert_eq!(mk_proto_rx(c, ms(t), tr, client, f.as_ptr(), f.len()), 1);
+        recs.drain(c, t);
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+        let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+        let r = mk_proto_poll(
+            c,
+            ms(t),
+            &mut via,
+            &mut who,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+            &mut flags,
+        );
+        assert_eq!((r, via, who, flags), (1, tr, client, 0));
+        buf[..len].to_vec()
+    }
+}
+
+fn depot_platform(seed: &mut Xorshift, ops: &mk_storage_ops) -> mk_platform {
+    mk_platform {
+        size: core::mem::size_of::<mk_platform>() as u32,
+        ctx: (seed as *mut Xorshift).cast(),
+        random: Some(c_random),
+        alloc: Some(c_alloc),
+        free: Some(c_free),
+        heap_budget: 0,
+        log: None,
+        panic: Some(c_panic),
+        store: ops,
+        own_prefix: PREFIX,
+        features: MK_FEATURE_ESPNOW,
+    }
+}
+
+const OPS: mk_storage_ops = mk_storage_ops {
+    ctx: core::ptr::null_mut(),
+    block_size: 4096,
+    block_count: 40,
+    prog_size: 4,
+    read: None,
+    prog: None,
+    erase: None,
+    sync: None,
+};
+
+#[test]
+fn the_c_entry_points_claim_and_add_byte_for_byte() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0190_0000_0001);
+    let platform = depot_platform(&mut seed, &OPS);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let rec = record_with_paths();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, 0x81, 173];
+        assert_eq!(
+            mk_proto_rx(c, ms(0), ser, 1, hello.as_ptr(), 8),
+            MK_ERR_STATE
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(mk_proto_rx(c, ms(0), 4, 1, hello.as_ptr(), 8), MK_ERR_ARG);
+
+        // The stock handshake is not Meshkeep.
+        assert_eq!(mk_proto_rx(c, ms(0), ser, 1, [22u8, 3].as_ptr(), 2), 0);
+
+        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 3, 0, 0, 0];
+        for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
+            want.extend_from_slice(&v.to_le_bytes());
+        }
+        want.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x81, 0x00, 0x04, 0x02, 0, 0]);
+        want.extend_from_slice(&[0; 12]);
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &hello), want);
+
+        // No password, not unlocked, serial, 0 of 9 channels, running, no log
+        // until the first channel, ESP-NOW on channel 1.
+        let r = ask(c, &mut recs, 0, 1, ser, &[0xD0, 0x07, 0x11]);
+        assert_eq!(
+            r,
+            [
+                0x50, 0x07, 0x11, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1
+            ]
+        );
+
+        let mut f = alloc::vec![0xD0, 0x09, 0x12, 0, 1];
+        f.extend_from_slice(PASSWORD);
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &f), [0x50, 0x09, 0x12, 0]);
+        assert_eq!(recs.get(MK_CLASS_PASSWORD).unwrap().len(), 50);
+
+        let mut p0 = alloc::vec![0xD0, 0x04, 0x13, 0, 2, 1];
+        p0.extend_from_slice(&rec[..167]);
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &p0), [0x50, 0x04, 0x13, 1, 0]);
+        let mut p1 = alloc::vec![0xD0, 0x04, 0x13, 1, 2];
+        p1.extend_from_slice(&rec[167..]);
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &p1), [0x50, 0x04, 0x13, 0]);
+        let stored = recs.get(MK_CLASS_DEPOT_RECORD).unwrap();
+        assert_eq!((stored[0], &stored[1..]), (1, &rec[..]));
+        let epoch = recs.get(CLASS_DEPOT).unwrap();
+        let e = [epoch[2], epoch[3]];
+
+        let r = ask(c, &mut recs, 0, 1, ser, &[0xD0, 0x0A, 0x14, 0]);
+        let mut want = alloc::vec![0x50, 0x0A, 0x14, 0, 1, rec[0]];
+        want.extend_from_slice(&DEPOT.0);
+        want.extend_from_slice(&e);
+        want.extend_from_slice(&[0; 8]);
+        want.push(3);
+        want.extend_from_slice(&record_paths_digest());
+        assert_eq!(r, want);
+
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &hello)[3], 0);
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &[0xD0, 0x0A, 0x16, 0])[3], 7);
+
+        // Settings over BLE after an unlock; they take effect at once.
+        let ble = MK_TRANSPORT_BLE;
+        let (mut on, mut ch) = (9u8, 9u8);
+        assert_eq!(mk_depot_settings_read(c, &mut on, &mut ch), MK_OK);
+        assert_eq!((on, ch), (1, 1));
+        ask(c, &mut recs, 0, 2, ble, &hello);
+        let mut u = alloc::vec![0xD0, 0x08, 0x20, 0, 1];
+        u.extend_from_slice(PASSWORD);
+        assert_eq!(ask(c, &mut recs, 0, 2, ble, &u)[3], 0);
+        assert_eq!(
+            ask(c, &mut recs, 0, 2, ble, &[0xD0, 0x0D, 0x21, 0, 6])[3],
+            0
+        );
+        assert_eq!(mk_depot_settings_read(c, &mut on, &mut ch), MK_OK);
+        assert_eq!((on, ch), (0, 6));
+        assert_eq!(mk_proto_session_end(c, ble, 2), MK_OK);
+
+        // A reboot: the records come back and the channel with them.
+        let stored = core::mem::take(&mut recs.0);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &stored {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        recs.0 = stored;
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(mk_depot_settings_read(c, &mut on, &mut ch), MK_OK);
+        assert_eq!((on, ch), (0, 6));
+        let mut d = mk_depot_channel::default();
+        assert_eq!(mk_depot_channel_read(c, 0, &mut d), 1);
+        // The RAM log draws a new epoch at each start until the flash store.
+        assert_eq!(d.depot_id, DEPOT.0);
+        let e = d.store_epoch.to_le_bytes();
+        ask(c, &mut recs, 0, 3, ble, &hello);
+        assert_eq!(ask(c, &mut recs, 0, 3, ble, &[0xD0, 0x07, 1])[4], 1);
+        assert_eq!(ask(c, &mut recs, 0, 3, ble, &u)[3], 0);
+        let r = ask(c, &mut recs, 0, 3, ble, &[0xD0, 0x0A, 0x22, 0]);
+        assert_eq!(&r[4..12], &[1, rec[0], 0x11, 0x22, 0x33, 0x44, e[0], e[1]]);
+
+        // DEPOT_RESET is serial only, and comes with the wipe flag.
+        let wipe = [0xD0, 0x0B, 0x30, b'W', b'I', b'P', b'E'];
+        assert_eq!(ask(c, &mut recs, 0, 3, ble, &wipe)[3], 9);
+        ask(c, &mut recs, 0, 4, ser, &hello);
+        assert_eq!(mk_proto_rx(c, ms(0), ser, 4, wipe.as_ptr(), 7), 1);
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+        let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+        assert_eq!(
+            mk_proto_poll(
+                c,
+                ms(0),
+                &mut via,
+                &mut who,
+                buf.as_mut_ptr(),
+                2,
+                &mut len,
+                &mut flags
+            ),
+            MK_ERR_BUFFER
+        );
+        assert_eq!(len, 4);
+        assert_eq!(
+            mk_proto_poll(
+                c,
+                ms(0),
+                &mut via,
+                &mut who,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len,
+                &mut flags
+            ),
+            1
+        );
+        assert_eq!(
+            (via, who, flags, &buf[..len]),
+            (ser, 4, MK_PROTO_WIPE, &[0x50, 0x0B, 0x30, 0][..])
+        );
+        assert_eq!(recs.drain(c, 0), 0);
+    }
+}
+
+#[test]
+fn a_failed_password_write_holds_the_reply_and_the_transmits() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0190_0000_0002);
+    let platform = depot_platform(&mut seed, &OPS);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        let mut recs = Records::default();
+        ask(
+            c,
+            &mut recs,
+            0,
+            1,
+            ser,
+            &[0xD0, 0x01, 1, b'M', b'K', 1, 0x81, 64],
+        );
+        let mut f = alloc::vec![0xD0, 0x09, 2, 0, 1];
+        f.extend_from_slice(PASSWORD);
+        assert_eq!(mk_proto_rx(c, ms(0), ser, 1, f.as_ptr(), f.len()), 1);
+        let out = |key: &mut [u8; MK_KEY_LEN]| {
+            let (mut kind, mut len) = (0u8, 0usize);
+            let mut buf = [0u8; MK_RECORD_MAX];
+            mk_poll_output(
+                c,
+                &mut kind,
+                key.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len,
+            )
+        };
+        let mut frame = [0u8; MK_PROTO_FRAME_MAX];
+        let poll = |t, frame: &mut [u8; MK_PROTO_FRAME_MAX]| {
+            let (mut via, mut who, mut flags, mut len) = (0u8, 0u8, 0u8, 0usize);
+            mk_proto_poll(
+                c,
+                ms(t),
+                &mut via,
+                &mut who,
+                frame.as_mut_ptr(),
+                frame.len(),
+                &mut len,
+                &mut flags,
+            )
+        };
+        let mut key = [0u8; MK_KEY_LEN];
+        assert_eq!(out(&mut key), 1);
+        // Nothing else while the write is out, and no transmit.
+        let mut tx = [0u8; MK_TX_MAX];
+        let mut class = 0u8;
+        let mut tl = 0usize;
+        assert_eq!(
+            mk_poll_tx(c, ms(0), tx.as_mut_ptr(), tx.len(), &mut tl, &mut class),
+            0
+        );
+        assert_eq!(mk_persist_done(c, ms(0), false), MK_OK);
+        assert_eq!(poll(0, &mut frame), 0);
+        assert_eq!(mk_next_deadline(c), 1_000);
+        assert_eq!(mk_tick(c, ms(1_000)), MK_OK);
+        assert_eq!(out(&mut key), 1);
+        assert_eq!(key[0], MK_CLASS_PASSWORD);
+        assert_eq!(mk_persist_done(c, ms(1_000), true), MK_OK);
+        assert_eq!(poll(1_000, &mut frame), 1);
+        assert_eq!(&frame[..4], &[0x50, 0x09, 2, 0]);
+    }
 }
