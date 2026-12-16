@@ -1351,6 +1351,7 @@ fn provisioning_bytes_and_revocation_by_invite_version() {
         depots: heapless::Vec::from_slice(&[ID]).unwrap(),
         region: heapless::String::new(),
         event_name: heapless::String::new(),
+        espnow_channel: None,
     };
     let update = InviteUpdate {
         version: 2,

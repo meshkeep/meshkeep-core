@@ -631,6 +631,30 @@
         "transport_codes": "65eb0000",
         "raw_scoped_flood_packet": "1865eb000040be9a29a1005bb2421371e1a0119b5345dfcd8ec49e86f3f3a72319dd2c372369810144fb06e1e5bc7013cd8780add191f53bd5b31da637f78c03f25fcaddf897c9086f"
       }
+    },
+    {
+      "id": "invite-espnow-channel",
+      "title": "Invite with ESP-NOW channel",
+      "note": "The invite vector with the optional ESP-NOW channel byte (6) as its last byte.",
+      "inputs": {
+        "format": 1,
+        "invite_version": 3,
+        "channel_secret": "000102030405060708090a0b0c0d0e0f",
+        "valid_from": 1800000000,
+        "valid_until": 1800172800,
+        "depot_ids": [
+          "01020304",
+          "05060708"
+        ],
+        "region": "#reading-half-k3f9",
+        "event_name": "Reading Half",
+        "espnow_channel": 6
+      },
+      "outputs": {
+        "length": 69,
+        "bytes": "010300000102030405060708090a0b0c0d0e0f00d2496b00754c6b020102030405060708122372656164696e672d68616c662d6b3366390c52656164696e672048616c6606",
+        "text": "MESHKEEP:AEBQAAABAIBQIBIGA4EASCQLBQGQ4DYA2JEWWADVJRVQEAICAMCAKBQHBAJCG4TFMFSGS3THFVUGC3DGFVVTGZRZBRJGKYLENFXGOICIMFWGMBQ"
+      }
     }
   ]
 }

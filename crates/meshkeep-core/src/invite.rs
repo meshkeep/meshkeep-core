@@ -19,8 +19,12 @@ const MAX_DEPOTS: usize = 8;
 const MAX_REGION: usize = 30;
 const MAX_NAME: usize = 32;
 /// format + version + secret + valid from + valid until + depot count
-/// + depot IDs + region length + region + name length + name.
-const MAX_BYTES: usize = 1 + 2 + 16 + 4 + 4 + 1 + 4 * MAX_DEPOTS + 1 + MAX_REGION + 1 + MAX_NAME;
+/// + depot IDs + region length + region + name length + name
+/// + optional ESP-NOW channel.
+const MAX_BYTES: usize =
+    1 + 2 + 16 + 4 + 4 + 1 + 4 * MAX_DEPOTS + 1 + MAX_REGION + 1 + MAX_NAME + 1;
+const ESPNOW_CHANNEL_MIN: u8 = 1;
+const ESPNOW_CHANNEL_MAX: u8 = 13;
 /// A region is `#` plus the slug plus `-` plus the suffix, at most 30 in all.
 const REGION_SUFFIX_LEN: usize = 4;
 const REGION_SLUG_MAX: usize = MAX_REGION - 1 - 1 - REGION_SUFFIX_LEN;
@@ -37,6 +41,9 @@ pub struct Invite {
     pub depots: heapless::Vec<DepotId, MAX_DEPOTS>,
     pub region: heapless::String<MAX_REGION>,
     pub event_name: heapless::String<MAX_NAME>,
+    /// The depots' ESP-NOW channel, 1 to 13. `None` means absent, which
+    /// readers take as channel 1. Only `Some(c)` with `c != 1` is encoded.
+    pub espnow_channel: Option<u8>,
 }
 
 /// A new invite version for the same channel, sent without the secret.
@@ -51,6 +58,7 @@ impl Invite {
     /// Encodes the invite. Fails if the region name breaks the rules.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         validate_region(&self.region)?;
+        validate_espnow_channel(self.espnow_channel)?;
         Ok(self.encode())
     }
 
@@ -93,9 +101,19 @@ impl Invite {
         let mut event_name = heapless::String::new();
         let _ = event_name.push_str(name_str);
 
-        if r.pos != b.len() {
-            return Err(Error::BadLength);
-        }
+        // The optional ESP-NOW channel is the last byte, if any.
+        let espnow_channel = match b.len() - r.pos {
+            0 => None,
+            1 => {
+                let c = r.u8()?;
+                if !(ESPNOW_CHANNEL_MIN..=ESPNOW_CHANNEL_MAX).contains(&c) {
+                    return Err(Error::Invalid("ESP-NOW channel"));
+                }
+                // Channel 1 is the default, so it is not kept.
+                (c != 1).then_some(c)
+            }
+            _ => return Err(Error::BadLength),
+        };
         Ok(Self {
             version,
             secret,
@@ -104,6 +122,7 @@ impl Invite {
             depots,
             region,
             event_name,
+            espnow_channel,
         })
     }
 
@@ -139,6 +158,23 @@ impl Invite {
         let mut buf = [0u8; MAX_BYTES];
         let n = base32_decode(body, &mut buf)?;
         Self::from_bytes(&buf[..n])
+    }
+
+    /// A reissue of this invite with one more depot appended. The version
+    /// goes up by one; everything else, including the ESP-NOW channel, is kept.
+    /// Fails with `TooLong` when the invite already holds 8 depots, and with
+    /// `Invalid` when `d` is already listed.
+    pub fn with_depot(&self, d: DepotId) -> Result<Invite, Error> {
+        if self.depots.contains(&d) {
+            return Err(Error::Invalid("depot already listed"));
+        }
+        let mut next = self.clone();
+        next.depots.push(d).map_err(|_| Error::TooLong)?;
+        next.version = self
+            .version
+            .checked_add(1)
+            .ok_or(Error::Invalid("invite version"))?;
+        Ok(next)
     }
 
     /// True if `unix` is inside the validity window, both ends included.
@@ -179,6 +215,9 @@ impl Invite {
         out.extend_from_slice(self.region.as_bytes());
         out.push(self.event_name.len() as u8);
         out.extend_from_slice(self.event_name.as_bytes());
+        if let Some(c) = self.espnow_channel.filter(|&c| c != 1) {
+            out.push(c);
+        }
         out
     }
 }
@@ -205,6 +244,16 @@ pub fn validate_region(name: &str) -> Result<(), Error> {
         return Err(Error::Invalid("region characters"));
     }
     Ok(())
+}
+
+/// Checks the optional ESP-NOW channel: absent, or 1 to 13.
+pub fn validate_espnow_channel(channel: Option<u8>) -> Result<(), Error> {
+    match channel {
+        Some(c) if !(ESPNOW_CHANNEL_MIN..=ESPNOW_CHANNEL_MAX).contains(&c) => {
+            Err(Error::Invalid("ESP-NOW channel"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Makes a region name from an event name: lower case, `a-z0-9` kept, other
@@ -348,6 +397,7 @@ mod tests {
             depots,
             region,
             event_name,
+            espnow_channel: None,
         }
     }
 
@@ -448,8 +498,107 @@ mod tests {
         let mut bytes = sample().to_bytes().unwrap();
         let short = bytes[..bytes.len() - 1].to_vec();
         assert_eq!(Invite::from_bytes(&short).err(), Some(Error::Truncated));
-        bytes.push(0);
+        bytes.extend_from_slice(&[6, 6]);
         assert_eq!(Invite::from_bytes(&bytes).err(), Some(Error::BadLength));
+    }
+
+    #[test]
+    fn espnow_channel_round_trips() {
+        let mut inv = sample();
+        inv.espnow_channel = Some(6);
+        let bytes = inv.to_bytes().unwrap();
+        assert_eq!(bytes.len(), 75);
+        assert_eq!(bytes[74], 6);
+        let back = Invite::from_bytes(&bytes).unwrap();
+        assert_eq!(back.espnow_channel, Some(6));
+        assert_eq!(back.to_bytes().unwrap(), bytes);
+        assert_eq!(
+            Invite::from_text(&inv.to_text()).unwrap().espnow_channel,
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn absent_espnow_byte_decodes_to_none_and_channel_one_is_not_written() {
+        let inv = sample();
+        let bytes = inv.to_bytes().unwrap();
+        assert_eq!(bytes.len(), 74);
+        assert_eq!(Invite::from_bytes(&bytes).unwrap().espnow_channel, None);
+
+        let mut one = sample();
+        one.espnow_channel = Some(1);
+        assert_eq!(one.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn espnow_channel_out_of_range_is_refused() {
+        let mut inv = sample();
+        inv.espnow_channel = Some(0);
+        assert!(matches!(inv.to_bytes(), Err(Error::Invalid(_))));
+        inv.espnow_channel = Some(14);
+        assert!(matches!(inv.to_bytes(), Err(Error::Invalid(_))));
+
+        let mut bytes = sample().to_bytes().unwrap();
+        bytes.push(0);
+        assert!(matches!(Invite::from_bytes(&bytes), Err(Error::Invalid(_))));
+        *bytes.last_mut().unwrap() = 14;
+        assert!(matches!(Invite::from_bytes(&bytes), Err(Error::Invalid(_))));
+        *bytes.last_mut().unwrap() = 13;
+        assert_eq!(Invite::from_bytes(&bytes).unwrap().espnow_channel, Some(13));
+    }
+
+    #[test]
+    fn two_trailing_bytes_are_refused() {
+        let mut bytes = sample().to_bytes().unwrap();
+        bytes.extend_from_slice(&[6, 6]);
+        assert_eq!(Invite::from_bytes(&bytes).err(), Some(Error::BadLength));
+    }
+
+    #[test]
+    fn with_depot_appends_and_keeps_the_rest() {
+        let mut inv = sample();
+        inv.espnow_channel = Some(6);
+        let next = inv.with_depot(DepotId([7, 7, 7, 7])).unwrap();
+        assert_eq!(next.version, inv.version + 1);
+        assert_eq!(next.depots.len(), 3);
+        assert_eq!(next.depots[2], DepotId([7, 7, 7, 7]));
+        assert_eq!(next.secret.0, inv.secret.0);
+        assert_eq!(next.valid_from, inv.valid_from);
+        assert_eq!(next.valid_until, inv.valid_until);
+        assert_eq!(next.region.as_str(), inv.region.as_str());
+        assert_eq!(next.event_name.as_str(), inv.event_name.as_str());
+        assert_eq!(next.espnow_channel, Some(6));
+        assert_eq!(inv.depots.len(), 2);
+    }
+
+    #[test]
+    fn with_depot_refuses_a_depot_already_listed() {
+        let inv = sample();
+        assert_eq!(
+            inv.with_depot(inv.depots[1]).err(),
+            Some(Error::Invalid("depot already listed"))
+        );
+    }
+
+    #[test]
+    fn trailing_channel_one_decodes_to_none() {
+        let mut bytes = sample().to_bytes().unwrap();
+        bytes.push(1);
+        assert_eq!(Invite::from_bytes(&bytes).unwrap().espnow_channel, None);
+    }
+
+    #[test]
+    fn with_depot_refuses_a_ninth_depot() {
+        let mut inv = sample();
+        while inv.depots.len() < 8 {
+            inv.depots
+                .push(DepotId([inv.depots.len() as u8; 4]))
+                .unwrap();
+        }
+        assert_eq!(
+            inv.with_depot(DepotId([9, 9, 9, 9])).err(),
+            Some(Error::TooLong)
+        );
     }
 
     #[test]
@@ -517,7 +666,9 @@ mod tests {
             valid_until: 1_900_000_000,
             ..update
         };
+        inv.espnow_channel = Some(6);
         assert!(inv.apply_update(&higher));
+        assert_eq!(inv.espnow_channel, Some(6));
         assert_eq!(inv.version, 4);
         assert_eq!(inv.valid_until, 1_900_000_000);
         assert_eq!(inv.depots.as_slice(), &[DepotId([9, 9, 9, 9])]);
