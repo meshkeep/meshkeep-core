@@ -749,6 +749,15 @@ async fn connect(
     Ok(comp)
 }
 
+/// The line `mkhost --version` prints and the depot logs first on start.
+pub fn version_line() -> String {
+    format!(
+        "mkhost meshkeep-core {} ({})",
+        meshkeep_core::CORE_VERSION,
+        meshkeep_core::CORE_COMMIT
+    )
+}
+
 /// `mkhost depot --config depot.toml --radio <serial path or host:port> --data <dir>`
 ///
 /// Runs until stopped; a lost radio connection is retried every 5 seconds of the host clock.
@@ -757,6 +766,7 @@ pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
     let radio = one_flag(args, "--radio")?;
     let data = PathBuf::from(one_flag(args, "--data")?);
     let prov = provisioning_from_toml(&fs::read_to_string(&cfg_path)?)?;
+    println!("{}", version_line());
     let clock = MonotonicClock::new();
     let mut host = None;
     reconnect_loop(
