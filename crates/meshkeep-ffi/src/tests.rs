@@ -262,12 +262,10 @@ fn a_depot_needs_storage_and_a_removed_channel_deletes_its_record() {
     let mut n = node();
     n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
         .unwrap();
-    assert_eq!(
-        n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
-            .err(),
-        Some(MK_ERR_STATE),
-        "a channel is provisioned once"
-    );
+    // The same record again is a replace, not an error.
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+        .unwrap();
+    assert_eq!(n.depot_count(), 1);
     n.start(at(0)).unwrap();
     drain(&mut n, at(0));
     let hash = meshkeep_core::channel_hash(&ChannelSecret(SECRET));
@@ -360,15 +358,15 @@ fn the_c_entry_points_drive_a_depot() {
     let mut c: *mut mk_core = core::ptr::null_mut();
     unsafe {
         assert_eq!(mk_init(0, 9, &platform, &mut c), MK_ERR_ABI);
-        assert_eq!(mk_init(1, 1, &platform, &mut c), MK_ERR_ABI);
-        assert_eq!(mk_init(0, 1, core::ptr::null(), &mut c), MK_ERR_ARG);
+        assert_eq!(mk_init(1, 2, &platform, &mut c), MK_ERR_ABI);
+        assert_eq!(mk_init(0, 2, core::ptr::null(), &mut c), MK_ERR_ARG);
         // The panic hook is required.
         let no_panic = mk_platform {
             panic: None,
             ..platform_copy(&platform)
         };
-        assert_eq!(mk_init(0, 1, &no_panic, &mut c), MK_ERR_ARG);
-        assert_eq!(mk_init(0, 1, &platform, &mut c), MK_OK);
+        assert_eq!(mk_init(0, 2, &no_panic, &mut c), MK_ERR_ARG);
+        assert_eq!(mk_init(0, 2, &platform, &mut c), MK_OK);
         let t0 = mk_now {
             mono_ms: 0,
             unix_s: 0,
@@ -407,7 +405,7 @@ fn the_c_entry_points_drive_a_depot() {
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!((st.roles, st.held_packets, st.rx_taken), (2, 1, 1));
-        assert_eq!(st.abi_version, 1);
+        assert_eq!(st.abi_version, 2);
         assert_eq!(st.capabilities, MK_CAP_DEPOT);
         let t2 = mk_now {
             mono_ms: 25_000,
@@ -422,7 +420,7 @@ fn the_c_entry_points_drive_a_depot() {
         );
         assert_eq!(class, MK_TX_ANNOUNCE);
         assert_ne!(mk_next_deadline(c), MK_NO_DEADLINE);
-        assert_eq!(mk_abi_version(), 1);
+        assert_eq!(mk_abi_version(), 2);
     }
 }
 
@@ -595,7 +593,7 @@ fn a_callback_that_calls_back_in_gets_an_error() {
     // SAFETY: valid platform and buffers. Starting a member draws random
     // bytes, and the hook ticks the node from inside the call.
     unsafe {
-        assert_eq!(mk_init(0, 1, &platform, &mut core_ptr), MK_OK);
+        assert_eq!(mk_init(0, 2, &platform, &mut core_ptr), MK_OK);
         assert_eq!(
             mk_configure(core_ptr, t, MK_CFG_INVITE, invite.as_ptr(), invite.len()),
             MK_OK
@@ -611,4 +609,272 @@ fn a_callback_that_calls_back_in_gets_an_error() {
         MK_ERR_STATE,
         "the callback's call was refused"
     );
+}
+
+// ---- depot channel record rules (wire format section 8, Depot ID) ----
+
+fn record_for(secret: [u8; 16], d: [u8; 4], paths: &[&[u8]]) -> Vec<u8> {
+    meshkeep_core::depot::depot_record(&ChannelSecret(secret), DepotId(d), paths).unwrap()
+}
+
+fn read(n: &Node<Xorshift>, i: u8) -> node::ChannelInfo {
+    n.depot_channel(i).unwrap()
+}
+
+fn started() -> Node<Xorshift> {
+    let mut n = node();
+    n.start(at(0)).unwrap();
+    n
+}
+
+#[test]
+fn a_new_depot_id_adds_and_the_same_channel_under_a_second_id_is_refused() {
+    let mut n = started();
+    n.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[]),
+    )
+    .unwrap();
+    assert_eq!(n.depot_count(), 1);
+    assert_eq!(
+        n.configure(
+            at(0),
+            MK_CFG_DEPOT_CHANNEL,
+            &record_for(SECRET, [2, 2, 2, 2], &[])
+        )
+        .err(),
+        Some(MK_ERR_INPUT)
+    );
+    assert_eq!(n.depot_count(), 1);
+    // Another channel is another channel.
+    n.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for([8; 16], [2, 2, 2, 2], &[]),
+    )
+    .unwrap();
+    assert_eq!(n.depot_count(), 2);
+}
+
+#[test]
+fn a_held_id_with_other_keys_is_refused() {
+    let mut n = started();
+    n.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[]),
+    )
+    .unwrap();
+    assert_eq!(
+        n.configure(
+            at(0),
+            MK_CFG_DEPOT_CHANNEL,
+            &record_for([8; 16], [1, 1, 1, 1], &[])
+        )
+        .err(),
+        Some(MK_ERR_INPUT)
+    );
+    // The held channel is untouched.
+    assert_eq!(n.depot_count(), 1);
+    assert_eq!(read(&n, 0).id, [1, 1, 1, 1]);
+}
+
+#[test]
+fn a_resend_replaces_area_paths_and_keeps_epoch_and_packets() {
+    let mut n = started();
+    let a: &[u8] = &[0x41, 0xa1, 0xa2];
+    n.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[]),
+    )
+    .unwrap();
+    drain(&mut n, at(0));
+    assert!(n.on_rx(at(1_000), &sealed_grp(), 20, -90).unwrap());
+    let before = read(&n, 0);
+    assert_eq!((before.held, before.path_count), (1, 0));
+    assert_ne!(before.epoch, 0);
+
+    n.configure(
+        at(2_000),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[a]),
+    )
+    .unwrap();
+    let after = read(&n, 0);
+    assert_eq!((after.epoch, after.held), (before.epoch, 1));
+    assert_eq!(after.path_count, 1);
+    assert_eq!(
+        after.digest,
+        meshkeep_core::depot::record::paths_digest(
+            &[Path::from_wire(0x41, &[0xa1, 0xa2]).unwrap()]
+        )
+    );
+    assert_ne!(after.digest, before.digest);
+
+    // The same record again changes nothing.
+    n.configure(
+        at(3_000),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[a]),
+    )
+    .unwrap();
+    let again = read(&n, 0);
+    assert_eq!(
+        (again.epoch, again.held, again.digest),
+        (after.epoch, 1, after.digest)
+    );
+    assert_eq!(n.depot_count(), 1);
+}
+
+#[test]
+fn a_tenth_channel_is_full() {
+    let mut n = started();
+    for i in 0..9u8 {
+        n.configure(
+            at(0),
+            MK_CFG_DEPOT_CHANNEL,
+            &record_for([i + 20; 16], [i, 0, 0, 0], &[]),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        n.configure(
+            at(0),
+            MK_CFG_DEPOT_CHANNEL,
+            &record_for([99; 16], [9, 0, 0, 0], &[])
+        )
+        .err(),
+        Some(MK_ERR_FULL)
+    );
+    assert_eq!(n.depot_count(), 9);
+    // Slot order: the order they were added.
+    assert_eq!(read(&n, 0).id, [0, 0, 0, 0]);
+    assert_eq!(read(&n, 8).id, [8, 0, 0, 0]);
+    assert!(n.depot_channel(9).is_none());
+}
+
+#[test]
+fn removing_by_depot_id_deletes_the_record_and_a_new_add_gets_a_new_epoch() {
+    let mut n = started();
+    let rec = record_for(SECRET, [1, 1, 1, 1], &[]);
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &rec).unwrap();
+    let (keys, _) = drain(&mut n, at(0));
+    assert_eq!(
+        &keys[0][1..5],
+        &[1, 1, 1, 1],
+        "the record is keyed by depot ID"
+    );
+    let first = read(&n, 0).epoch;
+    n.on_rx(at(1_000), &sealed_grp(), 20, -90).unwrap();
+
+    n.configure(at(2_000), MK_CFG_DEPOT_REMOVE, &[1, 1, 1, 1])
+        .unwrap();
+    assert_eq!(n.depot_count(), 0);
+    let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    assert_eq!(
+        (o.kind, &o.key[1..5], o.value.len()),
+        (MK_OUT_PERSIST, &[1u8, 1, 1, 1][..], 0)
+    );
+    n.persist_done(at(2_000), true).unwrap();
+    // Removing again, or an id never held, is Ok and says nothing more.
+    n.configure(at(2_000), MK_CFG_DEPOT_REMOVE, &[1, 1, 1, 1])
+        .unwrap();
+    n.configure(at(2_000), MK_CFG_DEPOT_REMOVE, &[7, 7, 7, 7])
+        .unwrap();
+    assert!(n.poll_output(MK_RECORD_MAX).unwrap().is_none());
+    assert_eq!(
+        n.configure(at(2_000), MK_CFG_DEPOT_REMOVE, &[1, 1, 1])
+            .err(),
+        Some(MK_ERR_INPUT)
+    );
+    // Its packets are no longer served.
+    assert!(!n.on_rx(at(3_000), &sealed_grp(), 20, -90).unwrap());
+
+    n.configure(at(4_000), MK_CFG_DEPOT_CHANNEL, &rec).unwrap();
+    drain(&mut n, at(4_000));
+    let second = read(&n, 0);
+    assert_ne!(second.epoch, 0);
+    assert_ne!(second.epoch, first, "a new epoch");
+    assert_eq!(second.held, 0);
+}
+
+#[test]
+fn a_restored_record_is_matched_by_depot_id() {
+    let mut a = node();
+    a.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[]),
+    )
+    .unwrap();
+    a.start(at(0)).unwrap();
+    let rec = a.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    let epoch = read(&a, 0).epoch;
+    let mut b = node();
+    b.restore(&node::record_key(&rec.key), &rec.value).unwrap();
+    b.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[]),
+    )
+    .unwrap();
+    b.start(at(0)).unwrap();
+    // The restored epoch is kept: no new epoch, no persist.
+    assert_eq!(read(&b, 0).epoch, epoch);
+    // Removing it before it was configured deletes the stored record too.
+    let mut c = node();
+    c.restore(&node::record_key(&rec.key), &rec.value).unwrap();
+    c.configure(at(0), MK_CFG_DEPOT_REMOVE, &[1, 1, 1, 1])
+        .unwrap();
+    let o = c.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    assert_eq!((o.kind, o.value.len()), (MK_OUT_PERSIST, 0));
+}
+
+#[test]
+fn announcements_read_newest_eight_first() {
+    let mut n = started();
+    let a: &[u8] = &[0x41, 0xa1, 0xa2];
+    n.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[a]),
+    )
+    .unwrap();
+    drain(&mut n, at(0));
+    // Idle announcements, two per round (zero-hop and the area path), for
+    // far more than 8 of them.
+    let mut now = 0u64;
+    for _ in 0..40 {
+        now = n.next_deadline().unwrap_or(now + 1_800_000).max(now + 1);
+        n.tick(at(now)).unwrap();
+        drain(&mut n, at(now));
+        while n.poll_transmit(at(now), MK_TX_MAX).unwrap().is_some() {}
+    }
+    let log = n.depot_announcements(0).unwrap();
+    assert_eq!(log.len(), 8);
+    assert!(log.windows(2).all(|w| w[0].depot_time >= w[1].depot_time));
+    assert_eq!((log[0].kind, log[0].where_), (0, 1), "area path 1 last");
+    assert_eq!((log[1].kind, log[1].where_), (0, 0), "zero-hop before it");
+    assert!(n.depot_announcements(1).is_none());
+}
+
+#[test]
+fn status_reports_log_space_and_running_time() {
+    let mut n = started();
+    assert_eq!(n.depot_summary().store_bytes, 0);
+    n.configure(
+        at(0),
+        MK_CFG_DEPOT_CHANNEL,
+        &record_for(SECRET, [1, 1, 1, 1], &[]),
+    )
+    .unwrap();
+    drain(&mut n, at(0));
+    n.on_rx(at(1_000), &sealed_grp(), 20, -90).unwrap();
+    n.tick(at(5_000)).unwrap();
+    let s = n.depot_summary();
+    assert_eq!(s.store_bytes, 40 * 4096);
+    assert!(s.store_used > 0);
+    assert!(s.running_s >= 5);
 }

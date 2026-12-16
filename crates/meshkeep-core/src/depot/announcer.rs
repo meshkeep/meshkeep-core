@@ -53,12 +53,22 @@ impl Default for AnnounceTimers {
     }
 }
 
+/// Why an announcement is sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnnounceKind {
+    /// The idle timer.
+    Idle,
+    /// New prefixes after a hold.
+    NewPrefixes,
+}
+
 /// One announcement to send: along `via`, listing `prefixes` in arrival order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnouncePlan {
     /// The depot's running time in seconds when the plan was made: the
     /// announcement's depot time field.
     pub depot_time: u32,
+    pub kind: AnnounceKind,
     /// Empty (no hops) means zero-hop.
     pub via: Path,
     pub prefixes: heapless::Vec<Prefix, MAX_PREFIXES>,
@@ -127,6 +137,15 @@ impl Announcer {
             seq: 0,
             dropped: 0,
         }
+    }
+
+    /// Replaces the provisioned area paths. Queued prefixes and timers stay.
+    pub fn set_areas(&mut self, area_paths: Vec<Path>) {
+        self.areas = area_paths
+            .into_iter()
+            .filter(|p| p.hops() > 0)
+            .take(MAX_PROVISIONED_AREAS)
+            .collect();
     }
 
     /// A packet was heard as `GRP_DATA` and is durable: queue its prefix, with
@@ -241,9 +260,9 @@ impl Announcer {
             };
             self.idle_at = Some(now.saturating_add(self.timers.idle_ann));
             let mut plans = Vec::new();
-            plans.push(self.plan(now, None, &prefixes));
+            plans.push(self.plan(now, AnnounceKind::NewPrefixes, None, &prefixes));
             for a in merge(areas) {
-                plans.push(self.plan(now, Some(a), &prefixes));
+                plans.push(self.plan(now, AnnounceKind::NewPrefixes, Some(a), &prefixes));
             }
             return plans;
         }
@@ -255,9 +274,9 @@ impl Announcer {
                 let _ = prefixes.push(p);
             }
             let mut plans = Vec::new();
-            plans.push(self.plan(now, None, &prefixes));
+            plans.push(self.plan(now, AnnounceKind::Idle, None, &prefixes));
             for a in merge(self.areas.clone()) {
-                plans.push(self.plan(now, Some(a), &prefixes));
+                plans.push(self.plan(now, AnnounceKind::Idle, Some(a), &prefixes));
             }
             return plans;
         }
@@ -291,12 +310,14 @@ impl Announcer {
     fn plan(
         &self,
         now: Millis,
+        kind: AnnounceKind,
         via: Option<Path>,
         prefixes: &heapless::Vec<Prefix, MAX_PREFIXES>,
     ) -> AnnouncePlan {
         let via = via.unwrap_or_else(|| Path::empty(1));
         AnnouncePlan {
             depot_time: u32::try_from(now / 1000).unwrap_or(u32::MAX),
+            kind,
             via,
             prefixes: prefixes.clone(),
         }
