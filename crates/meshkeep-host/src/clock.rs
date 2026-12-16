@@ -11,12 +11,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use meshkeep_companion::{Clock, FakeClock};
 use meshkeep_core::Millis;
 
-use crate::client_cmd::Time;
-
 /// A [`Clock`] that also tells the local monotonic time, in milliseconds from
 /// its own start.
 pub trait HostClock: Clock {
     fn now_ms(&self) -> Millis;
+}
+
+/// Host time: monotonic milliseconds and the wall clock, both injected.
+pub trait Time {
+    fn mono_ms(&self) -> Millis;
+    fn unix(&self) -> u32;
 }
 
 /// The real clock: monotonic time since it was created, the wall clock, and sleeps on the

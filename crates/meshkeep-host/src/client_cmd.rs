@@ -35,6 +35,7 @@ use meshkeep_core::{
 use rand_core::RngCore;
 
 use crate::clock::MonotonicClock;
+pub use crate::clock::Time;
 use crate::depot_cmd::OsRng;
 
 fn new_rng() -> std::result::Result<OsRng, Error> {
@@ -46,12 +47,6 @@ const APP_VER: u8 = 3;
 const APP_NAME: &str = "mkhost";
 /// Sends a channel packet carries: the 16-bit data type of Meshkeep's records.
 const DATA_TYPE: u16 = channel::DATA_TYPE;
-
-/// Host time: monotonic milliseconds and the wall clock, both injected.
-pub trait Time {
-    fn mono_ms(&self) -> Millis;
-    fn unix(&self) -> u32;
-}
 
 #[derive(Debug)]
 pub enum Error {

@@ -16,7 +16,7 @@ jobs:
           components: rustfmt, clippy
           targets: thumbv7em-none-eabihf
       - name: No real time in tests
-        run: tools/check-test-clocks.sh
+        run: tools/check-test-clocks.sh --self-test && tools/check-test-clocks.sh
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
@@ -26,7 +26,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/rfc6330.txt
-          key: rfc6330-87f6da89cc325987cb2910d1c124f74eaeac5c86a83f962cf347c0cc66321ace
+          key: rfc6330-${{ hashFiles('tools/fetch-rfc6330.sh') }}
       - name: Cross-check scripts
         run: |
           pip install cryptography

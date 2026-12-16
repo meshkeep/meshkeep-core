@@ -67,7 +67,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/rfc6330.txt
-          key: rfc6330-87f6da89cc325987cb2910d1c124f74eaeac5c86a83f962cf347c0cc66321ace
+          key: rfc6330-${{ hashFiles('tools/fetch-rfc6330.sh') }}
       - name: Committed vectors against the RFC 6330 reference
         run: |
           ../../tools/fetch-rfc6330.sh "$RUNNER_TEMP/rfc6330.txt"
