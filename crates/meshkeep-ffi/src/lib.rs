@@ -66,7 +66,9 @@ pub const MK_ERR_FULL: i32 = -8;
 pub const MK_CFG_DEPOT_CHANNEL: u8 = 1;
 /// `mk_configure` kind: `MESHKEEP:` invite text.
 pub const MK_CFG_INVITE: u8 = 2;
-/// `mk_configure` kind: remove a depot channel; one byte, the channel hash.
+/// `mk_configure` kind: the member leaves a channel; one byte, the channel
+/// hash. Not done by this node yet (`MK_ERR_INPUT`), and never touches depot
+/// channels: use `MK_CFG_DEPOT_REMOVE`.
 pub const MK_CFG_REMOVE_CHANNEL: u8 = 3;
 /// `mk_configure` kind: remove a depot channel by depot ID; four bytes. `MK_OK`
 /// also when the depot ID is not held.
@@ -255,7 +257,7 @@ pub struct mk_status {
     pub store_bytes: u32,
     /// Depot: bytes in live segments. Added in ABI 0.2.
     pub store_used: u32,
-    /// Depot: running time in seconds as of the last tick, the highest of its
+    /// Depot: running time in seconds at the last tick, the highest of its
     /// channels. Added in ABI 0.2.
     pub running_s: u32,
 }

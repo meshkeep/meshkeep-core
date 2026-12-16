@@ -269,7 +269,13 @@ fn a_depot_needs_storage_and_a_removed_channel_deletes_its_record() {
     n.start(at(0)).unwrap();
     drain(&mut n, at(0));
     let hash = meshkeep_core::channel_hash(&ChannelSecret(SECRET));
-    n.configure(at(0), MK_CFG_REMOVE_CHANNEL, &[hash]).unwrap();
+    // Kind 3 is the member's leave: depot channels stay.
+    assert_eq!(
+        n.configure(at(0), MK_CFG_REMOVE_CHANNEL, &[hash]).err(),
+        Some(MK_ERR_INPUT)
+    );
+    assert_eq!(n.depot_count(), 1);
+    n.configure(at(0), MK_CFG_DEPOT_REMOVE, &DEPOT.0).unwrap();
     let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
     assert_eq!((o.kind, o.key[0], o.value.len()), (MK_OUT_PERSIST, 4, 0));
     assert_eq!(n.roles(), 0);
@@ -545,8 +551,7 @@ fn removing_a_channel_drops_its_queued_packets() {
     n.on_rx(at(1_000), &sealed_grp(), 0, 0).unwrap();
     n.tick(at(30_000)).unwrap();
     assert!(n.depot_summary().pending > 0);
-    let hash = meshkeep_core::channel_hash(&ChannelSecret(SECRET));
-    n.configure(at(30_000), MK_CFG_REMOVE_CHANNEL, &[hash])
+    n.configure(at(30_000), MK_CFG_DEPOT_REMOVE, &DEPOT.0)
         .unwrap();
     assert_eq!(n.depot_summary().pending, 0);
 }
@@ -843,11 +848,18 @@ fn announcements_read_newest_eight_first() {
     )
     .unwrap();
     drain(&mut n, at(0));
+    assert!(
+        n.next_deadline().is_some(),
+        "armed once the epoch is durable"
+    );
     // Idle announcements, two per round (zero-hop and the area path), for
     // far more than 8 of them.
     let mut now = 0u64;
     for _ in 0..40 {
-        now = n.next_deadline().unwrap_or(now + 1_800_000).max(now + 1);
+        now = n
+            .next_deadline()
+            .expect("a quiet depot has a deadline")
+            .max(now + 1);
         n.tick(at(now)).unwrap();
         drain(&mut n, at(now));
         while n.poll_transmit(at(now), MK_TX_MAX).unwrap().is_some() {}

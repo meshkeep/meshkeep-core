@@ -1769,3 +1769,34 @@ fn replacing_area_paths_keeps_epoch_and_store() {
     assert_eq!(d.epoch(), epoch);
     assert_eq!(d.store().held(0), 1);
 }
+
+#[test]
+fn a_new_epoch_arms_the_idle_deadline_at_once() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    d.on_tick(0, &mut rng);
+    d.persist_done(0, true, &mut rng);
+    assert!(d.epoch().is_some());
+    assert!(d.next_deadline().is_some());
+}
+
+#[test]
+fn the_announcement_log_holds_the_running_time_that_was_sent() {
+    let mut rng = rng();
+    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0);
+    d.on_tick(0, &mut rng);
+    d.persist_done(0, true, &mut rng);
+    let out = advance(&mut d, &mut rng, S, 31 * MIN);
+    let sent: Vec<u32> = txs(&out)
+        .iter()
+        .map(|(_, raw)| open_announce(raw).1.depot_time)
+        .collect();
+    assert!(!sent.is_empty());
+    let logged: Vec<u32> = d.announcements().map(|a| a.depot_time).collect();
+    let mut newest_first = sent.clone();
+    newest_first.reverse();
+    assert_eq!(logged, newest_first);
+    assert!(logged[0] >= START_SKIP_S);
+    // The last tick was a minute after the announcement.
+    assert_eq!(d.running_secs(), logged[0] + 60);
+}

@@ -210,10 +210,9 @@ impl<R: RngCore> Node<R> {
         let r = match kind {
             MK_CFG_DEPOT_CHANNEL => self.add_depot(now, bytes),
             MK_CFG_INVITE => self.set_invite(now, bytes),
-            MK_CFG_REMOVE_CHANNEL => match bytes {
-                [h] => self.remove_by_hash(*h),
-                _ => Err(MK_ERR_INPUT),
-            },
+            // The member's leave, which this node does not do yet. It never
+            // touches depot channels: those go by kind 4 only.
+            MK_CFG_REMOVE_CHANNEL => Err(MK_ERR_INPUT),
             MK_CFG_DEPOT_REMOVE => match bytes {
                 [a, b, c, d] => self.remove_depot(DepotId([*a, *b, *c, *d])),
                 _ => Err(MK_ERR_INPUT),
@@ -338,24 +337,6 @@ impl<R: RngCore> Node<R> {
             let i = self.chans.len() - 1;
             let outs = self.chans[i].depot.on_tick(now.mono, &mut self.rng);
             self.absorb(id, outs);
-        }
-        Ok(())
-    }
-
-    /// Removes every depot channel with this channel hash. Input error if
-    /// none is held.
-    fn remove_by_hash(&mut self, hash: u8) -> Result<(), i32> {
-        let ids: Vec<DepotId> = self
-            .chans
-            .iter()
-            .filter(|c| c.hash == hash)
-            .map(|c| c.id)
-            .collect();
-        if ids.is_empty() {
-            return Err(MK_ERR_INPUT);
-        }
-        for id in ids {
-            self.remove_depot(id)?;
         }
         Ok(())
     }

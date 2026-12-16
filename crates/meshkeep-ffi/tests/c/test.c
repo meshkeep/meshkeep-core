@@ -192,7 +192,7 @@ static void test_depot(void) {
                        sizeof FIX_DEPOT_PROVISIONING) == MK_OK);
     mk_depot_channel again;
     CHECK(mk_depot_channel_read(c, 0, &again) == 1);
-    CHECK(again.store_epoch == ch.store_epoch || ch.store_epoch == 0);
+    CHECK(again.store_epoch == ch.store_epoch);
 
     /* The announcements: channels (1), k (1), then k entries of 7 bytes. */
     uint8_t ann[64];

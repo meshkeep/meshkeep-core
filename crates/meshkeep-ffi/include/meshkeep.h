@@ -97,7 +97,9 @@ typedef struct mk_core mk_core;
 #define MK_CFG_INVITE 2
 
 /*
- `mk_configure` kind: remove a depot channel; one byte, the channel hash.
+ `mk_configure` kind: the member leaves a channel; one byte, the channel
+ hash. Not done by this node yet (`MK_ERR_INPUT`), and never touches depot
+ channels: use `MK_CFG_DEPOT_REMOVE`.
  */
 #define MK_CFG_REMOVE_CHANNEL 3
 
@@ -400,7 +402,7 @@ typedef struct {
    */
   uint32_t store_used;
   /*
-   Depot: running time in seconds as of the last tick, the highest of its
+   Depot: running time in seconds at the last tick, the highest of its
    channels. Added in ABI 0.2.
    */
   uint32_t running_s;

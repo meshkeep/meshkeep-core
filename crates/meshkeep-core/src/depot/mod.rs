@@ -266,6 +266,8 @@ pub struct Depot<S: Store> {
     stuck_retry_at: Option<Millis>,
     /// Local and running time at the last clock reading, for deadlines.
     last_local: Millis,
+    /// Local time of the last `on_tick`.
+    last_tick: Millis,
     last_run: Millis,
     #[cfg(feature = "raptorq")]
     batches: VecDeque<PushBatch>,
@@ -319,6 +321,7 @@ impl<S: Store> Depot<S> {
             state: DepotState::Running,
             stuck_retry_at: None,
             last_local: 0,
+            last_tick: 0,
             last_run: 0,
             #[cfg(feature = "raptorq")]
             batches: VecDeque::new(),
@@ -337,9 +340,16 @@ impl<S: Store> Depot<S> {
         self.slot
     }
 
-    /// Running time in whole seconds as of the last tick, 0 before the first.
+    /// Running time in whole seconds at the last `on_tick`, 0 before the
+    /// first: the last clock reading plus the local time since.
     pub fn running_secs(&self) -> u32 {
-        u32::try_from(self.last_run / 1000).unwrap_or(u32::MAX)
+        if !self.clock.as_ref().is_some_and(|c| c.started()) {
+            return 0;
+        }
+        let run = self
+            .last_run
+            .saturating_add(self.last_tick.saturating_sub(self.last_local));
+        u32::try_from(run / 1000).unwrap_or(u32::MAX)
     }
 
     /// The provisioned area paths.
@@ -484,6 +494,7 @@ impl<S: Store> Depot<S> {
     /// Timers: record retries, recovery, the time ceiling, announcements.
     pub fn on_tick(&mut self, now: Millis, rng: &mut impl RngCore) -> Vec<DepotOutput> {
         let mut out = Vec::new();
+        self.last_tick = self.last_tick.max(now);
         self.begin(now, rng, &mut out);
         if self.pending.is_some()
             && !self.pending_saved
@@ -645,6 +656,10 @@ impl<S: Store> Depot<S> {
                 self.pending = None;
                 self.pending_saved = false;
                 self.epoch = Some(e);
+                // Arm the idle timer now, so a quiet depot has a deadline.
+                if self.announcer.next_deadline().is_none() {
+                    let _ = self.announcer.poll(now, |_| Vec::new());
+                }
                 self.send = self.store.send_ceiling(self.slot);
                 let s = if self.store.is_full(self.slot) {
                     DepotState::Full
@@ -945,7 +960,7 @@ impl<S: Store> Depot<S> {
                         .map_or(WHERE_ARRIVAL, |i| i as u8 + 1),
                 };
                 self.announced.push_front(AnnouncementLog {
-                    depot_time: plan.depot_time,
+                    depot_time,
                     kind: u8::from(plan.kind == AnnounceKind::NewPrefixes),
                     where_,
                     prefixes: plan.prefixes.len() as u8,
