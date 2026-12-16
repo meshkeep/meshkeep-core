@@ -270,6 +270,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshkeep-vectors"
+version = "0.0.0"
+dependencies = [
+ "aes",
+ "ctr",
+ "heapless",
+ "hkdf",
+ "hmac",
+ "meshkeep-core",
+ "rand_core",
+ "sha2",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

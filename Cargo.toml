@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/meshkeep-core", "crates/meshkeep-companion", "crates/meshkeep-host"]
+members = ["crates/meshkeep-core", "crates/meshkeep-companion", "crates/meshkeep-host", "crates/meshkeep-vectors"]
 
 [workspace.package]
 edition = "2024"
