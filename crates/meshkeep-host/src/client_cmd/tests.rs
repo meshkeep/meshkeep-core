@@ -31,6 +31,8 @@ struct Shared {
     sent: Vec<Vec<u8>>,
     /// Secret already in each slot, for `get_channel`.
     slots: Vec<[u8; 16]>,
+    /// Frames for `sync_next_message`, as a companion's offline queue holds them.
+    queued: VecDeque<Vec<u8>>,
 }
 
 /// A companion that answers commands the way the firmware does and lets the test inject pushes.
@@ -42,6 +44,17 @@ impl ScriptRadio {
         let r = Self::default();
         r.0.lock().unwrap().slots = vec![[0; 16]; 4];
         r
+    }
+
+    /// Queues a channel record as the companion's offline queue holds it
+    /// (`RESP_CODE_CHANNEL_DATA_RECV`).
+    fn queue_record(&self, p: &RawPacket) {
+        let data = channel::open(&keys(), &p.payload).unwrap();
+        let mut f = vec![codes::resp::CHANNEL_DATA_RECV, 40, 0, 0, 0, 0xff];
+        f.extend_from_slice(&channel::DATA_TYPE.to_le_bytes());
+        f.push(data.len() as u8);
+        f.extend_from_slice(&data);
+        self.0.lock().unwrap().queued.push_back(f);
     }
 
     fn push_rx(&self, raw: &[u8]) {
@@ -111,7 +124,10 @@ impl Transport for ScriptRadio {
                 s.slots[frame[1] as usize] = secret;
                 vec![codes::resp::OK]
             }
-            codes::cmd::SYNC_NEXT_MESSAGE => vec![codes::resp::NO_MORE_MESSAGES],
+            codes::cmd::SYNC_NEXT_MESSAGE => s
+                .queued
+                .pop_front()
+                .unwrap_or_else(|| vec![codes::resp::NO_MORE_MESSAGES]),
             _ => vec![codes::resp::OK],
         };
         s.incoming.push_back(reply);
@@ -382,6 +398,37 @@ async fn send_floods_once_echo_is_sent_announcement_is_stored() {
     assert_eq!(all_lines(&mut c), vec!["state me/0 stored 1"]);
     assert_eq!(c.history_lines(), vec!["msg me/0 hello [stored 1]"]);
     assert_eq!(floods(&radio).len(), 1, "never flooded twice");
+}
+
+#[tokio::test]
+async fn records_queued_while_the_host_was_away_are_taken_at_start() {
+    let dir = joined("queued");
+    let radio = ScriptRadio::new();
+    let time = FakeTime::new(WALL0);
+    radio.queue_record(&text_record(
+        [0x11, 0x22, 0x33, 0x44],
+        0,
+        "while you were out",
+    ));
+    radio.queue_record(&text_record([0x11, 0x22, 0x33, 0x44], 1, "and this"));
+    let mut c = start(&dir, &radio, &time).await;
+    assert_eq!(
+        c.history_lines(),
+        vec![
+            "msg 11223344/0 while you were out",
+            "msg 11223344/1 and this"
+        ]
+    );
+    assert_eq!(radio.commands(codes::cmd::SYNC_NEXT_MESSAGE), 3);
+
+    // The same record again, from the radio log, shows once.
+    radio.push_rx(
+        &text_record([0x11, 0x22, 0x33, 0x44], 1, "and this")
+            .encode()
+            .unwrap(),
+    );
+    c.pump().await.unwrap();
+    assert_eq!(c.history_lines().len(), 2);
 }
 
 #[tokio::test]

@@ -20,4 +20,5 @@ tokio-serial = "5.4"
 tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
 
 [dev-dependencies]
+meshkeep-sim = { path = "../meshkeep-sim" }
 tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }

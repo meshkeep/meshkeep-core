@@ -273,6 +273,7 @@ dependencies = [
  "heapless",
  "meshkeep-companion",
  "meshkeep-core",
+ "meshkeep-sim",
  "qrcode",
  "rand_core",
  "tokio",
@@ -284,6 +285,7 @@ name = "meshkeep-sim"
 version = "0.0.0"
 dependencies = [
  "heapless",
+ "meshkeep-companion",
  "meshkeep-core",
  "meshkeep-host",
  "rand_core",

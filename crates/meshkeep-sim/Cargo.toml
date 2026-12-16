@@ -9,6 +9,7 @@ description = "Deterministic discrete-event simulator for Meshkeep over a MeshCo
 [dependencies]
 meshkeep-core = { path = "../meshkeep-core", features = ["std", "raptorq"] }
 rand_core = { version = "0.6", default-features = false }
+meshkeep-companion = { path = "../meshkeep-companion" }
 
 [dev-dependencies]
 meshkeep-host = { path = "../meshkeep-host" }
