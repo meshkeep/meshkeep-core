@@ -51,7 +51,7 @@ use rand_core::RngCore;
 
 use crate::channel;
 use crate::error::Error;
-#[cfg(feature = "raptorq")]
+#[cfg(any(feature = "raptorq", test))]
 use crate::identity::canonicalize;
 use crate::identity::content_hash;
 use crate::keys::{LinkKeys, MemberKeys};
