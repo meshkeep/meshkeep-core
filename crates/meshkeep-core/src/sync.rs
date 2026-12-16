@@ -387,6 +387,20 @@ fn round_since(i: u32) -> u32 {
     i - i % SINCE_ALIGN
 }
 
+/// True if an overheard need (`count`, `missing`) for our batch will also
+/// serve us, so ours can be cancelled (wire format section 6, Order and
+/// feedback). The depot answers a need with a bitmap with only the source
+/// symbols it names, so only an empty bitmap with a count at least ours, or
+/// a bitmap naming every source symbol we miss, serves us.
+#[cfg(feature = "raptorq")]
+fn need_serves(count: u8, missing: u32, our_count: u8, our_missing: u32) -> bool {
+    if missing == 0 {
+        count >= our_count
+    } else {
+        our_missing != 0 && missing & our_missing == our_missing
+    }
+}
+
 fn between(rng: &mut impl RngCore, lo: Millis, hi: Millis) -> Millis {
     if hi <= lo {
         lo
@@ -1760,7 +1774,9 @@ impl MemberSync {
     #[cfg(feature = "raptorq")]
     fn on_request_heard(&mut self, hdr: LinkHeader, req: &Request) {
         let Op::Need {
-            batch_id, count, ..
+            batch_id,
+            count,
+            missing,
         } = req.op
         else {
             return;
@@ -1772,7 +1788,7 @@ impl MemberSync {
             && let Some(dec) = &round.decoder
             && dec.batch_id() == batch_id
             && round.need_at.is_some()
-            && count >= dec.needed()
+            && need_serves(count, missing, dec.needed(), dec.missing_bitmap())
         {
             round.suppressed = true;
         }

@@ -1189,8 +1189,18 @@ impl<S: Store> Depot<S> {
                 count,
                 missing,
             } => self.need(run, epoch, req, *batch_id, *count, *missing, out),
+            // Without RaptorQ, area push is not offered (wire format section
+            // 6): a push gets a code 0 status with n 0, which the member
+            // takes as an answer and turns into gets; a need is ignored.
             #[cfg(not(feature = "raptorq"))]
-            Op::Push { .. } | Op::Need { .. } => false,
+            Op::Push { .. } => {
+                if stuck {
+                    return false;
+                }
+                self.reply_status(run, epoch, req, now_s, 0, 0, out)
+            }
+            #[cfg(not(feature = "raptorq"))]
+            Op::Need { .. } => false,
         }
     }
 

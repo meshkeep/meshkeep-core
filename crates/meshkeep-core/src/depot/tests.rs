@@ -1682,3 +1682,41 @@ fn a_failed_remove_keeps_the_store_and_can_be_retried() {
     let (store, _) = d.into_parts();
     assert_eq!(store.epoch(0), None);
 }
+
+#[cfg(not(feature = "raptorq"))]
+#[test]
+fn without_raptorq_a_push_gets_a_code_0_status_and_a_need_nothing() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let push = request(
+        1,
+        stamp(now),
+        epoch,
+        Op::Push {
+            since: 0,
+            lacking: 3,
+        },
+        &reply,
+    );
+    let t = txs(&d.on_raw(now, &push, &mut rng));
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].0, Priority::Status);
+    assert_eq!(t[0].1.path, reply.reversed());
+    let (_, s) = open_status(&t[0].1);
+    assert_eq!((s.code, s.n, s.bitmap), (StatusCode::Done, 0, 0));
+    let need = request(
+        2,
+        stamp(now),
+        epoch,
+        Op::Need {
+            batch_id: 1,
+            count: 3,
+            missing: 0,
+        },
+        &reply,
+    );
+    assert!(txs(&d.on_raw(now, &need, &mut rng)).is_empty());
+}
