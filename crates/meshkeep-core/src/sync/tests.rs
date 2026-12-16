@@ -1352,6 +1352,52 @@ mod push {
     }
 
     #[test]
+    fn forged_first_symbols_do_not_pin_the_batch_without_its_packet() {
+        let (mut h, mut d) = lacking(10);
+        h.next_request(&d);
+        let (_, _, pkts) = batch_packets(&mut d, 16, 26, 12);
+        // The batch packet is missed. Before the depot's symbols, one with
+        // another batch ID, one with another K and one with bits flipped are
+        // heard.
+        let (_, genuine) = crate::link::open_push_symbol(&d.keys(), &pkts[1].payload).unwrap();
+        let reseal = |sym: &crate::link::PushSymbol| {
+            let p = seal_push_symbol(&d.keys(), d.id, d.epoch, sym, 0).unwrap();
+            link_raw(&p, &empty_path())
+        };
+        let mut other_batch = genuine.clone();
+        other_batch.batch_id ^= 0x55;
+        let mut other_k = genuine.clone();
+        other_k.k += 1;
+        let mut flipped = genuine.clone();
+        flipped.symbol[40] ^= 0x80;
+        let mut heard = vec![reseal(&other_batch), reseal(&other_k), reseal(&flipped)];
+        heard.extend_from_slice(&pkts[1..]);
+        let mut out = h.heard_all(&heard);
+        out.extend(h.advance(0));
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+
+    #[test]
+    fn a_batch_packet_after_symbols_takes_them_over() {
+        let (mut h, mut d) = lacking(10);
+        h.next_request(&d);
+        let (_, _, pkts) = batch_packets(&mut d, 16, 26, 12);
+        let (_, genuine) = crate::link::open_push_symbol(&d.keys(), &pkts[1].payload).unwrap();
+        let mut other_k = genuine.clone();
+        other_k.k += 1;
+        let p = seal_push_symbol(&d.keys(), d.id, d.epoch, &other_k, 0).unwrap();
+        let mut heard = vec![link_raw(&p, &empty_path())];
+        heard.extend_from_slice(&pkts[1..6]);
+        heard.push(pkts[0].clone());
+        heard.extend_from_slice(&pkts[6..]);
+        let mut out = h.heard_all(&heard);
+        out.extend(h.advance(0));
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+
+    #[test]
     fn eight_lacking_use_gets() {
         let (mut h, d) = lacking(8);
         let (out, _) = h.next_request(&d);

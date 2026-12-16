@@ -31,13 +31,18 @@ const MAX_ESI: u32 = u16::MAX as u32;
 /// honest repair ESI is below K + 68.
 pub const REPAIR_WINDOW: u32 = 256;
 
-/// Most unchecked symbols a decoder keeps. Bounds memory against symbols
-/// nobody authenticates.
-pub const MAX_HEARD: usize = 256;
+/// Most unchecked symbols a decoder keeps: about 14 KB at T = 148. Honest
+/// repairs with the batch packet stay below 68.
+pub const MAX_HEARD: usize = 96;
 
-/// Most decode attempts in one search for a batch that checks out. One
-/// forged symbol needs at most 1 + (symbols one decode uses) attempts.
-pub const MAX_ATTEMPTS: usize = 64;
+/// Most decodes in one search, which starts afresh when a symbol arrives: K
+/// plus this. One forged symbol needs at most 1 + (symbols one decode uses)
+/// decodes, and a decode uses at most about K + 2.
+pub const SEARCH_EXTRA: usize = 3;
+
+/// Most decodes per batch. Past this the decoder is spent and the listener
+/// falls back to gets.
+pub const MAX_DECODES: u16 = 256;
 
 fn oti(k: u8, t: u8) -> Result<Oti, Error> {
     check_k_t(k, t)?;
@@ -173,7 +178,8 @@ impl BatchEncoder {
 /// batch packet is checked against its prefix before it is used; everything
 /// else is kept as a candidate, several per ESI if they differ. A decode is
 /// accepted only when every recovered packet checks out; otherwise the
-/// decoder retries, leaving out candidates the failed decode used.
+/// decoder retries, leaving out candidates the failed decode used, a few
+/// decodes per call so that no call blocks for long.
 pub struct BatchDecoder {
     batch_id: u16,
     k: u8,
@@ -186,11 +192,15 @@ pub struct BatchDecoder {
     /// Symbols nothing vouches for, in arrival order: repairs, and source
     /// symbols heard without the batch packet. Distinct by ESI and bytes.
     heard: Vec<(u16, Vec<u8>)>,
-    /// Symbols taken so far.
-    taken: usize,
-    /// `taken` at the last search that found nothing: no new search until
-    /// another symbol arrives.
-    searched: Option<usize>,
+    /// The current search: sets of indices into `heard` to leave out, in the
+    /// order to try them, at most K + [`SEARCH_EXTRA`].
+    sets: Vec<Vec<usize>>,
+    /// Next set to try.
+    next: usize,
+    /// A symbol arrived since the search started.
+    fresh: bool,
+    /// Decodes run for this batch.
+    spent: u16,
     done: Option<Vec<Vec<u8>>>,
 }
 
@@ -241,8 +251,10 @@ impl BatchDecoder {
             prefixes: None,
             trusted: alloc::vec![None; if valid { usize::from(k) } else { 0 }],
             heard: Vec::new(),
-            taken: 0,
-            searched: None,
+            sets: Vec::new(),
+            next: 0,
+            fresh: false,
+            spent: 0,
             done: None,
         }
     }
@@ -270,7 +282,7 @@ impl BatchDecoder {
             if let Some(prefixes) = &self.prefixes {
                 if prefixes.get(i) == Some(&prefix_of(payload_of(&sym))) {
                     self.trusted[i] = Some(sym);
-                    self.taken += 1;
+                    self.fresh = true;
                 }
                 return;
             }
@@ -283,7 +295,7 @@ impl BatchDecoder {
         };
         if self.heard.len() < MAX_HEARD && !self.heard.iter().any(|(e, s)| *e == esi && *s == sym) {
             self.heard.push((esi, sym));
-            self.taken += 1;
+            self.fresh = true;
         }
     }
 
@@ -324,61 +336,101 @@ impl BatchDecoder {
         (self.trusted.len().saturating_sub(self.held_symbols())) as u8
     }
 
-    /// [`Self::decode_with`] accepting every payload: without the batch
-    /// packet, nothing then checks what a decode recovers.
-    pub fn decode(&mut self) -> Option<Vec<Vec<u8>>> {
-        self.decode_with(|_| true)
+    /// Unchecked symbols held.
+    pub fn heard(&self) -> usize {
+        self.heard.len()
     }
 
-    /// Tries to decode. Once the batch is recovered, returns all K stored
-    /// payloads in canonical form, in source order.
+    /// The unchecked symbols, in arrival order.
+    pub fn heard_symbols(&self) -> impl Iterator<Item = (u16, &[u8])> {
+        self.heard.iter().map(|(e, s)| (*e, s.as_slice()))
+    }
+
+    /// K and T, as this decoder was made with.
+    pub fn k_t(&self) -> (u8, u8) {
+        (self.k, self.t)
+    }
+
+    /// True once the batch packet was heard.
+    pub fn has_batch(&self) -> bool {
+        self.prefixes.is_some()
+    }
+
+    /// Decoding not yet recovered: the search has decodes left to run, or a
+    /// symbol arrived that starts a new one.
+    pub fn busy(&self) -> bool {
+        self.done.is_none()
+            && self.spent < MAX_DECODES
+            && self.held_symbols() >= self.trusted.len()
+            && !self.trusted.is_empty()
+            && (self.fresh || self.next < self.sets.len())
+    }
+
+    /// The batch was not recovered within [`MAX_DECODES`] decodes.
+    pub fn spent(&self) -> bool {
+        self.done.is_none() && self.spent >= MAX_DECODES
+    }
+
+    /// Decodes until the batch is recovered or there is nothing left to try,
+    /// accepting every payload: without the batch packet, nothing then checks
+    /// what a decode recovers.
+    pub fn decode(&mut self) -> Option<Vec<Vec<u8>>> {
+        self.decode_with(|_| true, usize::MAX)
+    }
+
+    /// Runs at most `max_decodes` decodes of the search, then returns all K
+    /// stored payloads in canonical form, in source order, once the batch is
+    /// recovered. [`Self::busy`] says whether calling again would do more.
     ///
     /// Each payload not held or matched to its prefix beforehand must be well
-    /// formed, match its prefix when the batch packet was heard, and pass
-    /// `accept`. A decode that fails is retried leaving out candidates it
-    /// used, at most [`MAX_ATTEMPTS`] decodes per new symbol, so a forged
-    /// symbol cannot stop the genuine ones rebuilding the batch.
-    pub fn decode_with(&mut self, mut accept: impl FnMut(&[u8]) -> bool) -> Option<Vec<Vec<u8>>> {
-        if self.done.is_none() && self.searched != Some(self.taken) {
-            self.done = self.search(&mut accept);
-            if self.done.is_none() {
-                self.searched = Some(self.taken);
-            }
-        }
-        self.done.clone()
-    }
-
-    /// Breadth first over sets of candidates to leave out, starting with
-    /// none. A failed decode adds each set one larger by a candidate it used.
-    fn search(&self, accept: &mut impl FnMut(&[u8]) -> bool) -> Option<Vec<Vec<u8>>> {
-        if self.trusted.is_empty() || self.held_symbols() < self.trusted.len() {
+    /// formed and, with the batch packet, match its prefix; without it, pass
+    /// `accept` (run only once every payload is well formed). A decode that
+    /// fails is retried leaving out candidates it used, at most K +
+    /// [`SEARCH_EXTRA`] decodes per search and [`MAX_DECODES`] per batch, so
+    /// a forged symbol cannot stop the genuine ones rebuilding the batch.
+    pub fn decode_with(
+        &mut self,
+        mut accept: impl FnMut(&[u8]) -> bool,
+        max_decodes: usize,
+    ) -> Option<Vec<Vec<u8>>> {
+        let Ok(oti) = oti(self.k, self.t) else {
             return None;
-        }
-        let oti = oti(self.k, self.t).ok()?;
-        let mut sets: Vec<Vec<usize>> = alloc::vec![Vec::new()];
-        let mut next = 0;
-        while next < sets.len() {
-            let leave_out = sets[next].clone();
-            next += 1;
-            match self.attempt(oti, &leave_out, accept) {
-                Attempt::Recovered(out) => return Some(out),
+        };
+        let cap = self.trusted.len() + SEARCH_EXTRA;
+        let mut runs = 0;
+        while self.busy() && runs < max_decodes {
+            if self.fresh {
+                // Breadth first over sets to leave out, starting with none.
+                self.fresh = false;
+                self.sets.clear();
+                self.sets.push(Vec::new());
+                self.next = 0;
+            }
+            let leave_out = core::mem::take(&mut self.sets[self.next]);
+            self.next += 1;
+            runs += 1;
+            self.spent += 1;
+            match self.attempt(oti, &leave_out, &mut accept) {
+                Attempt::Recovered(out) => self.done = Some(out),
                 Attempt::Short => {}
                 Attempt::Bad(used) => {
+                    // A failed decode adds each set one larger by a
+                    // candidate it used.
                     for c in used {
-                        if sets.len() >= MAX_ATTEMPTS {
+                        if self.sets.len() >= cap {
                             break;
                         }
                         let mut set = leave_out.clone();
                         set.push(c);
                         set.sort_unstable();
-                        if !sets.contains(&set) {
-                            sets.push(set);
+                        if !self.sets.contains(&set) {
+                            self.sets.push(set);
                         }
                     }
                 }
             }
         }
-        None
+        self.done.clone()
     }
 
     /// Decodes from the trusted symbols and the candidates not left out, at
@@ -442,17 +494,23 @@ impl BatchDecoder {
             }
             let mut payload = payload_of(sym).to_vec();
             canonicalize(&mut payload);
-            if !checked {
-                if let Some(prefixes) = &self.prefixes
-                    && prefixes.get(i) != Some(&prefix_of(&payload))
-                {
-                    return Attempt::Bad(used);
-                }
-                if !accept(&payload) {
-                    return Attempt::Bad(used);
-                }
+            if !checked
+                && let Some(prefixes) = &self.prefixes
+                && prefixes.get(i) != Some(&prefix_of(&payload))
+            {
+                return Attempt::Bad(used);
             }
             out.push(payload);
+        }
+        // The caller's check is dearer: only without the batch packet, and
+        // only once everything else passed.
+        if self.prefixes.is_none()
+            && out
+                .iter()
+                .enumerate()
+                .any(|(i, p)| self.trusted[i].is_none() && !accept(p))
+        {
+            return Attempt::Bad(used);
         }
         Attempt::Recovered(out)
     }
@@ -894,7 +952,7 @@ mod tests {
         for (esi, sym) in &repairs[..3] {
             dec.add_symbol(*esi, sym);
         }
-        assert_eq!(dec.decode_with(genuine), Some(c.clone()));
+        assert_eq!(dec.decode_with(genuine, usize::MAX), Some(c.clone()));
 
         // A forged source symbol too.
         let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
@@ -902,7 +960,7 @@ mod tests {
         dec.add_symbol(0, &enc.source_symbol(0));
         dec.add_symbol(1, &enc.source_symbol(1));
         dec.add_symbol(repairs[0].0, &repairs[0].1);
-        assert_eq!(dec.decode_with(genuine), Some(c));
+        assert_eq!(dec.decode_with(genuine, usize::MAX), Some(c));
     }
 
     #[test]
@@ -915,13 +973,50 @@ mod tests {
             dec.add_symbol(*esi, sym);
         }
         assert_eq!(dec.decode(), None);
-        assert_eq!(dec.searched, Some(5));
+        assert!(!dec.busy());
         // A copy of a symbol held is not a new symbol.
         dec.add_symbol(repairs[1].0, &repairs[1].1);
-        assert_eq!(dec.taken, 5);
+        assert!(!dec.busy());
         dec.add_symbol(repairs[5].0, &repairs[5].1);
-        assert_eq!(dec.taken, 6);
+        assert!(dec.busy());
         assert_eq!(dec.decode(), Some(canon(&p)));
+    }
+
+    #[test]
+    fn decodes_are_spread_over_calls_and_bounded_per_batch() {
+        let (p, mut enc, mut dec) = k32_listener();
+        let repairs = enc.repair_symbols(7);
+        dec.add_symbol(repairs[0].0, &flipped(&repairs[0].1));
+        for (esi, sym) in &repairs {
+            dec.add_symbol(*esi, sym);
+        }
+        // One decode per call: the first fails, the second leaves out the
+        // forgery and the genuine symbol for its ESI takes its place.
+        assert_eq!(dec.decode_with(|_| true, 1), None);
+        assert!(dec.busy());
+        assert_eq!(dec.spent, 1);
+        assert_eq!(dec.decode_with(|_| true, 1), Some(canon(&p)));
+        assert_eq!(dec.spent, 2);
+        assert!(!dec.busy());
+
+        // A search stops after K + SEARCH_EXTRA decodes, and a batch after
+        // MAX_DECODES: then it is spent.
+        let (_, mut enc, mut dec) = k32_listener();
+        let repairs = enc.repair_symbols(5);
+        for (esi, sym) in &repairs {
+            dec.add_symbol(*esi, &flipped(sym));
+        }
+        assert_eq!(dec.decode(), None);
+        assert!(dec.spent <= 32 + SEARCH_EXTRA as u16);
+        let mut noise = 0x10u8;
+        while !dec.spent() {
+            noise += 1;
+            dec.add_symbol(32 + 10, &[noise; 148]);
+            assert_eq!(dec.decode(), None);
+            assert!(noise < 0xff, "never spent");
+        }
+        assert_eq!(dec.spent, MAX_DECODES);
+        assert!(!dec.busy());
     }
 
     #[test]
@@ -969,8 +1064,8 @@ mod tests {
         for esi in 3..=u16::MAX {
             dec.add_symbol(esi, &[1u8; 41]);
         }
-        assert_eq!(dec.heard.len(), 256);
         // Past MAX_HEARD candidates nothing more is kept.
+        assert_eq!(dec.heard.len(), MAX_HEARD);
         dec.add_symbol(3, &[2u8; 41]);
         assert_eq!(dec.heard.len(), MAX_HEARD);
         // Copies do not count twice; different symbols for one ESI are both
