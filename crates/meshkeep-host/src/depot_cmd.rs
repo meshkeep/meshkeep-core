@@ -670,9 +670,20 @@ fn one_flag(args: &[String], name: &str) -> Result<String, CmdError> {
     }
 }
 
-/// `mkhost provision --invite <MESHKEEP:...> --out depot.toml [--area 2:a1a2]...`
+/// `mkhost provision (--invite <MESHKEEP:...> | --invite-file <file>) --out depot.toml [--area 2:a1a2]...`
 pub fn cmd_provision(args: &[String]) -> Result<(), CmdError> {
-    let invite = one_flag(args, "--invite")?;
+    let invite = match (
+        flag_values(args, "--invite").is_empty(),
+        flag_values(args, "--invite-file").is_empty(),
+    ) {
+        (false, true) => one_flag(args, "--invite")?,
+        (true, false) => fs::read_to_string(one_flag(args, "--invite-file")?)?,
+        _ => {
+            return Err(CmdError::Usage(
+                "give one of --invite or --invite-file".into(),
+            ));
+        }
+    };
     let out = one_flag(args, "--out")?;
     let areas = flag_values(args, "--area");
     let prov = provision(&invite, &areas, &mut OsRng::new()?)?;
