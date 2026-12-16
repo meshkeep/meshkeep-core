@@ -356,7 +356,8 @@ fn a_record_ahead_of_a_failed_directory_sync_is_never_lowered() {
     assert_eq!(s.fault(), Some(Fault::Write));
     s.recover().unwrap();
     let r = s.raise_ceilings(false, Some(A)).unwrap();
-    assert_eq!(r.send, Some(SEND_RESERVE));
+    // Recovery took the ceiling the file already held and raised from it.
+    assert_eq!(r.send, Some(2 * SEND_RESERVE));
     assert!(disk(&d).chan(A).unwrap().send >= ahead);
 }
 
