@@ -1,0 +1,244 @@
+//! Meshkeep nodes: the real core state machines on a simulated radio.
+//!
+//! [`MemberNode`] wraps [`meshkeep_core::Member`] and [`DepotNode`] wraps
+//! [`meshkeep_core::depot::Depot`] over any [`Store`], so a scenario runs the
+//! code that ships, with the store of its choice (the core's `MemStore` or the
+//! host's `FileStore` over a RAM device). Nothing of the protocol is
+//! re-implemented here: a node feeds what it hears to the machine, runs its
+//! deadline, saves the records it is asked to save (always successfully; the
+//! store itself has the fault injection) and hands the packets it returns to
+//! the radio.
+//!
+//! Both sit behind a stock companion, as the host tools do, so they keep its
+//! limits: a packet over 173 bytes is never reported to them, one over 174
+//! bytes is not sent (and counted), and every packet goes out at the
+//! companion's raw-send priority 0 in the order the machine gave it, lowest
+//! machine priority first within one batch (as `mkhost depot` orders it).
+
+use std::collections::BTreeMap;
+
+use meshkeep_core::depot::store::Store;
+use meshkeep_core::depot::{Depot, DepotOutput, DepotPersist, DepotState};
+use meshkeep_core::{
+    DepotChannelKeys, MAX_APP_RX_LOG, MAX_APP_TX, Member, MemberConfig, MemberEvent, MemberOutput,
+    Millis, Now, Path, RawPacket, RecordKey, RxMeta, message::MessageId,
+};
+
+use crate::engine::{Rx, SimNode, Tx};
+use crate::rng::SimRng;
+
+/// Why a node did not send or hear a packet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CompanionLimits {
+    /// Packets the companion would not send: over 174 bytes.
+    pub tx_too_long: u64,
+    /// Packets the companion would not report: over 173 bytes.
+    pub rx_too_long: u64,
+}
+
+/// A Meshkeep member.
+pub struct MemberNode {
+    pub member: Member,
+    /// Unix seconds at monotonic time 0.
+    wall0: u32,
+    records: BTreeMap<RecordKey, Vec<u8>>,
+    /// Every event, with the time it was taken.
+    pub events: Vec<(Millis, MemberEvent)>,
+    pub limits: CompanionLimits,
+}
+
+impl MemberNode {
+    /// `wall0` is the wall clock, in Unix seconds, when simulated time is 0.
+    pub fn new(cfg: MemberConfig, wall0: u32) -> Self {
+        Self {
+            member: Member::new(cfg),
+            wall0,
+            records: BTreeMap::new(),
+            events: Vec::new(),
+            limits: CompanionLimits::default(),
+        }
+    }
+
+    fn now(&self, mono: Millis) -> Now {
+        Now::new(mono, Some(self.wall0 + (mono / 1000) as u32))
+    }
+
+    /// Starts the member. Call once, through `Sim::with_node`.
+    pub fn start(&mut self, mono: Millis, rng: &mut SimRng) -> Vec<Tx> {
+        let now = self.now(mono);
+        self.member.start(now, rng).expect("member starts");
+        self.pump(mono)
+    }
+
+    /// The user sends a text. Returns its id when the outbox took it.
+    pub fn send_text(
+        &mut self,
+        mono: Millis,
+        text: &str,
+        rng: &mut SimRng,
+    ) -> (Option<MessageId>, Vec<Tx>) {
+        let now = self.now(mono);
+        let id = self.member.send(now, text, rng).expect("member is started");
+        (id, self.pump(mono))
+    }
+
+    /// Texts the member has been shown, in order.
+    pub fn texts(&self) -> Vec<String> {
+        self.events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                MemberEvent::Message { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Saves what the member asks to save, records its events and takes the
+    /// packets it will send.
+    fn pump(&mut self, mono: Millis) -> Vec<Tx> {
+        let now = self.now(mono);
+        let mut tx = Vec::new();
+        loop {
+            let mut progressed = false;
+            while let Some(o) = self.member.poll_output() {
+                progressed = true;
+                match o {
+                    MemberOutput::Persist { key, value } => {
+                        if value.is_empty() {
+                            self.records.remove(&key);
+                        } else {
+                            self.records.insert(key, value);
+                        }
+                        self.member.persist_done(now, true);
+                    }
+                    MemberOutput::Event(e) => self.events.push((mono, e)),
+                }
+            }
+            while let Some(m) = self.member.poll_transmit(now) {
+                progressed = true;
+                if m.raw.len() > MAX_APP_TX {
+                    self.limits.tx_too_long += 1;
+                    continue;
+                }
+                let token = m.handle.map_or(0, |h| u64::from(h) + 1);
+                tx.push(Tx::new(m.raw.to_vec(), 0).with_token(token));
+            }
+            if !progressed {
+                break;
+            }
+        }
+        tx
+    }
+}
+
+impl SimNode for MemberNode {
+    fn on_receive(&mut self, now: Millis, rx: &Rx<'_>, rng: &mut SimRng) -> Vec<Tx> {
+        if rx.raw.len() > MAX_APP_RX_LOG {
+            self.limits.rx_too_long += 1;
+            return Vec::new();
+        }
+        let meta = RxMeta {
+            snr_x4: rx.snr_x4,
+            rssi: rx.rssi,
+        };
+        let n = self.now(now);
+        self.member.on_rx_with(n, rx.raw, Some(meta), rng);
+        self.pump(now)
+    }
+
+    fn on_timer(&mut self, now: Millis, rng: &mut SimRng) -> Vec<Tx> {
+        let n = self.now(now);
+        self.member.tick(n, rng);
+        self.pump(now)
+    }
+
+    fn next_deadline(&self) -> Option<Millis> {
+        self.member.next_deadline()
+    }
+
+    fn on_transmitted(&mut self, now: Millis, token: u64, rng: &mut SimRng) -> Vec<Tx> {
+        if token != 0 {
+            let n = self.now(now);
+            self.member.transmitted(n, (token - 1) as u32, rng);
+        }
+        self.pump(now)
+    }
+}
+
+/// A Meshkeep depot for one channel.
+pub struct DepotNode<S: Store + 'static> {
+    pub depot: Depot<S>,
+    /// The channel's keyed record as last saved.
+    pub record: Option<DepotPersist>,
+    pub states: Vec<(Millis, DepotState)>,
+    pub limits: CompanionLimits,
+}
+
+impl<S: Store + 'static> DepotNode<S> {
+    pub fn new(
+        keys: DepotChannelKeys,
+        area_paths: Vec<Path>,
+        store: S,
+        persisted: Option<DepotPersist>,
+    ) -> Self {
+        Self {
+            depot: Depot::new(keys, area_paths, store, persisted.clone()),
+            record: persisted,
+            states: Vec::new(),
+            limits: CompanionLimits::default(),
+        }
+    }
+
+    /// Carries out the machine's outputs, as the host does: the keyed record
+    /// first, then transmissions lowest machine priority first.
+    fn apply(&mut self, mono: Millis, rng: &mut SimRng, outputs: Vec<DepotOutput>) -> Vec<Tx> {
+        let mut work = outputs;
+        let mut sends: Vec<(u8, Vec<u8>)> = Vec::new();
+        while !work.is_empty() {
+            let mut next = Vec::new();
+            for o in work {
+                match o {
+                    DepotOutput::Persist => {
+                        self.record = self.depot.persist();
+                        next.extend(self.depot.persist_done(mono, true, rng));
+                    }
+                    DepotOutput::StateChanged(s) => self.states.push((mono, s)),
+                    DepotOutput::Omitted { .. } => self.limits.tx_too_long += 1,
+                    DepotOutput::Transmit { priority, raw } => {
+                        if raw.len() > MAX_APP_TX {
+                            self.limits.tx_too_long += 1;
+                        } else {
+                            sends.push((priority as u8, raw.to_vec()));
+                        }
+                    }
+                }
+            }
+            work = next;
+        }
+        sends.sort_by_key(|(p, _)| *p);
+        sends.into_iter().map(|(_, r)| Tx::new(r, 0)).collect()
+    }
+}
+
+impl<S: Store + 'static> SimNode for DepotNode<S> {
+    fn on_receive(&mut self, now: Millis, rx: &Rx<'_>, rng: &mut SimRng) -> Vec<Tx> {
+        if rx.raw.len() > MAX_APP_RX_LOG {
+            self.limits.rx_too_long += 1;
+            return Vec::new();
+        }
+        let Ok(pkt) = RawPacket::decode(rx.raw) else {
+            return Vec::new();
+        };
+        let out = self.depot.on_raw(now, &pkt, rng);
+        self.apply(now, rng, out)
+    }
+
+    fn on_timer(&mut self, now: Millis, rng: &mut SimRng) -> Vec<Tx> {
+        let out = self.depot.on_tick(now, rng);
+        self.apply(now, rng, out)
+    }
+
+    fn next_deadline(&self) -> Option<Millis> {
+        self.depot.next_deadline()
+    }
+}

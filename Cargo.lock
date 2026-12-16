@@ -279,6 +279,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshkeep-sim"
+version = "0.0.0"
+dependencies = [
+ "heapless",
+ "meshkeep-core",
+ "meshkeep-host",
+ "rand_core",
+]
+
+[[package]]
 name = "meshkeep-vectors"
 version = "0.0.0"
 dependencies = [
