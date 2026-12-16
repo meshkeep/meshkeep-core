@@ -14,11 +14,17 @@ fn core_commit_matches_git() {
     if std::env::var_os("MESHKEEP_CORE_COMMIT").is_some() {
         return;
     }
-    let Ok(out) = Command::new("git")
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-    else {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+    };
+    match git(&["rev-parse", "--show-prefix"]) {
+        Ok(o) if o.status.success() && o.stdout == b"crates/meshkeep-core/\n" => {}
+        _ => return,
+    }
+    let Ok(out) = git(&["rev-parse", "--short=12", "HEAD"]) else {
         return;
     };
     if !out.status.success() {

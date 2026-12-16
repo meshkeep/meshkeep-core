@@ -1,5 +1,5 @@
 //! Sets `MESHKEEP_CORE_VERSION` and `MESHKEEP_CORE_COMMIT` for `CORE_VERSION` and `CORE_COMMIT`.
-//! Git is used only when this crate's own repository (`../..`) is the enclosing one; otherwise the
+//! Git is used only when this crate sits at `crates/meshkeep-core/` of its git repository; otherwise the
 //! version is the crate version and the commit is `unknown`. `MESHKEEP_CORE_VERSION` and
 //! `MESHKEEP_CORE_COMMIT` in the environment override (for archive builds).
 
@@ -23,15 +23,7 @@ fn env(name: &str) -> Option<String> {
 fn main() {
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     std::env::set_current_dir(&dir).expect("manifest dir");
-    let own_repo = git(&["rev-parse", "--show-toplevel"]).is_some_and(|top| {
-        match (
-            Path::new(&top).canonicalize(),
-            dir.join("../..").canonicalize(),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-    });
+    let own_repo = git(&["rev-parse", "--show-prefix"]).as_deref() == Some("crates/meshkeep-core/");
     let (mut describe, mut commit) = (None, None);
     if own_repo {
         describe = git(&["describe", "--tags", "--always", "--abbrev=12"]);
