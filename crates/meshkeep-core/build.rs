@@ -45,10 +45,10 @@ fn main() {
             watch.push(r);
         }
         for p in watch {
-            if let Some(path) = git(&["rev-parse", "--git-path", &p]) {
-                if Path::new(&path).exists() {
-                    println!("cargo:rerun-if-changed={path}");
-                }
+            if let Some(path) = git(&["rev-parse", "--git-path", &p])
+                && Path::new(&path).exists()
+            {
+                println!("cargo:rerun-if-changed={path}");
             }
         }
     }
