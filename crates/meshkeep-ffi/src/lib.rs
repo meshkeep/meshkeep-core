@@ -32,7 +32,7 @@ use rt::{Hooks, PlatformRng, Racy};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 3;
+pub const MK_ABI_MINOR: u32 = 4;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -219,12 +219,15 @@ impl From<mk_now> for Now {
     }
 }
 
-/// The depot log as a block device (depot-store.md). Until the flash store
-/// lands (spec #70) only the geometry is read and the callbacks are never
-/// called: the log lives in RAM, so the geometry must describe a RAM-sized
-/// log, and the log is further clamped to a quarter of `heap_budget` (when
-/// that is not 0), after which the depot reports full and evicts. Packets
-/// are lost at every reboot.
+/// The depot log as a block device (depot-store.md). With all four callbacks
+/// set the log lives on the device and uses none of `heap_budget` beyond its
+/// index: packets and epochs survive a reboot. `blank` is not a callback; a
+/// range counts as blank when it reads as 0xFF. With all four NULL only the
+/// geometry is read and the log lives in RAM (for hosts and tests): it is
+/// clamped to a quarter of `heap_budget` (when that is not 0), `mk_init`
+/// returns `MK_ERR_ARG` if that is below the smallest log (five 4 KB
+/// blocks), and packets are lost at every reboot. Some but not all callbacks
+/// set is `MK_ERR_ARG`. Callbacks return 0, or a negative value on failure.
 #[repr(C)]
 pub struct mk_storage_ops {
     pub ctx: *mut c_void,
@@ -458,11 +461,30 @@ pub unsafe extern "C" fn mk_init(
     if random.is_none() || alloc.is_none() || free.is_none() || panic.is_none() {
         return MK_ERR_ARG;
     }
+    let mut device = None;
     let geometry = if store.is_null() {
         None
     } else {
         // SAFETY: non-null; the platform promises a valid struct.
         let s = unsafe { &*store };
+        match (s.read, s.prog, s.erase, s.sync) {
+            (Some(read), Some(prog), Some(erase), Some(sync)) => {
+                device = Some(store::CStorage {
+                    ctx: s.ctx,
+                    geo: meshkeep_core::depot::blockstore::Geometry {
+                        block_size: s.block_size,
+                        block_count: s.block_count,
+                        prog_size: s.prog_size,
+                    },
+                    read,
+                    prog,
+                    erase,
+                    sync,
+                });
+            }
+            (None, None, None, None) => {}
+            _ => return MK_ERR_ARG,
+        }
         Some((s.block_count, s.block_size))
     };
     // Drop any earlier node under the old hooks, then install the new ones.
@@ -481,7 +503,14 @@ pub unsafe extern "C" fn mk_init(
     );
     // A quarter of the budget bounds the RAM log; the rest is the machines'.
     let log_cap = (budget != 0).then_some(budget / 4);
-    let node = Node::new(PlatformRng, own_prefix, geometry, log_cap);
+    let mut node = Node::new(PlatformRng, own_prefix, geometry, log_cap);
+    if geometry.is_some()
+        && let Err(e) = node.open_log(device)
+    {
+        // SAFETY: single-threaded contract, `Entered` held.
+        unsafe { *CORE.get() = None };
+        return e;
+    }
     let server = Server::new(sp::Config {
         depot: geometry.is_some(),
         espnow: features & MK_FEATURE_ESPNOW != 0,

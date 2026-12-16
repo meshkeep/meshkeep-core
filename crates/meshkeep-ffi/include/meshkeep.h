@@ -9,6 +9,8 @@
 
 typedef struct mk_core mk_core;
 
+/* Threading: every mk_* call must come from one task. BLE, WiFi and web server callbacks hand work to that task and never call mk_* themselves. */
+
 /*
  ABI major version. While 0, the minor must match exactly.
  */
@@ -17,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 3
+#define MK_ABI_MINOR 4
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -323,12 +325,15 @@ typedef struct mk_core mk_core;
 #define MK_EV_DEPOT_STATE 12
 
 /*
- The depot log as a block device (depot-store.md). Until the flash store
- lands (spec #70) only the geometry is read and the callbacks are never
- called: the log lives in RAM, so the geometry must describe a RAM-sized
- log, and the log is further clamped to a quarter of `heap_budget` (when
- that is not 0), after which the depot reports full and evicts. Packets
- are lost at every reboot.
+ The depot log as a block device (depot-store.md). With all four callbacks
+ set the log lives on the device and uses none of `heap_budget` beyond its
+ index: packets and epochs survive a reboot. `blank` is not a callback; a
+ range counts as blank when it reads as 0xFF. With all four NULL only the
+ geometry is read and the log lives in RAM (for hosts and tests): it is
+ clamped to a quarter of `heap_budget` (when that is not 0), `mk_init`
+ returns `MK_ERR_ARG` if that is below the smallest log (five 4 KB
+ blocks), and packets are lost at every reboot. Some but not all callbacks
+ set is `MK_ERR_ARG`. Callbacks return 0, or a negative value on failure.
  */
 typedef struct {
   void *ctx;
