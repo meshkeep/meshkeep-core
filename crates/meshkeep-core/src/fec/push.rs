@@ -26,11 +26,18 @@ pub const MAX_PAYLOAD: usize = MAX_T - 1;
 /// Largest ESI a push symbol carries (16 bits).
 const MAX_ESI: u32 = u16::MAX as u32;
 
-/// Most distinct repair symbols a decoder keeps. A depot sends at most
-/// `count + 2` repairs, then `max(count) + 1` per round for 3 rounds, all
-/// bounded by K at most 32, so this is far above any honest total. It bounds
-/// memory against symbols nobody authenticates.
-const MAX_REPAIRS_KEPT: usize = 256;
+/// Repair ESIs a listener takes: K to K + 255. A depot sends at most 17
+/// packets per request and answers at most 3 needs per batch, so every
+/// honest repair ESI is below K + 68.
+pub const REPAIR_WINDOW: u32 = 256;
+
+/// Most unchecked symbols a decoder keeps. Bounds memory against symbols
+/// nobody authenticates.
+pub const MAX_HEARD: usize = 256;
+
+/// Most decode attempts in one search for a batch that checks out. One
+/// forged symbol needs at most 1 + (symbols one decode uses) attempts.
+pub const MAX_ATTEMPTS: usize = 64;
 
 fn oti(k: u8, t: u8) -> Result<Oti, Error> {
     check_k_t(k, t)?;
@@ -160,17 +167,42 @@ impl BatchEncoder {
 }
 
 /// Decodes a batch on the listener's side.
+///
+/// Push symbols carry no MAC, so anyone in range can inject one, and a
+/// forged symbol must not cost the batch. A source symbol heard with the
+/// batch packet is checked against its prefix before it is used; everything
+/// else is kept as a candidate, several per ESI if they differ. A decode is
+/// accepted only when every recovered packet checks out; otherwise the
+/// decoder retries, leaving out candidates the failed decode used.
 pub struct BatchDecoder {
     batch_id: u16,
     k: u8,
     t: u8,
     /// Prefixes from the batch packet, when it was heard.
     prefixes: Option<heapless::Vec<Prefix, MAX_K>>,
-    /// Source symbols known, by index.
-    sources: Vec<Option<Vec<u8>>>,
-    /// Repair symbols received, distinct by ESI.
-    repairs: Vec<(u16, Vec<u8>)>,
+    /// Source symbols known to be genuine, by index: held copies and, with
+    /// the batch packet, received source symbols that match their prefix.
+    trusted: Vec<Option<Vec<u8>>>,
+    /// Symbols nothing vouches for, in arrival order: repairs, and source
+    /// symbols heard without the batch packet. Distinct by ESI and bytes.
+    heard: Vec<(u16, Vec<u8>)>,
+    /// Symbols taken so far.
+    taken: usize,
+    /// `taken` at the last search that found nothing: no new search until
+    /// another symbol arrives.
+    searched: Option<usize>,
     done: Option<Vec<Vec<u8>>>,
+}
+
+/// Outcome of one decode attempt.
+enum Attempt {
+    /// Every recovered packet checks out.
+    Recovered(Vec<Vec<u8>>),
+    /// Too few symbols to decode.
+    Short,
+    /// Decoded, but a packet failed its checks. Holds the indices into
+    /// `heard` of the candidates the decode used.
+    Bad(Vec<usize>),
 }
 
 impl BatchDecoder {
@@ -183,13 +215,13 @@ impl BatchDecoder {
     pub fn with_batch(batch: &Batch, held: impl Fn(&Prefix) -> Option<Vec<u8>>) -> Self {
         let mut dec = Self::new(batch.batch_id, batch.k, batch.t);
         dec.prefixes = Some(batch.prefixes.clone());
-        for (i, prefix) in batch.prefixes.iter().enumerate().take(dec.sources.len()) {
+        for (i, prefix) in batch.prefixes.iter().enumerate().take(dec.trusted.len()) {
             if let Some(payload) = held(prefix)
                 && !payload.is_empty()
                 && payload.len() < usize::from(batch.t)
                 && prefix_of(&payload) == *prefix
             {
-                dec.sources[i] = Some(source_bytes(&payload, usize::from(batch.t)));
+                dec.trusted[i] = Some(source_bytes(&payload, usize::from(batch.t)));
             }
         }
         dec
@@ -207,8 +239,10 @@ impl BatchDecoder {
             k,
             t,
             prefixes: None,
-            sources: alloc::vec![None; if valid { usize::from(k) } else { 0 }],
-            repairs: Vec::new(),
+            trusted: alloc::vec![None; if valid { usize::from(k) } else { 0 }],
+            heard: Vec::new(),
+            taken: 0,
+            searched: None,
             done: None,
         }
     }
@@ -217,29 +251,48 @@ impl BatchDecoder {
         self.batch_id
     }
 
-    /// Adds one symbol heard as a push symbol. Anything wrong is ignored: a
-    /// wrong length, a source symbol whose length byte exceeds T - 1, an ESI
-    /// already held, or more repairs than the decoder keeps.
+    /// Adds one symbol heard as a push symbol. Ignored: a wrong length, a
+    /// source symbol that is not well formed, with the batch packet a source
+    /// symbol that does not match its prefix, a repair ESI of K +
+    /// [`REPAIR_WINDOW`] or more, a copy of a symbol already held, and
+    /// anything past [`MAX_HEARD`] candidates.
     pub fn add_symbol(&mut self, esi: u16, symbol: &[u8]) {
-        if self.sources.is_empty() || symbol.len() != usize::from(self.t) {
+        if self.trusted.is_empty() || symbol.len() != usize::from(self.t) {
             return;
         }
-        if usize::from(esi) < self.sources.len() {
-            let slot = &mut self.sources[usize::from(esi)];
-            if slot.is_none() && usize::from(symbol[0]) < usize::from(self.t) {
-                let mut sym = symbol.to_vec();
-                canonicalize_symbol(&mut sym);
-                *slot = Some(sym);
+        let i = usize::from(esi);
+        let sym = if i < self.trusted.len() {
+            if self.trusted[i].is_some() || !well_formed(symbol) {
+                return;
             }
-        } else if self.repairs.len() < MAX_REPAIRS_KEPT && !self.repairs.iter().any(|r| r.0 == esi)
-        {
-            self.repairs.push((esi, symbol.to_vec()));
+            let mut sym = symbol.to_vec();
+            canonicalize_symbol(&mut sym);
+            if let Some(prefixes) = &self.prefixes {
+                if prefixes.get(i) == Some(&prefix_of(payload_of(&sym))) {
+                    self.trusted[i] = Some(sym);
+                    self.taken += 1;
+                }
+                return;
+            }
+            sym
+        } else {
+            if u32::from(esi) >= u32::from(self.k) + REPAIR_WINDOW {
+                return;
+            }
+            symbol.to_vec()
+        };
+        if self.heard.len() < MAX_HEARD && !self.heard.iter().any(|(e, s)| *e == esi && *s == sym) {
+            self.heard.push((esi, sym));
+            self.taken += 1;
         }
     }
 
-    /// Source symbols known, plus repairs held.
+    /// Source symbols known, plus distinct ESIs among the candidates.
     fn held_symbols(&self) -> usize {
-        self.sources.iter().flatten().count() + self.repairs.len()
+        let mut esis: Vec<u16> = self.heard.iter().map(|(e, _)| *e).collect();
+        esis.sort_unstable();
+        esis.dedup();
+        self.trusted.iter().flatten().count() + esis.len()
     }
 
     /// Bit i set when source symbol i is not held (a 32-bit little-endian
@@ -250,7 +303,7 @@ impl BatchDecoder {
             return 0;
         }
         let mut map = 0u32;
-        for (i, slot) in self.sources.iter().enumerate() {
+        for (i, slot) in self.trusted.iter().enumerate() {
             if slot.is_none() {
                 map |= 1 << i;
             }
@@ -262,72 +315,160 @@ impl BatchDecoder {
     /// lacking: K less the source and repair symbols held. Without it, K + 2.
     /// An invalid K gives 0.
     pub fn needed(&self) -> u8 {
-        if self.sources.is_empty() {
+        if self.trusted.is_empty() {
             return 0;
         }
         if self.prefixes.is_none() {
             return self.k.saturating_add(2);
         }
-        (self.sources.len().saturating_sub(self.held_symbols())) as u8
+        (self.trusted.len().saturating_sub(self.held_symbols())) as u8
     }
 
-    /// Tries to decode. Returns the stored payloads, in canonical form, in
-    /// source order once the batch is recovered. With the batch packet, a
-    /// payload whose content hash does not start with its prefix is dropped from the result, so the result can
-    /// be shorter than K and then no longer lines up with the prefixes.
+    /// [`Self::decode_with`] accepting every payload: without the batch
+    /// packet, nothing then checks what a decode recovers.
     pub fn decode(&mut self) -> Option<Vec<Vec<u8>>> {
-        if self.done.is_none() {
-            self.done = self.try_decode();
+        self.decode_with(|_| true)
+    }
+
+    /// Tries to decode. Once the batch is recovered, returns all K stored
+    /// payloads in canonical form, in source order.
+    ///
+    /// Each payload not held or matched to its prefix beforehand must be well
+    /// formed, match its prefix when the batch packet was heard, and pass
+    /// `accept`. A decode that fails is retried leaving out candidates it
+    /// used, at most [`MAX_ATTEMPTS`] decodes per new symbol, so a forged
+    /// symbol cannot stop the genuine ones rebuilding the batch.
+    pub fn decode_with(&mut self, mut accept: impl FnMut(&[u8]) -> bool) -> Option<Vec<Vec<u8>>> {
+        if self.done.is_none() && self.searched != Some(self.taken) {
+            self.done = self.search(&mut accept);
+            if self.done.is_none() {
+                self.searched = Some(self.taken);
+            }
         }
         self.done.clone()
     }
 
-    fn try_decode(&self) -> Option<Vec<Vec<u8>>> {
-        if self.sources.is_empty() || self.held_symbols() < self.sources.len() {
+    /// Breadth first over sets of candidates to leave out, starting with
+    /// none. A failed decode adds each set one larger by a candidate it used.
+    fn search(&self, accept: &mut impl FnMut(&[u8]) -> bool) -> Option<Vec<Vec<u8>>> {
+        if self.trusted.is_empty() || self.held_symbols() < self.trusted.len() {
             return None;
         }
+        let oti = oti(self.k, self.t).ok()?;
+        let mut sets: Vec<Vec<usize>> = alloc::vec![Vec::new()];
+        let mut next = 0;
+        while next < sets.len() {
+            let leave_out = sets[next].clone();
+            next += 1;
+            match self.attempt(oti, &leave_out, accept) {
+                Attempt::Recovered(out) => return Some(out),
+                Attempt::Short => {}
+                Attempt::Bad(used) => {
+                    for c in used {
+                        if sets.len() >= MAX_ATTEMPTS {
+                            break;
+                        }
+                        let mut set = leave_out.clone();
+                        set.push(c);
+                        set.sort_unstable();
+                        if !sets.contains(&set) {
+                            sets.push(set);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Decodes from the trusted symbols and the candidates not left out, at
+    /// most one per ESI, then checks the result.
+    fn attempt(
+        &self,
+        oti: Oti,
+        leave_out: &[usize],
+        accept: &mut impl FnMut(&[u8]) -> bool,
+    ) -> Attempt {
         let k = usize::from(self.k);
         let t = usize::from(self.t);
-        let mut dec = Decoder::new(oti(self.k, self.t).ok()?);
-        let source = self
-            .sources
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.as_ref().map(|s| (i as u32, s)));
-        let repair = self.repairs.iter().map(|(e, s)| (u32::from(*e), s));
+        let mut dec = Decoder::new(oti);
         let mut object = None;
-        for (esi, data) in source.chain(repair) {
+        let mut feed = |esi: u16, data: &[u8]| {
             let sym = Symbol {
                 sbn: 0,
-                esi,
-                data: data.clone(),
+                esi: u32::from(esi),
+                data: data.to_vec(),
             };
-            if let Ok(Some(done)) = dec.push(sym) {
-                object = Some(done.to_vec());
+            match dec.push(sym) {
+                Ok(Some(done)) => Some(done.to_vec()),
+                _ => None,
+            }
+        };
+        for (i, s) in self.trusted.iter().enumerate() {
+            if let Some(s) = s
+                && object.is_none()
+            {
+                object = feed(i as u16, s);
+            }
+        }
+        let mut used = Vec::new();
+        let mut esis: Vec<u16> = Vec::new();
+        for (n, (esi, s)) in self.heard.iter().enumerate() {
+            if object.is_some() {
                 break;
             }
-        }
-        let object = object?;
-        if object.len() != k * t {
-            return None;
-        }
-        let mut out = Vec::with_capacity(k);
-        for (i, sym) in object.chunks_exact(t).enumerate() {
-            let len = usize::from(sym[0]);
-            if len == 0 || len >= t {
-                continue;
-            }
-            let mut payload = sym[1..=len].to_vec();
-            canonicalize(&mut payload);
-            if let Some(prefixes) = &self.prefixes
-                && prefixes.get(i) != Some(&prefix_of(&payload))
+            let i = usize::from(*esi);
+            if leave_out.contains(&n)
+                || esis.contains(esi)
+                || self.trusted.get(i).is_some_and(|s| s.is_some())
             {
                 continue;
             }
+            esis.push(*esi);
+            used.push(n);
+            object = feed(*esi, s);
+        }
+        let Some(object) = object else {
+            return Attempt::Short;
+        };
+        if object.len() != k * t {
+            return Attempt::Bad(used);
+        }
+        let mut out = Vec::with_capacity(k);
+        for (i, sym) in object.chunks_exact(t).enumerate() {
+            let checked = self.trusted[i].is_some();
+            if !checked && !well_formed(sym) {
+                return Attempt::Bad(used);
+            }
+            let mut payload = payload_of(sym).to_vec();
+            canonicalize(&mut payload);
+            if !checked {
+                if let Some(prefixes) = &self.prefixes
+                    && prefixes.get(i) != Some(&prefix_of(&payload))
+                {
+                    return Attempt::Bad(used);
+                }
+                if !accept(&payload) {
+                    return Attempt::Bad(used);
+                }
+            }
             out.push(payload);
         }
-        Some(out)
+        Attempt::Recovered(out)
     }
+}
+
+/// A source symbol as an encoder makes one: a length byte from 1 to T - 1
+/// and zero padding after the payload.
+fn well_formed(symbol: &[u8]) -> bool {
+    let len = usize::from(symbol.first().copied().unwrap_or(0));
+    len != 0 && len < symbol.len() && symbol[1 + len..].iter().all(|&b| b == 0)
+}
+
+/// The payload inside a well-formed source symbol.
+fn payload_of(symbol: &[u8]) -> &[u8] {
+    let len = usize::from(symbol.first().copied().unwrap_or(0));
+    symbol.get(1..1 + len).unwrap_or(&[])
 }
 
 /// A push symbol for `esi` of this encoder, for sealing as link kind 7.
@@ -642,16 +783,22 @@ mod tests {
     }
 
     #[test]
-    fn a_decoded_payload_that_does_not_match_its_prefix_is_dropped() {
+    fn a_batch_whose_prefix_matches_nothing_never_decodes() {
         let p = payloads();
-        let (enc, mut batch) = encoder(&p);
+        let (mut enc, mut batch) = encoder(&p);
         batch.prefixes[1] = Prefix([0xde, 0xad, 0xbe, 0xef]);
         let mut dec = BatchDecoder::with_batch(&batch, |_| None);
         for esi in 0..3 {
             dec.add_symbol(esi, &enc.source_symbol(esi));
         }
-        let c = canon(&p);
-        assert_eq!(dec.decode(), Some(vec![c[0].clone(), c[2].clone()]));
+        // Source symbol 1 does not match its prefix, so it is not taken.
+        assert_eq!(dec.missing_bitmap(), 0b010);
+        assert_eq!(dec.decode(), None);
+        // Nor does any decode that recovers it.
+        for (esi, sym) in enc.repair_symbols(4) {
+            dec.add_symbol(esi, &sym);
+        }
+        assert_eq!(dec.decode(), None);
 
         // A held payload that does not match its prefix is not trusted.
         let held = |prefix: &Prefix| (*prefix == batch.prefixes[1]).then(|| p[0].clone());
@@ -660,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_symbol_is_dropped_by_the_hash_check() {
+    fn a_forged_source_symbol_is_refused_and_the_genuine_one_taken() {
         let p = payloads();
         let (enc, batch) = encoder(&p);
         let mut dec = BatchDecoder::with_batch(&batch, |_| None);
@@ -669,8 +816,112 @@ mod tests {
         dec.add_symbol(0, &forged);
         dec.add_symbol(1, &enc.source_symbol(1));
         dec.add_symbol(2, &enc.source_symbol(2));
+        assert_eq!(dec.missing_bitmap(), 0b001);
+        assert_eq!(dec.decode(), None);
+        dec.add_symbol(0, &enc.source_symbol(0));
+        assert_eq!(dec.decode(), Some(canon(&p)));
+    }
+
+    /// The listener of the K = 32 case: five packets missing, so it needs
+    /// five symbols and the depot sends seven repairs.
+    fn k32_listener() -> (Vec<Vec<u8>>, BatchEncoder, BatchDecoder) {
+        let p = lcg_payloads(32, 147);
+        let (enc, batch) = encoder(&p);
+        let missing = [3usize, 9, 10, 20, 31];
+        let held = |prefix: &Prefix| {
+            let i = batch.prefixes.iter().position(|x| x == prefix).unwrap();
+            (!missing.contains(&i)).then(|| p[i].clone())
+        };
+        let dec = BatchDecoder::with_batch(&batch, held);
+        (p, enc, dec)
+    }
+
+    /// What an outsider can inject: a genuine symbol with bits flipped
+    /// (AES-CTR passes the flips through to the plaintext).
+    fn flipped(sym: &[u8]) -> Vec<u8> {
+        let mut f = sym.to_vec();
+        f[0] ^= 0x01;
+        f[40] ^= 0x80;
+        f
+    }
+
+    #[test]
+    fn a_forged_repair_heard_first_does_not_cost_the_batch() {
+        let (p, mut enc, mut dec) = k32_listener();
+        let repairs = enc.repair_symbols(7);
+        // The forgery is heard before the genuine symbol for its ESI.
+        dec.add_symbol(repairs[0].0, &flipped(&repairs[0].1));
+        for (esi, sym) in &repairs {
+            dec.add_symbol(*esi, sym);
+        }
+        assert_eq!(dec.decode(), Some(canon(&p)));
+    }
+
+    #[test]
+    fn a_forged_repair_at_an_esi_never_sent_does_not_cost_the_batch() {
+        let (p, mut enc, mut dec) = k32_listener();
+        let repairs = enc.repair_symbols(5);
+        dec.add_symbol(32 + 40, &[0x5a; 148]);
+        for (esi, sym) in &repairs {
+            dec.add_symbol(*esi, sym);
+        }
+        assert_eq!(dec.decode(), Some(canon(&p)));
+    }
+
+    #[test]
+    fn two_forged_repairs_do_not_cost_the_batch() {
+        let (p, mut enc, mut dec) = k32_listener();
+        let repairs = enc.repair_symbols(7);
+        dec.add_symbol(repairs[1].0, &flipped(&repairs[1].1));
+        dec.add_symbol(repairs[4].0, &flipped(&repairs[4].1));
+        for (esi, sym) in &repairs {
+            dec.add_symbol(*esi, sym);
+        }
+        assert_eq!(dec.decode(), Some(canon(&p)));
+    }
+
+    #[test]
+    fn without_the_batch_packet_accept_rejects_a_forged_decode() {
+        let p = payloads();
+        let (mut enc, _) = encoder(&p);
         let c = canon(&p);
-        assert_eq!(dec.decode(), Some(vec![c[1].clone(), c[2].clone()]));
+        // The caller's check: the trailer and inner tag in a listener; here,
+        // being one of the genuine payloads.
+        let genuine = |x: &[u8]| c.iter().any(|g| g == x);
+        let repairs = enc.repair_symbols(5);
+        let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
+        dec.add_symbol(repairs[0].0, &flipped(&repairs[0].1));
+        for (esi, sym) in &repairs[..3] {
+            dec.add_symbol(*esi, sym);
+        }
+        assert_eq!(dec.decode_with(genuine), Some(c.clone()));
+
+        // A forged source symbol too.
+        let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
+        dec.add_symbol(1, &flipped(&enc.source_symbol(1)));
+        dec.add_symbol(0, &enc.source_symbol(0));
+        dec.add_symbol(1, &enc.source_symbol(1));
+        dec.add_symbol(repairs[0].0, &repairs[0].1);
+        assert_eq!(dec.decode_with(genuine), Some(c));
+    }
+
+    #[test]
+    fn a_failed_search_is_not_repeated_until_a_symbol_arrives() {
+        let (p, mut enc, mut dec) = k32_listener();
+        let repairs = enc.repair_symbols(6);
+        // Five symbols, one forged: nothing checks out.
+        dec.add_symbol(repairs[0].0, &flipped(&repairs[0].1));
+        for (esi, sym) in &repairs[1..5] {
+            dec.add_symbol(*esi, sym);
+        }
+        assert_eq!(dec.decode(), None);
+        assert_eq!(dec.searched, Some(5));
+        // A copy of a symbol held is not a new symbol.
+        dec.add_symbol(repairs[1].0, &repairs[1].1);
+        assert_eq!(dec.taken, 5);
+        dec.add_symbol(repairs[5].0, &repairs[5].1);
+        assert_eq!(dec.taken, 6);
+        assert_eq!(dec.decode(), Some(canon(&p)));
     }
 
     #[test]
@@ -711,16 +962,26 @@ mod tests {
         // A length byte above T - 1 is not a source symbol.
         dec.add_symbol(0, &[200u8; 41]);
         assert_eq!(dec.held_symbols(), 0);
+        // Repair ESIs from K + 256 up are ignored.
+        dec.add_symbol(3 + 256, &[1u8; 41]);
+        dec.add_symbol(u16::MAX, &[1u8; 41]);
+        assert_eq!(dec.held_symbols(), 0);
         for esi in 3..=u16::MAX {
             dec.add_symbol(esi, &[1u8; 41]);
         }
-        assert_eq!(dec.repairs.len(), MAX_REPAIRS_KEPT);
-        // Duplicates do not count twice.
+        assert_eq!(dec.heard.len(), 256);
+        // Past MAX_HEARD candidates nothing more is kept.
+        dec.add_symbol(3, &[2u8; 41]);
+        assert_eq!(dec.heard.len(), MAX_HEARD);
+        // Copies do not count twice; different symbols for one ESI are both
+        // kept, but count once towards the symbols held.
         let mut dec = BatchDecoder::from_symbol(BATCH_ID, 3, 41);
         dec.add_symbol(1, &enc.source_symbol(1));
         dec.add_symbol(1, &enc.source_symbol(1));
         dec.add_symbol(7, &[1u8; 41]);
         dec.add_symbol(7, &[2u8; 41]);
+        dec.add_symbol(7, &[2u8; 41]);
+        assert_eq!(dec.heard.len(), 3);
         assert_eq!(dec.held_symbols(), 2);
 
         // Out of range K or T give a decoder that does nothing.

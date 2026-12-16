@@ -373,6 +373,14 @@ pub struct MemberSync {
     cache: VecDeque<heapless::Vec<u8, 184>>,
 }
 
+/// See [`MemberSync::verify_payload`].
+fn verify_payload(keys: &MemberKeys, payload: &[u8]) -> Option<(Prefix, [Prefix; 16])> {
+    let rec = channel::open(keys, payload).ok()?;
+    record::open(keys, &rec).ok()?;
+    let attempts = attempt_prefixes(keys, &rec).ok()?;
+    Some((content_hash(payload).prefix(), attempts))
+}
+
 /// Adds `p` to a bounded FIFO set, forgetting the oldest when full.
 fn remember(set: &mut VecDeque<Prefix>, p: Prefix, cap: usize) {
     if !set.contains(&p) {
@@ -1151,10 +1159,7 @@ impl MemberSync {
     /// trailer). The outer MAC is not a test: any copy is the same packet. Returns its content hash prefix and the content hash
     /// prefixes of all 16 attempts, or `None` if it is not ours.
     fn verify_payload(&self, payload: &[u8]) -> Option<(Prefix, [Prefix; 16])> {
-        let rec = channel::open(&self.keys, payload).ok()?;
-        record::open(&self.keys, &rec).ok()?;
-        let attempts = attempt_prefixes(&self.keys, &rec).ok()?;
-        Some((content_hash(payload).prefix(), attempts))
+        verify_payload(&self.keys, payload)
     }
 
     /// A verified payload is held: note it and every attempt of it.
@@ -1786,11 +1791,14 @@ impl MemberSync {
         rng: &mut impl RngCore,
         out: &mut Vec<SyncOutput>,
     ) {
+        let keys = &self.keys;
         let decoded = self
             .push
             .as_mut()
             .and_then(|r| r.decoder.as_mut())
-            .and_then(|d| d.decode());
+            // Without the batch packet, this check is what tells a decode
+            // spoiled by a forged push symbol from the batch.
+            .and_then(|d| d.decode_with(|p| verify_payload(keys, p).is_some()));
         let Some(payloads) = decoded else {
             return;
         };

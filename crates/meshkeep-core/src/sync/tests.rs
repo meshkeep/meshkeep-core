@@ -1337,6 +1337,21 @@ mod push {
     }
 
     #[test]
+    fn a_forged_push_symbol_does_not_cost_the_batch() {
+        let (mut h, mut d) = lacking(10);
+        h.next_request(&d);
+        let (_, _, mut pkts) = batch_packets(&mut d, 16, 26, 12);
+        // An outsider flips a bit in the first repair's ciphertext and is
+        // heard before the depot: AES-CTR passes the flip to the symbol.
+        let mut forged = pkts[1].clone();
+        forged.payload[12 + 2 + 40] ^= 0x80;
+        pkts.insert(1, forged);
+        let out = h.heard_all(&pkts);
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+
+    #[test]
     fn eight_lacking_use_gets() {
         let (mut h, d) = lacking(8);
         let (out, _) = h.next_request(&d);
