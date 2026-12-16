@@ -34,6 +34,10 @@ pub mod types;
 #[cfg(feature = "alloc")]
 pub mod view;
 
+/// The build of this crate: `git describe --tags --always` at build time, else the crate version.
+/// A field-test build is a `fieldtest-core-vN` tag, so this reads `fieldtest-core-v1` on the tag.
+pub const CORE_VERSION: &str = env!("MESHKEEP_CORE_VERSION");
+
 pub use error::Error;
 pub use identity::{
     canonicalize, content_hash, is_canonical, packet_hash, region_key, transport_code,
