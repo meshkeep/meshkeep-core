@@ -349,6 +349,7 @@ fn the_c_entry_points_drive_a_depot() {
         prog: None,
         erase: None,
         sync: None,
+        blank: None,
     };
     let platform = mk_platform {
         size: core::mem::size_of::<mk_platform>() as u32,
@@ -416,7 +417,7 @@ fn the_c_entry_points_drive_a_depot() {
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!((st.roles, st.held_packets, st.rx_taken), (2, 1, 1));
-        assert_eq!(st.abi_version, 3);
+        assert_eq!(st.abi_version, 4);
         assert_eq!(st.capabilities, MK_CAP_DEPOT);
         let t2 = mk_now {
             mono_ms: 25_000,
@@ -431,7 +432,7 @@ fn the_c_entry_points_drive_a_depot() {
         );
         assert_eq!(class, MK_TX_ANNOUNCE);
         assert_ne!(mk_next_deadline(c), MK_NO_DEADLINE);
-        assert_eq!(mk_abi_version(), 3);
+        assert_eq!(mk_abi_version(), 4);
     }
 }
 
@@ -1027,6 +1028,7 @@ const OPS: mk_storage_ops = mk_storage_ops {
     prog: None,
     erase: None,
     sync: None,
+    blank: None,
 };
 
 #[test]
@@ -1052,7 +1054,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         // The stock handshake is not Meshkeep.
         assert_eq!(mk_proto_rx(c, ms(0), ser, 1, [22u8, 3].as_ptr(), 2), 0);
 
-        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 3, 0, 0, 0];
+        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 4, 0, 0, 0];
         for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
             want.extend_from_slice(&v.to_le_bytes());
         }
@@ -1248,4 +1250,313 @@ fn a_failed_password_write_holds_the_reply_and_the_transmits() {
         assert_eq!(poll(1_000, &mut frame), 1);
         assert_eq!(&frame[..4], &[0x50, 0x09, 2, 0]);
     }
+}
+
+// ---- the depot log on a block device, through the C entry points ----
+
+/// A block device in memory. Only synced data survives a power cut.
+struct FakeDev {
+    cur: Vec<u8>,
+    dur: Vec<u8>,
+    block: usize,
+    progs: u32,
+    syncs: u32,
+    fail_reads: bool,
+    /// A card: erase does nothing, a program overwrites, blank is always true.
+    card: bool,
+}
+
+impl FakeDev {
+    fn new(blocks: usize, block: usize) -> Self {
+        Self {
+            cur: alloc::vec![0xff; blocks * block],
+            dur: alloc::vec![0xff; blocks * block],
+            block,
+            progs: 0,
+            syncs: 0,
+            fail_reads: false,
+            card: false,
+        }
+    }
+
+    fn power_cut(&mut self) {
+        self.cur = self.dur.clone();
+    }
+
+    fn ops(&mut self, with_callbacks: bool) -> mk_storage_ops {
+        mk_storage_ops {
+            ctx: (self as *mut FakeDev).cast(),
+            block_size: self.block as u32,
+            block_count: (self.cur.len() / self.block) as u32,
+            prog_size: 4,
+            read: with_callbacks.then_some(dev_read as _),
+            prog: with_callbacks.then_some(dev_prog as _),
+            erase: with_callbacks.then_some(dev_erase as _),
+            sync: with_callbacks.then_some(dev_sync as _),
+            blank: (with_callbacks && self.card).then_some(dev_blank as _),
+        }
+    }
+}
+
+unsafe extern "C" fn dev_read(ctx: *mut c_void, b: u32, off: u32, buf: *mut u8, len: usize) -> i32 {
+    // SAFETY: the test passes a FakeDev; the library gives `len` writable bytes.
+    let d = unsafe { &mut *(ctx as *mut FakeDev) };
+    if d.fail_reads {
+        return -1;
+    }
+    let at = b as usize * d.block + off as usize;
+    unsafe { core::slice::from_raw_parts_mut(buf, len) }.copy_from_slice(&d.cur[at..at + len]);
+    0
+}
+
+unsafe extern "C" fn dev_prog(
+    ctx: *mut c_void,
+    b: u32,
+    off: u32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: as above.
+    let d = unsafe { &mut *(ctx as *mut FakeDev) };
+    let at = b as usize * d.block + off as usize;
+    let src = unsafe { core::slice::from_raw_parts(data, len) };
+    // NOR rule: a program only clears bits. A card overwrites.
+    for (o, s) in d.cur[at..at + len].iter_mut().zip(src) {
+        *o = if d.card { *s } else { *o & *s };
+    }
+    d.progs += 1;
+    0
+}
+
+unsafe extern "C" fn dev_erase(ctx: *mut c_void, b: u32) -> i32 {
+    // SAFETY: as above.
+    let d = unsafe { &mut *(ctx as *mut FakeDev) };
+    if d.card {
+        return 0;
+    }
+    let at = b as usize * d.block;
+    let n = d.block;
+    d.cur[at..at + n].fill(0xff);
+    0
+}
+
+unsafe extern "C" fn dev_blank(_: *mut c_void, _: u32, _: u32, _: u32) -> i32 {
+    1
+}
+
+unsafe extern "C" fn dev_sync(ctx: *mut c_void) -> i32 {
+    // SAFETY: as above.
+    let d = unsafe { &mut *(ctx as *mut FakeDev) };
+    d.dur = d.cur.clone();
+    d.syncs += 1;
+    0
+}
+
+unsafe fn channel(c: *mut mk_core) -> mk_depot_channel {
+    let mut d = mk_depot_channel::default();
+    // SAFETY: `c` is the node.
+    assert_eq!(unsafe { mk_depot_channel_read(c, 0, &mut d) }, 1);
+    d
+}
+
+unsafe fn held(c: *mut mk_core) -> u32 {
+    let mut st = mk_status {
+        size: core::mem::size_of::<mk_status>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `c` is the node.
+    assert_eq!(unsafe { mk_status_read(c, &mut st) }, MK_OK);
+    st.held_packets
+}
+
+#[test]
+fn the_log_on_a_block_device_survives_a_reboot() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0227_0000_0001);
+    let mut dev = FakeDev::new(16, 4096);
+    let ops = dev.ops(true);
+    let platform = depot_platform(&mut seed, &ops);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let grp = sealed_grp();
+    let prov = provisioning();
+    // SAFETY: valid platform, node and buffers throughout; the device
+    // outlives every call.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_DEPOT_CHANNEL, prov.as_ptr(), prov.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let first = channel(c).store_epoch;
+        assert_ne!(first, 0);
+        assert_eq!(
+            mk_rx(c, ms(1_000), grp.as_ptr(), grp.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        assert_eq!(held(c), 1);
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.store_bytes, 16 * 4096);
+        assert!(st.store_used > 0);
+        // The packet went to the device, not the heap.
+        assert!(dev.progs > 0);
+
+        // Power cut mid-run: only synced data is left.
+        dev.power_cut();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &recs.0 {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_DEPOT_CHANNEL, prov.as_ptr(), prov.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(recs.drain(c, 0), 0, "same epoch: no new record");
+        assert_eq!(channel(c).store_epoch, first);
+        assert_eq!(held(c), 1);
+        assert_eq!(channel(c).held_packets, 1);
+        // The same packet again is a duplicate of the stored one.
+        assert_eq!(
+            mk_rx(c, ms(2_000), grp.as_ptr(), grp.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        assert_eq!(held(c), 1);
+
+        // A device that lost its log: a new epoch, and nothing held.
+        let mut blank = FakeDev::new(16, 4096);
+        let ops2 = blank.ops(true);
+        let platform2 = depot_platform(&mut seed, &ops2);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform2, &mut c), MK_OK);
+        for (k, v) in &recs.0 {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_DEPOT_CHANNEL, prov.as_ptr(), prov.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(recs.drain(c, 0), 1, "new epoch record");
+        assert_ne!(channel(c).store_epoch, first);
+        assert_eq!(held(c), 0);
+    }
+    assert!(dev.syncs > 0);
+}
+
+#[test]
+fn the_log_device_is_checked_at_init() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0227_0000_0002);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut dev = FakeDev::new(16, 4096);
+    // SAFETY: valid platforms and device.
+    unsafe {
+        // Some callbacks but not all.
+        let mut ops = dev.ops(true);
+        ops.erase = None;
+        let p = depot_platform(&mut seed, &ops);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        // A device that cannot be read.
+        dev.fail_reads = true;
+        let ops = dev.ops(true);
+        let p = depot_platform(&mut seed, &ops);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_STORAGE);
+        dev.fail_reads = false;
+        // Too few blocks for a log.
+        let mut small = FakeDev::new(4, 4096);
+        let ops = small.ops(true);
+        let p = depot_platform(&mut seed, &ops);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        // An index that could outgrow the budget: a flat 1 byte in 256 of the
+        // log would pass this, the minimum-record worst case does not.
+        let mut big = FakeDev::new(16, 4096);
+        let ops = big.ops(true);
+        let mut p = depot_platform(&mut seed, &ops);
+        p.heap_budget = 16 * 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        p.heap_budget = 64 * 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
+        // A RAM log (no callbacks) whose quarter of the budget is below the
+        // smallest log.
+        let mut ram = FakeDev::new(64, 4096);
+        let ops = ram.ops(false);
+        let mut p = depot_platform(&mut seed, &ops);
+        p.heap_budget = 64 * 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        p.heap_budget = 128 * 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
+    }
+}
+
+#[test]
+fn a_card_log_is_not_opened_or_evicted_by_restarts_alone() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0227_0000_0003);
+    let mut dev = FakeDev::new(16, 65536);
+    dev.card = true;
+    // A used card: junk, not 0xFF.
+    dev.cur.fill(0x5a);
+    dev.dur.fill(0x5a);
+    let ops = dev.ops(true);
+    assert!(ops.blank.is_some());
+    let platform = depot_platform(&mut seed, &ops);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let grp = sealed_grp();
+    let prov = provisioning();
+    let mut used = Vec::new();
+    // SAFETY: valid platform, node and buffers; the device outlives the calls.
+    unsafe {
+        for boot in 0..40 {
+            assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+            for (k, v) in &recs.0 {
+                assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+            }
+            assert_eq!(
+                mk_configure(c, ms(0), MK_CFG_DEPOT_CHANNEL, prov.as_ptr(), prov.len()),
+                MK_OK
+            );
+            assert_eq!(mk_start(c, ms(0)), MK_OK);
+            recs.drain(c, 0);
+            if boot == 0 {
+                assert_eq!(
+                    mk_rx(c, ms(1_000), grp.as_ptr(), grp.len(), 20, -90),
+                    MK_RX_TAKEN
+                );
+            }
+            // Run until the depot transmits, which raises its send ceiling.
+            let mut now = 0;
+            let mut sent = false;
+            for _ in 0..200 {
+                let d = mk_next_deadline(c);
+                assert_ne!(d, MK_NO_DEADLINE);
+                now = now.max(d);
+                assert_eq!(mk_tick(c, ms(now)), MK_OK);
+                recs.drain(c, now);
+                let (mut tx, mut len, mut class) = ([0u8; MK_TX_MAX], 0usize, 0u8);
+                if mk_poll_tx(c, ms(now), tx.as_mut_ptr(), tx.len(), &mut len, &mut class) == 1 {
+                    sent = true;
+                    break;
+                }
+                now += 1;
+            }
+            assert!(sent);
+            let mut st = mk_status {
+                size: core::mem::size_of::<mk_status>() as u32,
+                ..Default::default()
+            };
+            assert_eq!(mk_status_read(c, &mut st), MK_OK);
+            used.push(st.store_used);
+            assert_eq!(st.held_packets, 1, "boot {boot}");
+            dev.power_cut();
+        }
+    }
+    // Restarts alone never opened another segment.
+    assert!(used.iter().all(|u| *u == used[0]), "{used:?}");
 }

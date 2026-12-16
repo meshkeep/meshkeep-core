@@ -400,11 +400,179 @@ static void test_proto(void) {
     CHECK(mk_proto_session_end(c, 4, 1) == MK_ERR_ARG);
 }
 
+/* A block device in memory: a program only clears bits, and only synced
+ * data survives a power cut. */
+#define DEV_BLOCKS 16u
+#define DEV_BLOCK 4096u
+typedef struct {
+    uint8_t cur[DEV_BLOCKS * DEV_BLOCK];
+    uint8_t dur[DEV_BLOCKS * DEV_BLOCK];
+    unsigned syncs;
+} fake_dev;
+
+static int32_t dev_read(void *ctx, uint32_t b, uint32_t off, uint8_t *buf, size_t len) {
+    fake_dev *d = ctx;
+    if (b >= DEV_BLOCKS || off + len > DEV_BLOCK) return -1;
+    memcpy(buf, d->cur + b * DEV_BLOCK + off, len);
+    return 0;
+}
+
+static int32_t dev_prog(void *ctx, uint32_t b, uint32_t off, const uint8_t *buf, size_t len) {
+    fake_dev *d = ctx;
+    if (b >= DEV_BLOCKS || off + len > DEV_BLOCK) return -1;
+    for (size_t i = 0; i < len; i++) d->cur[b * DEV_BLOCK + off + i] &= buf[i];
+    return 0;
+}
+
+static int32_t dev_erase(void *ctx, uint32_t b) {
+    fake_dev *d = ctx;
+    if (b >= DEV_BLOCKS) return -1;
+    memset(d->cur + b * DEV_BLOCK, 0xff, DEV_BLOCK);
+    return 0;
+}
+
+static int32_t dev_erase_noop(void *ctx, uint32_t b) {
+    (void)ctx;
+    return b < DEV_BLOCKS ? 0 : -1;
+}
+
+static int32_t dev_sync(void *ctx) {
+    fake_dev *d = ctx;
+    memcpy(d->dur, d->cur, sizeof d->cur);
+    d->syncs++;
+    return 0;
+}
+
+static int32_t dev_blank(void *ctx, uint32_t b, uint32_t off, uint32_t len) {
+    (void)ctx; (void)b; (void)off; (void)len;
+    return 1; /* a card or file: always */
+}
+
+static mk_storage_ops dev_ops(fake_dev *d) {
+    mk_storage_ops ops;
+    memset(&ops, 0, sizeof ops);
+    ops.ctx = d;
+    ops.block_size = DEV_BLOCK;
+    ops.block_count = DEV_BLOCKS;
+    ops.prog_size = 4;
+    ops.read = dev_read;
+    ops.prog = dev_prog;
+    ops.erase = dev_erase;
+    ops.sync = dev_sync;
+    return ops;
+}
+
+/* Answers persists, keeping the last depot record for the next boot. */
+static void keep(mk_core *c, uint8_t key[MK_KEY_LEN], uint8_t *rec, size_t *rec_len) {
+    uint8_t kind, k[MK_KEY_LEN], buf[MK_RECORD_MAX];
+    size_t len;
+    while (mk_poll_output(c, &kind, k, buf, sizeof buf, &len) == 1) {
+        if (kind != MK_OUT_PERSIST) continue;
+        memcpy(key, k, MK_KEY_LEN);
+        memcpy(rec, buf, len);
+        *rec_len = len;
+        CHECK(mk_persist_done(c, at(0), true) == MK_OK);
+    }
+}
+
+/* A depot on a block device starts within 32 KB of heap, keeps its packets
+ * on the device, and finds them and its epoch after a power cut. */
+static void test_block_depot(void) {
+    static fake_dev dev;
+    memset(dev.cur, 0xff, sizeof dev.cur);
+    memset(dev.dur, 0xff, sizeof dev.dur);
+    mk_storage_ops ops = dev_ops(&dev);
+    mk_platform p = platform(&ops);
+    p.heap_budget = 32u << 10;
+    uint8_t key[MK_KEY_LEN], rec[MK_RECORD_MAX];
+    size_t rec_len = 0;
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_configure(c, at(0), MK_CFG_DEPOT_CHANNEL, FIX_DEPOT_PROVISIONING,
+                       sizeof FIX_DEPOT_PROVISIONING) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    keep(c, key, rec, &rec_len);
+    CHECK(rec_len > 0);
+    CHECK(mk_rx(c, at(1000), FIX_SEALED_GRP_DATA, sizeof FIX_SEALED_GRP_DATA, 20, -90) ==
+          MK_RX_TAKEN);
+    mk_depot_channel before;
+    memset(&before, 0, sizeof before);
+    CHECK(mk_depot_channel_read(c, 0, &before) == 1);
+    CHECK(before.held_packets == 1 && before.store_epoch != 0);
+    CHECK(dev.syncs > 0);
+    mk_status st;
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    CHECK(mk_status_read(c, &st) == MK_OK);
+    CHECK(st.heap_budget == (32u << 10) && st.heap_peak <= st.heap_budget);
+    CHECK(st.store_bytes == DEV_BLOCKS * DEV_BLOCK && st.store_used > 0);
+
+    /* Power cut: only synced data is left. The host restores its records. */
+    memcpy(dev.cur, dev.dur, sizeof dev.cur);
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_restore(c, key, rec, rec_len) == MK_OK);
+    CHECK(mk_configure(c, at(0), MK_CFG_DEPOT_CHANNEL, FIX_DEPOT_PROVISIONING,
+                       sizeof FIX_DEPOT_PROVISIONING) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    mk_depot_channel after;
+    memset(&after, 0, sizeof after);
+    CHECK(mk_depot_channel_read(c, 0, &after) == 1);
+    CHECK(after.store_epoch == before.store_epoch);
+    CHECK(after.held_packets == 1);
+}
+
+/* The same on a card: blank is a callback, erase does nothing. */
+static void test_block_depot_blank_callback(void) {
+    static fake_dev dev;
+    memset(dev.cur, 0x5a, sizeof dev.cur);
+    memset(dev.dur, 0x5a, sizeof dev.dur);
+    mk_storage_ops ops = dev_ops(&dev);
+    ops.blank = dev_blank;
+    ops.erase = dev_erase_noop;
+    mk_platform p = platform(&ops);
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_configure(c, at(0), MK_CFG_DEPOT_CHANNEL, FIX_DEPOT_PROVISIONING,
+                       sizeof FIX_DEPOT_PROVISIONING) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    drain(c, 0, NULL);
+    CHECK(mk_rx(c, at(1000), FIX_SEALED_GRP_DATA, sizeof FIX_SEALED_GRP_DATA, 20, -90) ==
+          MK_RX_TAKEN);
+    mk_depot_channel ch;
+    memset(&ch, 0, sizeof ch);
+    CHECK(mk_depot_channel_read(c, 0, &ch) == 1 && ch.held_packets == 1);
+}
+
+/* A device with some callbacks missing, or a RAM log that cannot fit a
+ * quarter of the budget, is refused at init. */
+static void test_log_refused_at_init(void) {
+    static fake_dev dev;
+    mk_core *c = NULL;
+    mk_storage_ops ops = dev_ops(&dev);
+    ops.sync = NULL;
+    mk_platform p = platform(&ops);
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_ERR_ARG);
+
+    mk_storage_ops ram;
+    memset(&ram, 0, sizeof ram);
+    ram.block_size = 4096;
+    ram.block_count = 64;
+    ram.prog_size = 4;
+    p = platform(&ram);
+    p.heap_budget = 64u << 10; /* a quarter is 16 KB: under five blocks */
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_ERR_ARG);
+    p.heap_budget = 128u << 10;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+}
+
 int main(void) {
     test_abi_checks();
     test_depot();
     test_member();
     test_proto();
+    test_block_depot();
+    test_block_depot_blank_callback();
+    test_log_refused_at_init();
     printf("ok\n");
     return 0;
 }

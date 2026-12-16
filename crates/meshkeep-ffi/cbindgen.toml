@@ -8,7 +8,7 @@ documentation = true
 documentation_style = "c"
 style = "type"
 cpp_compat = true
-after_includes = "\ntypedef struct mk_core mk_core;"
+after_includes = "\ntypedef struct mk_core mk_core;\n\n/* Threading: every mk_* call must come from one task. BLE, WiFi and web server callbacks hand work to that task and never call mk_* themselves. */"
 
 [export]
 include = ["mk_now", "mk_storage_ops", "mk_platform", "mk_status"]

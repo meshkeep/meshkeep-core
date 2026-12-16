@@ -7,11 +7,13 @@
 //! records until their machine exists, and keeps the depot channels on one
 //! shared log. It makes no protocol decisions.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use meshkeep_core::depot::blockstore::BlockStore;
 use meshkeep_core::depot::record::paths_digest;
 use meshkeep_core::depot::store::{MAX_CHANNELS, MemStore, Store, StoreError};
 use meshkeep_core::depot::{
@@ -25,7 +27,8 @@ use meshkeep_core::{
 use rand_core::RngCore;
 
 use crate::codec::{self, Command};
-use crate::store::Shared;
+use crate::rt::PlatformRng;
+use crate::store::{CStorage, Log, Shared};
 use crate::{
     CLASS_DEPOT, MK_CFG_DEPOT_CHANNEL, MK_CFG_DEPOT_REMOVE, MK_CFG_INVITE, MK_CFG_REMOVE_CHANNEL,
     MK_ERR_ARG, MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT, MK_ERR_STATE, MK_ERR_STORAGE,
@@ -107,7 +110,7 @@ pub struct Node<R: RngCore> {
     member_hash: Option<u8>,
     member_records: Vec<(RecordKey, Vec<u8>)>,
     depot_records: Vec<(DepotId, DepotPersist)>,
-    log: Option<Rc<RefCell<MemStore>>>,
+    log: Option<Rc<RefCell<Log>>>,
     chans: Vec<Chan>,
     out: VecDeque<Held>,
     tx: VecDeque<(Priority, heapless::Vec<u8, 256>, DepotId)>,
@@ -271,7 +274,31 @@ impl<R: RngCore> Node<R> {
         m
     }
 
-    fn log(&mut self) -> Result<Rc<RefCell<MemStore>>, i32> {
+    /// Opens the depot log: on the platform's block device when it gave one
+    /// (recovery runs here, so a reboot finds its packets and epochs), else
+    /// in RAM, which must fit a quarter of the heap budget. Called once, from
+    /// `mk_init`, so a log that cannot work is an error there.
+    pub fn open_log(&mut self, dev: Option<CStorage>) -> Result<(), i32> {
+        // The RAM index at its worst, an estimate. Half the budget at most;
+        // the rest is the machines'.
+        if let (Some(d), Some(cap)) = (&dev, self.log_cap)
+            && cap != 0
+            && meshkeep_core::depot::blockstore::index_bound(d.geo) > (cap as u64) * 2
+        {
+            return Err(MK_ERR_ARG);
+        }
+        let Some(dev) = dev else {
+            // Checked now, built again at the first channel.
+            self.log()?;
+            self.log = None;
+            return Ok(());
+        };
+        let (store, _) = BlockStore::open(dev, PlatformRng, None).map_err(store_code)?;
+        self.log = Some(Rc::new(RefCell::new(Log::Block(Box::new(store)))));
+        Ok(())
+    }
+
+    fn log(&mut self) -> Result<Rc<RefCell<Log>>, i32> {
         if let Some(l) = &self.log {
             return Ok(l.clone());
         }
@@ -279,13 +306,14 @@ impl<R: RngCore> Node<R> {
         if let Some(cap) = self.log_cap
             && bytes != 0
         {
-            // The log is RAM until the flash store lands: keep it inside
-            // the heap budget. A smaller log makes the depot report full.
+            // A RAM log (no storage callbacks) stays inside the heap budget.
+            // Below the smallest log this is an error, not a depot that
+            // reports full.
             count = count.min((cap / bytes as usize) as u32);
         }
-        let l = Rc::new(RefCell::new(
+        let l = Rc::new(RefCell::new(Log::Mem(
             MemStore::new(count, bytes).map_err(store_code)?,
-        ));
+        )));
         self.log = Some(l.clone());
         Ok(l)
     }

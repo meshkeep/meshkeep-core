@@ -72,6 +72,19 @@ const KIND_MARK: u8 = 3;
 const MAX_BLOCK: u32 = 1 << 20;
 const MAX_PROG: u32 = 4096;
 
+/// A worst-case estimate of the RAM index for a device of this geometry, in
+/// bytes: every segment full of the smallest record (padded to the program
+/// unit), 2 bytes each, doubled for growth, plus 64 bytes of bookkeeping per
+/// segment. An estimate, not a measurement; for refusing a device the heap
+/// cannot hold. 0 for a geometry the store would refuse.
+pub fn index_bound(g: Geometry) -> u64 {
+    let Ok(lay) = Lay::new(g) else {
+        return 0;
+    };
+    let per_seg = u64::from(lay.limit - lay.hdr) / u64::from(lay.pad(RECORD_OVERHEAD));
+    u64::from(g.block_count) * (per_seg * 2 * 2 + 64)
+}
+
 /// A device failure. Detail goes to the platform's log.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StorageError;
