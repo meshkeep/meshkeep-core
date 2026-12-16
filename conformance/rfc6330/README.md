@@ -10,7 +10,7 @@ All Meshkeep encoding and decoding goes through `meshkeep_core::fec` (`crates/me
 
 - **Meshkeep against OpenRQ.** [OpenRQ](https://github.com/openrq-team/OpenRQ) (Java, Apache-2.0) is an independent implementation, fetched at a pinned commit at test time and never vendored. For every case both sides must produce the same encoding symbols, byte for byte, for the same OTI and ESIs. Meshkeep decodes OpenRQ's symbols and OpenRQ decodes Meshkeep's, and the two must agree on whether each set of symbols decodes.
 - **OpenRQ's vectors against the RFC text.** `reference/rfc6330.py` is a plain encoder written from the RFC alone, with its tables parsed from the RFC text (pinned by SHA-256). It checks every committed symbol for cases with Z, N and Al of 1.
-- **Static rules.** `clippy.toml` at the repo root forbids `raptorq` items below the object level. `check-boundary.sh` fails if `raptorq` is named outside `src/fec/`, or if it is anything but the published crate with no `[patch]` or git source.
+- **Static rules.** `clippy.toml` at the repo root forbids `raptorq` items below the object level. `check-boundary.sh` fails if `raptorq` is named outside `src/fec/`, or if it is anything but the published crate with no `[patch]` or git source. It also reads `cargo metadata` (`check-graph.py`): only `meshkeep-core` may depend on `raptorq`, under any spelling. `probe-boundary.sh` applies each known bypass in a temporary copy and requires the check to fail.
 
 RFC 6330 publishes no test vectors, so OpenRQ is the oracle.
 

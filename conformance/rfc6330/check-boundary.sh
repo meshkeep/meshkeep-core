@@ -56,5 +56,22 @@ for lock in Cargo.lock conformance/rfc6330/Cargo.lock; do
     fi
 done
 
+# 6. Dependency graph, from cargo metadata (all features, all targets, dev and
+#    build deps): only meshkeep-core may depend on raptorq, however the key is
+#    spelled or inherited, and it must be the pinned crates.io release. This
+#    catches renames, `package = "raptorq"`, TOML-escaped keys and
+#    [workspace.dependencies] that the text checks above cannot see.
+for dir in . conformance/rfc6330; do
+    if ! meta=$(cd "$dir" && cargo metadata --locked --offline --format-version 1 2>&1) &&
+        ! meta=$(cd "$dir" && cargo metadata --locked --format-version 1 2>&1); then
+        bad "cargo metadata failed in $dir: $(printf '%s' "$meta" | tail -n 1)"
+        continue
+    fi
+    if ! out=$(printf '%s' "$meta" | python3 -I "$PWD/conformance/rfc6330/check-graph.py" "$dir"); then
+        printf '%s\n' "$out"
+        fail=1
+    fi
+done
+
 if [ "$fail" = 0 ]; then echo "ok: RaptorQ boundary (ADR 0028)"; fi
 exit "$fail"

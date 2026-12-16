@@ -38,6 +38,8 @@ jobs:
           components: clippy
       - name: RaptorQ only through crates/meshkeep-core/src/fec, published crate, unpatched
         run: ./conformance/rfc6330/check-boundary.sh
+      - name: Boundary check probes (each known bypass must fail, current tree must pass)
+        run: ./conformance/rfc6330/probe-boundary.sh
       - name: No raptorq items below the object level (clippy.toml)
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Suite crate lints
