@@ -70,6 +70,8 @@ struct Wire {
     table_full: u32,
     /// Sends fail with an I/O error while set.
     io_down: bool,
+    /// An empty queue waits for ever instead of ending the stream.
+    hold: bool,
 }
 
 /// Answers every command with `RESP_CODE_OK` and records it; pushes queued by
@@ -96,6 +98,10 @@ impl FakeCompanion {
 
     fn table_full(&self, n: u32) {
         self.0.lock().unwrap().table_full = n;
+    }
+
+    fn hold(&self) {
+        self.0.lock().unwrap().hold = true;
     }
 
     fn io_down(&self, down: bool) {
@@ -126,12 +132,15 @@ impl Transport for FakeCompanion {
         Ok(())
     }
     async fn recv(&mut self) -> std::io::Result<Vec<u8>> {
-        self.0
-            .lock()
-            .unwrap()
-            .incoming
-            .pop_front()
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+        let (frame, hold) = {
+            let mut w = self.0.lock().unwrap();
+            (w.incoming.pop_front(), w.hold)
+        };
+        match frame {
+            Some(f) => Ok(f),
+            None if hold => std::future::pending().await,
+            None => Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        }
     }
 }
 
@@ -651,7 +660,7 @@ async fn a_full_radio_queue_keeps_the_output_and_retries_with_backoff() {
             .any(|l| l.starts_with("limit tx-queue-full") && l.contains("retry_ms=250")),
         "{lines:?}"
     );
-    // The retry is a deadline the run loop wakes for.
+    // The retry time is part of the host's deadline.
     assert!(rig.host.next_deadline().unwrap() <= 250);
 
     // Too early: no attempt.
@@ -757,5 +766,73 @@ async fn a_malformed_companion_frame_is_skipped_and_the_run_goes_on() {
         .list_since(0, 0, 32)
         .unwrap();
     assert_eq!(list.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn run_wakes_for_the_retry_of_a_full_radio_queue() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.host.tick().await.unwrap();
+    // The machine itself has nothing due for a long time, so only the retry can wake the loop.
+    assert!(
+        rig.host
+            .depot()
+            .next_deadline()
+            .is_none_or(|d| d > rig.clock.now_ms() + 10_000)
+    );
+    rig.radio.table_full(1);
+    rig.host.apply(vec![tx(Priority::Replay, 0)]).await.unwrap();
+    assert_eq!(rig.radio.sent_raw().len(), 1);
+    rig.radio.hold();
+    let radio = rig.radio.clone();
+    let clock = rig.clock.clone();
+    let mut run = Box::pin(rig.host.run());
+    let mut step = async |ms: u64| {
+        clock.advance(ms);
+        for _ in 0..20 {
+            tokio::select! {
+                biased;
+                r = &mut run => panic!("run ended: {r:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    };
+    step(0).await;
+    step(249).await;
+    assert_eq!(radio.sent_raw().len(), 1, "not before the backoff");
+    step(1).await;
+    assert_eq!(radio.sent_raw().len(), 2, "retried at the backoff time");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_queue_is_capped_and_drops_the_lowest_priority_oldest() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.radio.io_down(true);
+    let mut outs = vec![tx(Priority::Status, 1)];
+    outs.extend((0..64).map(|_| tx(Priority::PushSymbol, 2)));
+    outs.push(tx(Priority::Announce, 3));
+    assert!(rig.host.apply(outs).await.is_err());
+    assert_eq!(rig.host.queued_len(), 64);
+    let lines = rig.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("limit tx-queue-drop"))
+            .count(),
+        2,
+        "{lines:?}"
+    );
+    // The status and announcement survive; push symbols were dropped.
+    let radio = FakeCompanion::default();
+    let comp = Companion::with_clock(radio.clone(), rig.clock.clone(), Some(5000));
+    rig.host.set_companion(comp);
+    rig.host.apply(vec![]).await.unwrap();
+    let sent = radio.sent_raw();
+    assert_eq!(sent.len(), 64);
+    assert_eq!(sent[0].1.len(), 2 + 4 + 21);
+    assert_eq!(sent[1].1.len(), 2 + 4 + 23);
     let _ = fs::remove_dir_all(&dir);
 }

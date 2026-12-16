@@ -13,7 +13,10 @@
 //! a path of P bytes; an output over that is logged and not sent. A full radio
 //! transmit queue (`ERR_CODE_TABLE_FULL`) is not a loss: the output stays
 //! queued and is retried with a growing delay. Outputs also stay queued when
-//! the connection fails, and go out after the reconnect. Each case has its own
+//! the connection fails, and go out after the reconnect; a send that timed out
+//! may already have gone out, so it can be sent twice. At most 64 are kept:
+//! past that the lowest-priority entry, oldest first, is dropped with a
+//! `limit tx-queue-drop` line. Each case has its own
 //! log line (`limit rx-cap`, `limit tx-too-long`, `limit tx-queue-full`).
 
 use std::fmt::Write as _;
@@ -43,6 +46,8 @@ const PERSIST_FILE: &str = "channel.persist";
 const ERR_TABLE_FULL: u8 = 3;
 /// First wait after a full radio queue, doubled up to [`QUEUE_RETRY_MAX_MS`].
 const QUEUE_RETRY_MS: u64 = 250;
+/// Most transmissions kept waiting for the radio.
+const QUEUE_MAX: usize = 64;
 const QUEUE_RETRY_MAX_MS: u64 = 4_000;
 
 #[derive(Debug)]
@@ -327,6 +332,23 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
     /// Replace the companion after a reconnect.
     pub fn set_companion(&mut self, comp: Companion<T, C>) {
         self.comp = Some(comp);
+        self.retry_at = None;
+        self.retry_ms = QUEUE_RETRY_MS;
+    }
+
+    /// Keep an output for later, dropping the lowest-priority oldest entry
+    /// when over [`QUEUE_MAX`].
+    fn enqueue(&mut self, priority: Priority, raw: Vec<u8>) {
+        self.queued.push((priority, raw));
+        if self.queued.len() > QUEUE_MAX {
+            let worst = self.queued.iter().map(|(p, _)| *p as u8).max().unwrap_or(0);
+            if let Some(i) = self.queued.iter().position(|(p, _)| *p as u8 == worst) {
+                self.queued.remove(i);
+                self.log(&format!(
+                    "limit tx-queue-drop prio={worst} max={QUEUE_MAX}: oldest of the lowest priority dropped"
+                ));
+            }
+        }
     }
 
     fn log(&mut self, s: &str) {
@@ -435,15 +457,15 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
             tx.sort_by_key(|(p, _)| *p as u8);
             for (priority, raw) in std::mem::take(&mut tx) {
                 if failed.is_some() || !self.may_send() {
-                    self.queued.push((priority, raw));
+                    self.enqueue(priority, raw);
                     continue;
                 }
                 match self.transmit(priority, &raw).await {
                     Ok(true) => {}
-                    Ok(false) => self.queued.push((priority, raw)),
+                    Ok(false) => self.enqueue(priority, raw),
                     Err(e) => {
                         failed = Some(e);
-                        self.queued.push((priority, raw));
+                        self.enqueue(priority, raw);
                     }
                 }
             }
@@ -522,7 +544,6 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
         loop {
             let now = self.clock.now_ms();
             let wait = self
-                .depot
                 .next_deadline()
                 .map_or(60_000, |d| d.saturating_sub(now).max(1));
             let clock = self.clock.clone();
