@@ -42,6 +42,7 @@ use crate::filestore::{Config, FileStore};
 pub const DEFAULT_BLOCKS: u32 = 256;
 const STORE_FILE: &str = "store.img";
 const PERSIST_FILE: &str = "channel.persist";
+const KEYED_FILE: &str = "store.keyed";
 /// `ERR_CODE_TABLE_FULL`: the radio's transmit queue has no room.
 const ERR_TABLE_FULL: u8 = 3;
 /// First wait after a full radio queue, doubled up to [`QUEUE_RETRY_MAX_MS`].
@@ -284,13 +285,20 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
                 (x >> 16) as u32
             }
         };
-        let (store, rec) = FileStore::open(&data.join(STORE_FILE), cfg, Box::new(ids))?;
+        let (store, rec) = FileStore::open_keyed(
+            &data.join(STORE_FILE),
+            &data.join(KEYED_FILE),
+            cfg,
+            Box::new(ids),
+        )?;
         let persist_path = data.join(PERSIST_FILE);
         let persisted = match fs::read(&persist_path) {
-            Ok(b) => Some(
-                DepotPersist::from_bytes(&b)
-                    .map_err(|_| CmdError::Store("keyed record is unreadable".into()))?,
-            ),
+            Ok(b) => Some(DepotPersist::from_bytes(&b).map_err(|_| {
+                CmdError::Store(format!(
+                    "{PERSIST_FILE} is unreadable. Stop mkhost, restore or delete {}, start again.",
+                    persist_path.display()
+                ))
+            })?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };

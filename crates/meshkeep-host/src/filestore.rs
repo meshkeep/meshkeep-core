@@ -10,7 +10,13 @@
 //!
 //! Channel slots, epochs, arrival indices, send ceilings and the time
 //! ceiling are recovered from the log itself: the newest checkpoint lists the
-//! channels. The host keeps no separate keyed record for the store.
+//! channels. A store opened with a keyed record (`FileStore::open_keyed`)
+//! also keeps the file of `crate::keyed` beside the log: the epochs of every
+//! channel (current and the last 16), the newest send ceilings and the time
+//! ceiling. It is written, durable, before the log change it covers; recovery
+//! takes the larger ceiling, remembers every epoch (so a lost or rolled-back
+//! log never lets one be drawn again) and still lists a channel whose log
+//! records are gone. A store opened without one behaves as before.
 //!
 //! Each segment ends in a mark slot. Once a new segment is opened and synced,
 //! the old head gets a successor mark naming it, and nothing in the new
@@ -32,6 +38,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path as FsPath;
+
+use crate::keyed::{KeyedFile, KeyedRecord};
 
 use meshkeep_core::depot::store::{
     Dropped, Fault, MAX_CHANNELS, MAX_LIST, MAX_PAYLOAD, MIN_SEGMENT_BYTES, Raised, Recovery,
@@ -229,7 +237,7 @@ const fn crc_table() -> [u32; 256] {
 static CRC_TABLE: [u32; 256] = crc_table();
 
 /// CRC-32 (IEEE 802.3, as zlib) over the concatenation of `parts`.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut c = !0u32;
     for part in parts {
         for &b in *part {
@@ -466,6 +474,9 @@ pub struct FileStore<D: Device = FileDevice> {
     time_ceiling: u32,
     /// This start's restart point.
     restart: u32,
+    /// The keyed record, when the store has one, with the copy last known to
+    /// be on disk (or ahead of memory, never behind).
+    keyed: Option<(KeyedFile, KeyedRecord)>,
     fail_writes_all: bool,
     fail_writes_next: u32,
     fail_reads_all: bool,
@@ -493,11 +504,39 @@ impl FileStore<FileDevice> {
     }
 }
 
+impl FileStore<FileDevice> {
+    /// As [`Self::open`], with the keyed record at `keyed`. A keyed record
+    /// that is damaged or newer than this build fails the open and is left
+    /// alone.
+    pub fn open_keyed(
+        path: &FsPath,
+        keyed: &FsPath,
+        cfg: Config,
+        ids: Box<dyn FnMut() -> u32>,
+    ) -> io::Result<(Self, Recovery)> {
+        cfg.validate()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad store geometry"))?;
+        let k = KeyedFile::open(keyed)?;
+        let dev = FileDevice::open(path, cfg.file_len())?;
+        Self::open_device_keyed(dev, cfg, ids, Some(k))
+            .map_err(|e| io::Error::other(format!("store recovery failed: {e:?}")))
+    }
+}
+
 impl<D: Device> FileStore<D> {
     pub fn open_device(
         dev: D,
         cfg: Config,
         ids: Box<dyn FnMut() -> u32>,
+    ) -> Result<(Self, Recovery), StoreError> {
+        Self::open_device_keyed(dev, cfg, ids, None)
+    }
+
+    pub fn open_device_keyed(
+        dev: D,
+        cfg: Config,
+        ids: Box<dyn FnMut() -> u32>,
+        keyed: Option<(KeyedFile, KeyedRecord)>,
     ) -> Result<(Self, Recovery), StoreError> {
         cfg.validate()?;
         let mut s = Self {
@@ -519,6 +558,7 @@ impl<D: Device> FileStore<D> {
             last_now_s: 0,
             time_ceiling: 0,
             restart: 0,
+            keyed: None,
             fail_writes_all: false,
             fail_writes_next: 0,
             fail_reads_all: false,
@@ -527,8 +567,99 @@ impl<D: Device> FileStore<D> {
             fail_writes_skip: 0,
             fail_syncs_skip: 0,
         };
+        s.keyed = keyed;
         let rec = s.reload(true)?;
         Ok((s, rec))
+    }
+
+    /// The keyed record as last written, if the store has one.
+    pub fn keyed_record(&self) -> Option<&KeyedRecord> {
+        self.keyed.as_ref().map(|k| &k.1)
+    }
+
+    /// Test hook on the keyed file's next write.
+    pub fn keyed_file_mut(&mut self) -> Option<&mut KeyedFile> {
+        self.keyed.as_mut().map(|k| &mut k.0)
+    }
+
+    /// Applies `f` to a copy of the keyed record and writes it durably. The
+    /// copy replaces the held one only when it is, or may be, on disk, so
+    /// the held record is never behind the file. Without a keyed record this
+    /// does nothing. A failed write is [`StoreError::Write`] and leaves the
+    /// log untouched.
+    fn commit_keyed(&mut self, f: impl FnOnce(&mut KeyedRecord)) -> Result<(), StoreError> {
+        let Some((file, held)) = self.keyed.as_mut() else {
+            return Ok(());
+        };
+        let mut next = held.clone();
+        f(&mut next);
+        if next == *held {
+            return Ok(());
+        }
+        let Ok(bytes) = next.encode() else {
+            self.fault = Some(Fault::Write);
+            return Err(StoreError::Write);
+        };
+        match file.write(&bytes) {
+            Ok(()) => {
+                *held = next;
+                Ok(())
+            }
+            Err(e) => {
+                if e.replaced {
+                    *held = next;
+                }
+                // The store is stuck until recovery succeeds, which retries.
+                self.fault = Some(Fault::Write);
+                Err(StoreError::Write)
+            }
+        }
+    }
+
+    /// Folds the keyed record into what recovery found. `new_log`: the log
+    /// has no channels, so every remembered current epoch is retired.
+    /// Otherwise a channel the log lacks is retired, one the log lists with
+    /// an epoch the record has retired (a log rolled back) is dropped so a
+    /// new epoch is drawn, and the larger send ceiling wins. Returns the
+    /// slots the record knows.
+    ///
+    /// Adopting a log epoch the record has never seen, at the log's own
+    /// ceiling, is safe only because the record is written before the log
+    /// and so never falls behind it: it can only be unknown when the record
+    /// was lost.
+    fn reconcile_keyed(&mut self, new_log: bool) -> Vec<Slot> {
+        let Some((_, rec)) = self.keyed.as_mut() else {
+            return Vec::new();
+        };
+        let mut stale = Vec::new();
+        if new_log {
+            for k in &mut rec.chans {
+                k.retire();
+            }
+        } else {
+            for k in &mut rec.chans {
+                if !self.chans.iter().any(|c| c.slot == k.slot) {
+                    k.retire();
+                }
+            }
+            for c in &mut self.chans {
+                let k = rec.chans.iter_mut().find(|k| k.slot == c.slot);
+                match k {
+                    None => rec.raise_send(c.slot, c.epoch, c.ceiling),
+                    Some(k) if k.epoch == Some(c.epoch) => {
+                        c.ceiling = c.ceiling.max(k.send);
+                        k.send = c.ceiling;
+                    }
+                    Some(k) if k.earlier.contains(&c.epoch) => {
+                        k.retire();
+                        stale.push(c.slot);
+                    }
+                    Some(_) => rec.raise_send(c.slot, c.epoch, c.ceiling),
+                }
+            }
+            self.chans.retain(|c| !stale.contains(&c.slot));
+        }
+        rec.chans.iter().map(|k| k.slot).collect()
     }
 
     pub fn device(&self) -> &D {
@@ -759,7 +890,7 @@ impl<D: Device> FileStore<D> {
     /// `STUCK` retry carries running time on.
     fn reload(&mut self, at_start: bool) -> Result<Recovery, StoreError> {
         let rec = match self.load()? {
-            Loaded::Intact(st) => {
+            Loaded::Intact(mut st) => {
                 self.store_id = st.store_id;
                 self.live = st.live;
                 self.chans = st.chans;
@@ -767,11 +898,26 @@ impl<D: Device> FileStore<D> {
                 self.pending_free.clear();
                 self.resumed = false;
                 self.need_mark = st.need_mark;
+                self.reconcile_keyed(false);
+                if let Some((_, k)) = self.keyed.as_mut() {
+                    st.time_ceiling = st.time_ceiling.max(k.time);
+                    k.raise_time(st.time_ceiling);
+                }
                 self.set_time(at_start, st.time_ceiling, st.last_now_s);
                 Recovery::Intact
             }
             Loaded::NewLog { slots, max_seq } => {
-                let (ceiling, last) = self.scan_time()?;
+                let (mut ceiling, last) = self.scan_time()?;
+                let mut slots = slots;
+                for s in self.reconcile_keyed(true) {
+                    if !slots.contains(&s) {
+                        slots.push(s);
+                    }
+                }
+                if let Some((_, k)) = self.keyed.as_mut() {
+                    ceiling = ceiling.max(k.time);
+                    k.raise_time(ceiling);
+                }
                 self.set_time(at_start, ceiling, last);
                 self.create_log(max_seq)?;
                 Recovery::NewLog(slots)
@@ -1414,6 +1560,13 @@ impl<D: Device> FileStore<D> {
             .filter(move |(_, e)| e.slot == slot && Some(e.epoch) == epoch)
     }
 
+    /// An epoch the keyed record says the channel used before.
+    fn remembered(&self, slot: Slot, epoch: StoreEpoch) -> bool {
+        self.keyed
+            .as_ref()
+            .is_some_and(|k| k.1.remembers(slot, epoch.0))
+    }
+
     fn carried(&self, slot: Slot, epoch: StoreEpoch) -> bool {
         self.live
             .iter()
@@ -1460,9 +1613,10 @@ impl<D: Device> Store for FileStore<D> {
         if self.chan(slot).is_some() || self.chans.len() >= MAX_CHANNELS {
             return Err(StoreError::ChannelLimit);
         }
-        if self.carried(slot, epoch) {
+        if self.carried(slot, epoch) || self.remembered(slot, epoch) {
             return Err(StoreError::EpochInUse);
         }
+        self.commit_keyed(|k| k.set_epoch(slot, epoch.0))?;
         self.chans.push(Chan {
             slot,
             epoch: epoch.0,
@@ -1484,8 +1638,24 @@ impl<D: Device> Store for FileStore<D> {
             .iter()
             .position(|c| c.slot == slot)
             .ok_or(StoreError::UnknownChannel)?;
+        let before = self.keyed.as_ref().map(|k| k.1.clone());
+        if let Err(e) = self.commit_keyed(|k| k.remove(slot)) {
+            // The channel stays live: keep its entry and earlier epochs, even
+            // if the file already lost them.
+            if let (Some(b), Some(k)) = (before, self.keyed.as_mut()) {
+                k.1 = b;
+            }
+            return Err(e);
+        }
         let removed = self.chans.remove(at);
-        self.checkpoint_or_undo(|s| s.chans.insert(at, removed))
+        self.checkpoint_or_undo(|s| {
+            s.chans.insert(at, removed);
+            // Put the record back as it was; a failure here is harmless, as
+            // recovery rebuilds an entry for any channel the log lists.
+            if let Some(b) = before {
+                let _ = s.commit_keyed(|k| *k = b);
+            }
+        })
     }
 
     fn reset_epoch(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
@@ -1496,9 +1666,10 @@ impl<D: Device> Store for FileStore<D> {
             .iter()
             .position(|c| c.slot == slot)
             .ok_or(StoreError::UnknownChannel)?;
-        if self.chans[at].epoch == epoch.0 || carried {
+        if self.chans[at].epoch == epoch.0 || carried || self.remembered(slot, epoch) {
             return Err(StoreError::EpochInUse);
         }
+        self.commit_keyed(|k| k.set_epoch(slot, epoch.0))?;
         let old = std::mem::replace(
             &mut self.chans[at],
             Chan {
@@ -1723,6 +1894,20 @@ impl<D: Device> Store for FileStore<D> {
                 send: None,
             });
         }
+        // The keyed record first, so a card that loses the checkpoints
+        // cannot lose the ceilings.
+        let epoch = match slot {
+            Some(s) => Some(self.chan_mut(s)?.epoch),
+            None => None,
+        };
+        self.commit_keyed(|k| {
+            if let Some(t) = new_time {
+                k.raise_time(t);
+            }
+            if let (Some((s, v)), Some(e)) = (send, epoch) {
+                k.raise_send(s, e, v);
+            }
+        })?;
         // Two checkpoints carrying the new ceilings, one after the other;
         // they are used only once both are durable.
         let p = || Payload::Checkpoint {
