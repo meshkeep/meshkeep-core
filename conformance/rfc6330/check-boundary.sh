@@ -10,9 +10,8 @@ bad() { echo "FAIL $*"; fail=1; }
 
 # 1. Under crates/, only the wrapper and its crate manifest may name raptorq
 #    (lower case, as code and manifests spell it; prose "RaptorQ" is fine).
-#    In .rs files only real crate references count (`raptorq::`, `raptorq!`,
-#    `use raptorq`, `extern crate raptorq`, `::raptorq`); identifiers and prose
-#    such as `without_raptorq` do not. Who may depend on the crate at all is
+#    In .rs files the whole word `raptorq` counts (so a `use` split across
+#    lines is caught); identifiers such as `without_raptorq` do not. Who may depend on the crate at all is
 #    enforced by the graph check (6), so this is a second line, not the first.
 #    The one exception is the Cargo feature gate itself, `feature = "raptorq"`
 #    in a cfg attribute, which names the build option and not the crate: those
@@ -24,7 +23,7 @@ while IFS= read -r f; do
     esac
     case "$f" in
         *.rs)
-            if grep -Eq '(^|[^A-Za-z0-9_])raptorq[[:space:]]*(::|!)|(use|crate)[[:space:]]+raptorq([^A-Za-z0-9_]|$)|::[[:space:]]*raptorq([^A-Za-z0-9_]|$)' <(sed -E 's/feature[[:space:]]*=[[:space:]]*"raptorq"//g' "$f"); then
+            if grep -Iqw raptorq <(sed -E 's/feature[[:space:]]*=[[:space:]]*"raptorq"//g' "$f"); then
                 bad "$f names raptorq outside crates/meshkeep-core/src/fec/"
             fi
             continue ;;
@@ -88,7 +87,7 @@ for dir in . conformance/rfc6330; do
         continue
     fi
     rm -f "$errf"
-    if ! out=$(printf '%s' "$meta" | python3 -I "$PWD/conformance/rfc6330/check-graph.py" "$dir" "$PWD"); then
+    if ! out=$(printf '%s' "$meta" | python3 -I "$PWD/conformance/rfc6330/check-graph.py" "$dir" "$PWD" "${CARGO_HOME:-$HOME/.cargo}"); then
         printf '%s\n' "$out"
         fail=1
     fi

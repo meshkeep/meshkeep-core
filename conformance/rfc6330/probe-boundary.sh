@@ -85,6 +85,11 @@ fresh use-raptorq
 printf '\nuse raptorq::Encoder as _;\n' >>"$tmp/use-raptorq/crates/meshkeep-host/src/lib.rs"
 probe use-raptorq "names raptorq outside"
 
+# 7b. A use split across lines, with an alias.
+fresh split-use
+printf '\nuse\n    raptorq\n    as rqx;\n' >>"$tmp/split-use/crates/meshkeep-host/src/lib.rs"
+probe split-use "names raptorq outside"
+
 # 8. An identifier that merely contains the word must not trip the check.
 fresh ident-raptorq
 printf '\n#[allow(dead_code)]\nfn without_raptorq_ok() {}\n' >>"$tmp/ident-raptorq/crates/meshkeep-host/src/lib.rs"

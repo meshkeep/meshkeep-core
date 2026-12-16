@@ -19,6 +19,7 @@ OWNER = "meshkeep-core"
 meta = json.load(sys.stdin)
 label = sys.argv[1] if len(sys.argv) > 1 else "workspace"
 repo = sys.argv[2].rstrip("/") if len(sys.argv) > 2 else None
+registry = (sys.argv[3].rstrip("/") + "/registry/src/") if len(sys.argv) > 3 else "/registry/src/"
 pk = {p["id"]: p for p in meta["packages"]}
 problems = []
 
@@ -33,7 +34,7 @@ for i, p in sorted(pk.items()):
         own = repo is not None and (mp.startswith(repo + "/crates/") or mp == repo + "/conformance/rfc6330/Cargo.toml")
         if not own:
             problems.append(f"{label}: {p['name']} is a local package outside crates/ ({mp})")
-    elif p["source"] != CRATES_IO or "/registry/src/" not in mp:
+    elif p["source"] != CRATES_IO or (registry not in mp if registry.startswith("/registry") else not mp.startswith(registry)):
         problems.append(f"{label}: {p['name']} {p['version']} is not from the crates.io registry cache ({p['source']}, {mp})")
 
 rq_ids = {i for i, p in pk.items() if p["name"] == "raptorq"}
