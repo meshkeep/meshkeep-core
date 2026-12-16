@@ -101,13 +101,32 @@ pub fn encode_long(
     Ok(out)
 }
 
+/// Distinct symbols kept for one ESI. Two covers one wrong piece and the
+/// genuine one; later variants are dropped, which bounds memory and the
+/// decode attempts one piece can trigger.
+const MAX_VARIANTS: usize = 2;
+
+/// One distinct symbol held, in arrival order.
+struct Piece {
+    esi: u8,
+    symbol: [u8; LONG_T],
+}
+
 /// Collects the pieces of one long message and decodes it.
+///
+/// Every piece is authenticated by its record tag, so a piece whose symbol
+/// is wrong can only come from a channel member. The assembler keeps every
+/// distinct symbol it hears, up to [`MAX_VARIANTS`] per ESI, and decodes
+/// from exactly K symbols with distinct ESIs. When a decode fails the
+/// digest, the symbols stay held; each new piece is tried in every K-symbol
+/// combination with the pieces already held, so one wrong piece costs only
+/// the extra genuine piece needed to leave it out.
 pub struct LongAssembler {
     id: MessageId,
     k: u8,
     f: u16,
-    decoder: Option<Decoder>,
-    seen: Vec<u8>,
+    oti: Option<Oti>,
+    held: Vec<Piece>,
     state: State,
 }
 
@@ -126,12 +145,12 @@ impl LongAssembler {
             && usize::from(f) > MAX_SINGLE_TEXT + 1
             && usize::from(f) <= MAX_LONG_TEXT + 1
             && usize::from(f).div_ceil(LONG_T) == usize::from(k);
-        let decoder = if valid {
-            oti(usize::from(f)).ok().map(Decoder::new)
+        let oti = if valid {
+            oti(usize::from(f)).ok()
         } else {
             None
         };
-        let state = if decoder.is_some() {
+        let state = if oti.is_some() {
             State::Collecting
         } else {
             State::Failed
@@ -140,8 +159,8 @@ impl LongAssembler {
             id,
             k,
             f,
-            decoder,
-            seen: Vec::new(),
+            oti,
+            held: Vec::new(),
             state,
         }
     }
@@ -150,9 +169,10 @@ impl LongAssembler {
     /// message and again on every later piece of it, so callers dedupe (the
     /// message index shows a message once). A record of another message, or
     /// with a bad tag or a different F, is an error and changes nothing. If
-    /// the decoded object fails its digest, the pieces held are discarded and
-    /// this returns an error; later pieces start a fresh attempt, so a
-    /// genuine set still decodes.
+    /// every combination the new piece completes decodes to an object that
+    /// fails its digest, this returns an error and keeps the pieces, so a
+    /// later genuine piece can still complete the message without the
+    /// wrong one.
     pub fn add(&mut self, keys: &MemberKeys, record: &[u8]) -> Result<Option<String>, Error> {
         let (hdr, f, esi, dig, symbol) = match record::open(keys, record)? {
             Opened::Known {
@@ -181,33 +201,21 @@ impl LongAssembler {
             State::Failed => return Err(Error::Invalid("message cannot be decoded")),
             State::Collecting => {}
         }
-        if self.seen.contains(&esi) {
+        if esi > self.k {
+            return Err(Error::Invalid("ESI beyond the repair symbol"));
+        }
+        let same_esi = self.held.iter().filter(|p| p.esi == esi);
+        if same_esi.clone().any(|p| p.symbol == symbol) || same_esi.count() >= MAX_VARIANTS {
             return Ok(None);
         }
-        self.seen.push(esi);
-        let decoder = self
-            .decoder
-            .as_mut()
-            .ok_or(Error::Invalid("message cannot be decoded"))?;
-        let object = match decoder.push(Symbol {
-            sbn: 0,
-            esi: u32::from(esi),
-            data: symbol.to_vec(),
-        })? {
-            Some(object) => object.to_vec(),
+        self.held.push(Piece { esi, symbol });
+        let object = match self.decode_with_newest(keys)? {
+            Some(object) => object,
             None => return Ok(None),
         };
-        let expected = digest(
-            keys,
-            self.id.sender_prefix,
-            self.id.sender_epoch,
-            self.id.sequence,
-            &object,
-        );
-        if expected != self.id.digest || object.len() != usize::from(self.f) {
-            self.discard();
-            return Err(Error::Invalid("object digest mismatch"));
-        }
+        // The object matches the sender's digest, so it is what the sender
+        // sent: content it cannot show will not change with more pieces.
+        self.held = Vec::new();
         let text = match object.split_first() {
             Some((&CONTENT_TEXT, rest)) => core::str::from_utf8(rest)
                 .map(String::from)
@@ -220,16 +228,107 @@ impl LongAssembler {
                 Ok(Some(text))
             }
             Err(e) => {
-                self.discard();
+                self.state = State::Failed;
                 Err(e)
             }
         }
     }
 
-    /// Drops the pieces held and starts again.
-    fn discard(&mut self) {
-        self.seen.clear();
-        self.decoder = oti(usize::from(self.f)).ok().map(Decoder::new);
+    /// Tries every combination of K held pieces with distinct ESIs that
+    /// includes the newest piece, earliest variants first. Combinations
+    /// without it were tried when their own last piece arrived. Returns the
+    /// first object that passes the digest, `None` if there are not yet K
+    /// distinct ESIs, or an error if every decode failed the digest.
+    fn decode_with_newest(&self, keys: &MemberKeys) -> Result<Option<Vec<u8>>, Error> {
+        let (Some(oti), Some(newest)) = (self.oti, self.held.last()) else {
+            return Err(Error::Invalid("message cannot be decoded"));
+        };
+        let k = usize::from(self.k);
+        // The other ESIs held, ascending, each with its variants in arrival
+        // order. At most K groups (ESIs 0 to K less the newest's).
+        let mut groups: Vec<(u8, Vec<&[u8; LONG_T]>)> = Vec::new();
+        for esi in 0..=self.k {
+            if esi == newest.esi {
+                continue;
+            }
+            let variants: Vec<&[u8; LONG_T]> = self
+                .held
+                .iter()
+                .filter(|p| p.esi == esi)
+                .map(|p| &p.symbol)
+                .collect();
+            if !variants.is_empty() {
+                groups.push((esi, variants));
+            }
+        }
+        if groups.len() + 1 < k {
+            return Ok(None);
+        }
+        let mut mismatched = false;
+        // Leave out one other ESI when K of them are held, none when K - 1.
+        let leave_outs: Vec<Option<usize>> = if groups.len() + 1 == k {
+            alloc::vec![None]
+        } else {
+            (0..groups.len()).rev().map(Some).collect()
+        };
+        for leave in leave_outs {
+            let chosen: Vec<&(u8, Vec<&[u8; LONG_T]>)> = groups
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != leave)
+                .map(|(_, g)| g)
+                .collect();
+            // Mixed-radix counter over the variant choice in each group.
+            let mut pick = alloc::vec![0usize; chosen.len()];
+            loop {
+                let mut decoder = Decoder::new(oti);
+                let mut out = None;
+                let symbols = chosen
+                    .iter()
+                    .zip(&pick)
+                    .map(|((e, v), &i)| (*e, v[i]))
+                    .chain(core::iter::once((newest.esi, &newest.symbol)));
+                for (e, data) in symbols {
+                    out = decoder
+                        .push(Symbol {
+                            sbn: 0,
+                            esi: u32::from(e),
+                            data: data.to_vec(),
+                        })?
+                        .map(<[u8]>::to_vec);
+                }
+                if let Some(object) = out {
+                    let expected = digest(
+                        keys,
+                        self.id.sender_prefix,
+                        self.id.sender_epoch,
+                        self.id.sequence,
+                        &object,
+                    );
+                    if expected == self.id.digest && object.len() == usize::from(self.f) {
+                        return Ok(Some(object));
+                    }
+                    mismatched = true;
+                }
+                let mut i = 0;
+                while i < pick.len() {
+                    pick[i] += 1;
+                    if pick[i] < chosen[i].1.len() {
+                        break;
+                    }
+                    pick[i] = 0;
+                    i += 1;
+                }
+                if i == pick.len() {
+                    break;
+                }
+            }
+        }
+        if mismatched {
+            Err(Error::Invalid("object digest mismatch"))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Source symbols in the object.
@@ -337,49 +436,174 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bad_digest_object_is_not_returned_and_does_not_block() {
-        let keys = keys();
-        let h = hdr();
-        let pieces = encode_long(&keys, &h, &text(200)).unwrap();
-        let id = id_of(&keys, &h, &text(200));
-        // A member's valid-tag piece with a corrupt symbol under ESI 0.
+    /// A valid-tag piece whose symbol differs from the genuine one under the
+    /// same ESI: what a channel member could send.
+    fn corrupt(keys: &MemberKeys, h: &RecordHeader, piece: &[u8], flip: u8) -> Vec<u8> {
         let Opened::Known {
             content:
                 Content::Coded {
                     f,
+                    esi,
                     digest,
                     mut symbol,
-                    ..
                 },
             ..
-        } = record::open(&keys, &pieces[0]).unwrap()
+        } = record::open(keys, piece).unwrap()
         else {
             panic!()
         };
-        symbol[3] ^= 0x40;
-        let corrupt = record::build(
-            &keys,
-            &h,
+        // Byte 0 is inside F in every symbol; the tail of the last source
+        // symbol is padding, where a change does not alter the object.
+        symbol[0] ^= flip;
+        record::build(
+            keys,
+            h,
             &Content::Coded {
                 f,
-                esi: 0,
+                esi,
                 digest,
                 symbol,
             },
         )
-        .unwrap();
-        let mut asm = LongAssembler::new(id, 3, 201);
-        assert!(asm.add(&keys, &corrupt).unwrap().is_none());
+        .unwrap()
+        .to_vec()
+    }
+
+    #[test]
+    fn bad_piece_first_then_genuine_piece_of_the_same_esi() {
+        let keys = keys();
+        let h = hdr();
+        let pieces = encode_long(&keys, &h, &text(200)).unwrap();
+        let bad = corrupt(&keys, &h, &pieces[0], 0x40);
+        let mut asm = LongAssembler::new(id_of(&keys, &h, &text(200)), 3, 201);
+        assert!(asm.add(&keys, &bad).unwrap().is_none());
+        assert!(asm.add(&keys, &pieces[1]).unwrap().is_none());
+        assert_eq!(
+            asm.add(&keys, &pieces[2]),
+            Err(Error::Invalid("object digest mismatch"))
+        );
+        // Pieces 1 and 2 are kept: the genuine ESI 0 alone completes it.
+        assert_eq!(
+            asm.add(&keys, &pieces[0]).unwrap().as_deref(),
+            Some(text(200).as_str())
+        );
+        assert_eq!(
+            asm.add(&keys, &pieces[1]).unwrap().as_deref(),
+            Some(text(200).as_str())
+        );
+    }
+
+    #[test]
+    fn bad_piece_first_then_fewer_than_k_sources_plus_the_repair() {
+        let keys = keys();
+        let h = hdr();
+        let pieces = encode_long(&keys, &h, &text(200)).unwrap();
+        let bad = corrupt(&keys, &h, &pieces[0], 0x40);
+        let mut asm = LongAssembler::new(id_of(&keys, &h, &text(200)), 3, 201);
+        assert!(asm.add(&keys, &bad).unwrap().is_none());
         assert!(asm.add(&keys, &pieces[1]).unwrap().is_none());
         assert!(asm.add(&keys, &pieces[2]).is_err());
-        // The bad assembly is gone: the genuine pieces decode.
+        assert_eq!(
+            asm.add(&keys, &pieces[3]).unwrap().as_deref(),
+            Some(text(200).as_str())
+        );
+    }
+
+    /// For every K, every ESI the wrong piece takes and every set of K
+    /// genuine pieces heard after it, in both orders: the message decodes on
+    /// the K-th genuine piece, never earlier and never wrongly.
+    #[test]
+    fn bad_piece_first_then_any_k_genuine_pieces() {
+        let keys = keys();
+        for n in [102usize, 180, 270, 359] {
+            let t = text(n);
+            let h = hdr();
+            let id = id_of(&keys, &h, &t);
+            let pieces = encode_long(&keys, &h, &t).unwrap();
+            let k = (n + 1).div_ceil(LONG_T);
+            for b in 0..=k {
+                let bad = corrupt(&keys, &h, &pieces[b], 0x01);
+                for mask in 0u32..(1 << (k + 1)) {
+                    if mask.count_ones() as usize != k {
+                        continue;
+                    }
+                    let mut order: Vec<usize> = (0..=k).filter(|i| mask & (1 << i) != 0).collect();
+                    for _ in 0..2 {
+                        let mut asm = LongAssembler::new(id, k as u8, (n + 1) as u16);
+                        assert!(asm.add(&keys, &bad).unwrap().is_none());
+                        for (j, &i) in order.iter().enumerate() {
+                            let got = asm.add(&keys, &pieces[i]);
+                            if j + 1 < k {
+                                assert!(!matches!(got, Ok(Some(_))), "{n} b {b} {order:?}");
+                            } else {
+                                assert_eq!(
+                                    got.unwrap().as_deref(),
+                                    Some(t.as_str()),
+                                    "{n} b {b} {order:?}"
+                                );
+                            }
+                        }
+                        order.reverse();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn variants_per_esi_are_bounded() {
+        let keys = keys();
+        let h = hdr();
+        let pieces = encode_long(&keys, &h, &text(270)).unwrap();
+        let mut asm = LongAssembler::new(id_of(&keys, &h, &text(270)), 4, 271);
+        for flip in 1..=20u8 {
+            for p in &pieces {
+                let _ = asm.add(&keys, &corrupt(&keys, &h, p, flip));
+            }
+        }
+        assert_eq!(asm.held.len(), 5 * MAX_VARIANTS);
+        // Every ESI is full of wrong pieces: genuine ones are dropped.
+        for p in &pieces {
+            assert!(!matches!(asm.add(&keys, p), Ok(Some(_))));
+        }
+        assert_eq!(asm.held.len(), 5 * MAX_VARIANTS);
+    }
+
+    #[test]
+    fn digest_matched_object_that_is_not_text_fails_for_good() {
+        let keys = keys();
+        let h = hdr();
+        let mut object = alloc::vec![9u8];
+        object.extend_from_slice(text(200).as_bytes());
+        let dig = digest(&keys, h.sender_prefix, h.sender_epoch, h.sequence, &object);
+        let enc = Encoder::new(&object, oti(201).unwrap()).unwrap();
+        let pieces: Vec<_> = enc
+            .symbols(1)
+            .unwrap()
+            .into_iter()
+            .map(|s| {
+                record::build(
+                    &keys,
+                    &h,
+                    &Content::Coded {
+                        f: 201,
+                        esi: s.esi as u8,
+                        digest: dig,
+                        symbol: s.data.try_into().unwrap(),
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut asm = LongAssembler::new(MessageId::from_header(&h, dig), 3, 201);
         assert!(asm.add(&keys, &pieces[0]).unwrap().is_none());
         assert!(asm.add(&keys, &pieces[1]).unwrap().is_none());
         assert_eq!(
-            asm.add(&keys, &pieces[2]).unwrap().as_deref(),
-            Some(text(200).as_str())
+            asm.add(&keys, &pieces[2]),
+            Err(Error::Invalid("unknown content type"))
         );
+        assert!(asm.held.is_empty());
+        assert!(asm.add(&keys, &pieces[3]).is_err());
     }
 
     #[test]
