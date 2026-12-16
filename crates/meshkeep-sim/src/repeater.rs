@@ -10,6 +10,7 @@
 //!   removes its hash from the front of the path and sends at the highest
 //!   priority after a random delay. Regions, scopes and transport codes play
 //!   no part. A direct packet with an empty path is forwarded by nobody.
+//!   A zero-hop packet of a known type is still marked seen.
 //!   Direct CONTROL packets with bit 0x80 in the first payload byte are never
 //!   forwarded. TRACE is not modelled and is dropped.
 //! - **Flood** of a known payload type (0 to 8, group text and data included,
@@ -38,7 +39,8 @@
 //! delay.
 
 use meshkeep_core::{
-    Millis, PT_GRP_DATA, Path, RawPacket, Route, packet_hash, region_key, transport_code,
+    Millis, PT_GRP_DATA, PT_RAW_CUSTOM, Path, RawPacket, Route, packet_hash, region_key,
+    transport_code,
 };
 
 use crate::engine::{Rx, SimNode, Tx};
@@ -255,7 +257,22 @@ impl StockRepeater {
         if pkt.payload_type == PT_CONTROL && pkt.payload.first().is_some_and(|b| b & 0x80 != 0) {
             return Vec::new();
         }
-        if pkt.path.hops() == 0 || !self.names_me(&pkt.path) || self.cfg.disable_fwd {
+        if pkt.path.hops() == 0 {
+            // Upstream's direct branch needs a non-empty path, so a zero-hop
+            // packet falls through to the payload switch, which marks the
+            // types it knows as seen (`Mesh.cpp` L225-248, L292-295).
+            let known = pkt.payload_type <= LAST_FLOODED_TYPE || pkt.payload_type == PT_RAW_CUSTOM;
+            let short =
+                matches!(pkt.payload_type, PT_GRP_TXT | PT_GRP_DATA) && pkt.payload.len() <= 3;
+            if known && !short {
+                let hash = Self::seen_hash(&pkt);
+                if !self.seen.was_seen(&hash) {
+                    self.seen.mark_seen(hash);
+                }
+            }
+            return Vec::new();
+        }
+        if !self.names_me(&pkt.path) || self.cfg.disable_fwd {
             return Vec::new();
         }
         let hash = Self::seen_hash(&pkt);

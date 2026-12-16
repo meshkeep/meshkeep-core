@@ -400,3 +400,25 @@ fn forwarding_waits_a_random_delay_and_closer_floods_go_first() {
     assert!(heard[0].at >= earliest);
     assert!(heard[0].at <= earliest + max_delay, "{}", heard[0].at);
 }
+
+#[test]
+fn a_zero_hop_direct_packet_is_marked_seen_so_a_later_copy_is_dropped() {
+    // Upstream's direct branch needs a non-empty path: a zero-hop packet is
+    // processed and marked seen, so a flood of the same payload is dropped.
+    for ty in [PT_GRP_DATA, PT_RAW_CUSTOM] {
+        let mut l = line(SEED, vec![cfg(1)]);
+        let body = payload(6, 40);
+        send(
+            &mut l.sim,
+            l.src,
+            pkt(Route::Direct, ty, 2, &[], body.clone()),
+        );
+        l.sim.run_until(30_000).unwrap();
+        send(&mut l.sim, l.src, pkt(Route::Flood, ty, 2, &[], body));
+        l.sim.run_until(90_000).unwrap();
+        assert!(heard_decoded(&l.sim, l.sink).is_empty());
+        // A RAW_CUSTOM flood is never checked against the table at all.
+        let drops = l.sim.node::<StockRepeater>(l.reps[0]).stats().seen_drops;
+        assert_eq!(drops, u64::from(ty == PT_GRP_DATA));
+    }
+}

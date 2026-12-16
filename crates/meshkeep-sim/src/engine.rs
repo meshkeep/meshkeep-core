@@ -20,8 +20,12 @@
 //!   own transmission is lost, whichever began first.
 //! - Two receptions that overlap at a receiver are both lost. Receptions that
 //!   only touch (one ends as the next begins) do not overlap.
-//! - Carrier sense hears a signal only after it has been on air for a
-//!   millisecond, so transmissions that start together collide.
+//! - Carrier sense hears a signal only after it has been on air for
+//!   [`NodeOpts::sense_delay_ms`], so transmissions that start closer together
+//!   than that collide. The SX126x reports a busy channel from its
+//!   PREAMBLE_DETECTED or HEADER_VALID flags (`CustomSX1262.h` `isReceiving`,
+//!   L108-140), which take several symbols (4.1 ms each at SF8 and 62.5 kHz);
+//!   the default is 5 symbols, an estimate, not a measurement.
 //! - There is no capture effect: the louder of two overlapping packets does
 //!   not survive.
 //!
@@ -31,7 +35,7 @@
 //! (`src/Dispatcher.cpp`, `src/helpers/StaticPoolPacketManager.cpp`): a
 //! 32-packet pool, delayed packets held until due, the lowest priority number
 //! first and the earliest queued first among equals, carrier sense with a
-//! 120 to 480 ms random retry and a 4 s limit, and the airtime token bucket
+//! 120, 240 or 360 ms random retry (`getCADFailRetryDelay`, `nextInt(1,4)*120`) and a 4 s limit, and the airtime token bucket
 //! (capacity one hour times `1 / (1 + factor)`, full at start). A packet
 //! offered to a full pool is dropped and counted.
 //!
@@ -66,8 +70,8 @@ const CAD_FAIL_RETRY_UNIT_MS: u64 = 120;
 const CAD_FAIL_MAX_MS: u64 = 4_000;
 /// Packets a node's pool holds (`StaticPoolPacketManager(32)`).
 pub const DEFAULT_POOL: usize = 32;
-/// Round trip from a host to its companion's radio, by default.
-pub const COMPANION_LATENCY_MS: Millis = 40;
+/// Default carrier-sense delay: about 5 symbols at SF8 and 62.5 kHz.
+pub const DEFAULT_SENSE_DELAY_MS: Millis = 20;
 
 /// One packet a node wants sent.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -149,19 +153,13 @@ pub struct NodeOpts {
     /// queued: the serial, BLE or TCP round trip to a host behind a stock
     /// companion. Added to the delay of everything the node sends. Zero for a
     /// repeater, whose logic runs on the radio itself.
+    ///
+    /// Zero by default. A scenario that models a companion must set it and
+    /// state why; it is not measured.
     pub latency_ms: Millis,
-}
-
-impl NodeOpts {
-    /// Settings for a host behind a stock companion: default radio settings
-    /// and a 40 ms round trip to the radio. A modelling choice, not a
-    /// measurement; set `latency_ms` to change it.
-    pub fn companion() -> Self {
-        Self {
-            latency_ms: COMPANION_LATENCY_MS,
-            ..Self::default()
-        }
-    }
+    /// How long a signal must have been on air before carrier sense reports
+    /// the channel busy. See the module documentation.
+    pub sense_delay_ms: Millis,
 }
 
 impl Default for NodeOpts {
@@ -170,6 +168,7 @@ impl Default for NodeOpts {
             airtime_factor: 1.0,
             pool: DEFAULT_POOL,
             latency_ms: 0,
+            sense_delay_ms: DEFAULT_SENSE_DELAY_MS,
         }
     }
 }
@@ -350,11 +349,13 @@ impl Radio {
         self.tx_until > now
     }
 
-    /// Carrier sense: a signal that began in an earlier millisecond and is
-    /// still on air. One that starts this very millisecond cannot be sensed,
-    /// so two nodes that start together collide.
+    /// Carrier sense: a signal that has been on air for at least the sense
+    /// delay and is still on air.
     fn busy(&self, now: Millis) -> bool {
-        self.active.iter().any(|r| r.start < now && r.end > now)
+        let d = self.opts.sense_delay_ms.max(1);
+        self.active
+            .iter()
+            .any(|r| r.start + d <= now && r.end > now)
     }
 }
 
@@ -729,7 +730,7 @@ impl Sim {
         if r.busy(now) {
             let start = *r.cad_busy_start.get_or_insert(now);
             if now - start <= CAD_FAIL_MAX_MS {
-                let wait = CAD_FAIL_RETRY_UNIT_MS * (1 + r.rng.below(4));
+                let wait = CAD_FAIL_RETRY_UNIT_MS * (1 + r.rng.below(3));
                 r.next_tx_time = now + wait;
                 let at = r.next_tx_time;
                 self.schedule_dispatch(id, at);

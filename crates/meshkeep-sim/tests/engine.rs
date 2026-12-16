@@ -125,8 +125,8 @@ fn carrier_sense_defers_a_transmit_to_a_busy_channel() {
     assert_eq!(starts[0], (0, a, 0));
     assert_eq!(starts[1].1, b);
     assert!(starts[1].0 >= air, "b started at {}", starts[1].0);
-    // The retry backoff is 120 to 480 ms steps, so b goes soon after.
-    assert!(starts[1].0 < air + 500);
+    // The retry backoff is 120, 240 or 360 ms steps, so b goes soon after.
+    assert!(starts[1].0 < air + 400);
     assert_eq!(sim.node::<Endpoint>(a).heard.len(), 1);
     assert_eq!(sim.node::<Endpoint>(b).heard.len(), 1);
     assert_eq!(sim.stats(a).rx_collisions + sim.stats(b).rx_collisions, 0);

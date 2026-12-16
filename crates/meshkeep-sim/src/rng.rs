@@ -1,8 +1,10 @@
 //! The simulator's random numbers: SplitMix64, seeded, one independent
 //! stream per purpose.
 //!
-//! Every stream is derived from the scenario seed and a stream label, so
-//! adding a node or a draw in one place never shifts the draws in another.
+//! Every stream is derived from the scenario seed and a stream label. Node
+//! streams are keyed by node index, so a node's draws do not depend on other
+//! nodes' draws; link loss is one shared stream drawn in link order, so adding
+//! a link or an earlier node changes it.
 
 use rand_core::{Error, RngCore};
 
