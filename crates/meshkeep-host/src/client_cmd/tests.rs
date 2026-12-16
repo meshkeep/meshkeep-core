@@ -465,6 +465,9 @@ async fn restart_restores_state() {
         c.history_lines(),
         vec!["msg me/0 hello [stored 1]", "msg me/1 again [queued]"]
     );
+    // It goes once the turnaround after the announcement is over.
+    time.advance_s(1);
+    c.tick().await.unwrap();
     assert_eq!(floods(&radio2).len(), 1);
 }
 

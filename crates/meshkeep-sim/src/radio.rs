@@ -121,6 +121,16 @@ mod tests {
     }
 
     #[test]
+    fn the_core_estimates_the_same_airtime() {
+        // The depot spaces its packets by the core's integer estimate.
+        let core = meshkeep_core::radio::RadioParams::UK_NARROW;
+        let sim = RadioParams::UK_NARROW;
+        for len in 2..=255 {
+            assert_eq!(core.airtime_us(len), sim.airtime_us(len), "{len}");
+        }
+    }
+
+    #[test]
     fn longer_packets_take_longer() {
         let r = RadioParams::UK_NARROW;
         assert!(r.airtime_ms(100) < r.airtime_ms(200));

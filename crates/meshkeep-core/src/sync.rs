@@ -37,6 +37,15 @@
 //! timer. [`MemberSync::restore`] starts from it in `Unknown`, with no depot
 //! time, so the first request is stamped 0.
 //!
+//! **Sharing the channel** (state machines, "Sharing the channel"). A list
+//! prompted by an announcement waits `FETCH_BACKOFF`. One request is in
+//! flight at a time, and it stays in flight while its reply is arriving:
+//! `REQ_WAIT` runs from the request or the last packet of its reply heard, and
+//! a status that says replays are to follow does not end it. An unanswered
+//! request, a confirming list included, is asked again on this machine's own
+//! `RETRY` timer, along the last path dropped as stale if no other is known,
+//! so being behind never waits for the depot's next announcement.
+//!
 //! **Bounds.** At most [`MAX_EPOCHS`] confirmed epochs, [`MAX_KNOWN`] held
 //! packets and [`MAX_ATTEMPTS`] attempt prefixes (oldest forgotten first),
 //! [`MAX_LACKING`] lacking prefixes (a list
@@ -59,7 +68,7 @@ use crate::link::request::{MAX_GET_PREFIXES, MAX_LIST_ENTRIES, MAX_REPLY_PATH, S
 use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};
 use crate::message::attempt_prefixes;
 use crate::observe::Observed;
-use crate::paths::PathBook;
+use crate::paths::{PATH_STALE, PathBook};
 use crate::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 use crate::record;
 use crate::time::Millis;
@@ -114,19 +123,33 @@ pub struct SyncTimers {
     /// `FETCH_BACKOFF`: random wait before a get, lower and upper bound.
     pub fetch_backoff_min: Millis,
     pub fetch_backoff_max: Millis,
+    /// Random wait before a list prompted by an announcement, lower and
+    /// upper bound: `FETCH_BACKOFF` again, so the members that heard it do
+    /// not all ask at once.
+    pub react_min: Millis,
+    pub react_max: Millis,
     /// `RECONNECT_WAIT`: after a reconnect, wait this long for an
     /// announcement before listing.
     pub reconnect_wait: Millis,
     /// `CATCHUP_LORA`: most packets a late joiner lists over LoRa unasked.
     pub catchup_lora: u32,
-    /// Backoff after a failure or code 2: first value and ceiling.
+    /// `RETRY`: wait before asking again after a request went unanswered,
+    /// and its ceiling `RETRY_MAX`.
+    pub retry_min: Millis,
+    pub retry_max: Millis,
+    /// Backoff after a code 2 status or a refused push: first value and
+    /// ceiling.
     pub backoff_min: Millis,
     pub backoff_max: Millis,
     /// Least gap between two confirming lists to one depot.
     pub confirm_gap: Millis,
     /// Connected this long with no announcement from the depot: list.
     pub quiet: Millis,
-    /// Random wait before a need, lower and upper bound.
+    /// `PUSH_QUIET`: a push round is over when nothing of its batch has
+    /// been heard for this long.
+    pub push_quiet: Millis,
+    /// Random wait before a need once the round is over, lower and upper
+    /// bound.
     pub need_min: Millis,
     pub need_max: Millis,
     /// After an epoch change with the newest index unknown, wait this long
@@ -140,12 +163,17 @@ impl Default for SyncTimers {
             req_wait: 30_000,
             fetch_backoff_min: 2_000,
             fetch_backoff_max: 10_000,
+            react_min: 2_000,
+            react_max: 10_000,
             reconnect_wait: 120_000,
             catchup_lora: 64,
+            retry_min: 10_000,
+            retry_max: 600_000,
             backoff_min: 120_000,
             backoff_max: 1_800_000,
             confirm_gap: 600_000,
             quiet: 1_800_000,
+            push_quiet: 15_000,
             need_min: 2_000,
             need_max: 10_000,
             announce_wait: 1_800_000,
@@ -301,15 +329,30 @@ struct Pending {
     path: Path,
     purpose: Purpose,
     op: Op,
-    sent_at: Millis,
+    /// When it was sent, or when the last packet of its reply was heard:
+    /// `REQ_WAIT` runs from here.
+    wait_from: Millis,
     stamp: u32,
     /// Already resent once after a code 1 status.
     refreshed: bool,
-    /// Some reply (a replay) came back for it.
+    /// Some reply (a replay, or a status with replays to follow) came back
+    /// for it.
     answered: bool,
+    /// A status said the depot holds what is still to come.
+    statused: bool,
     /// The phase when it was sent. A confirming list that changes nothing
     /// returns to it, deadline and all.
     prior: Phase,
+}
+
+/// A confirming list waiting to be sent, or sent again.
+#[derive(Clone, Debug)]
+struct Confirm {
+    epoch: StoreEpoch,
+    op: Op,
+    stamp: u32,
+    /// Not sent before this.
+    at: Millis,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -373,7 +416,14 @@ pub struct MemberSync {
     /// last list it triggered.
     quiet_from: Option<Millis>,
     pending: Option<Pending>,
+    /// A confirming list to send once `at` is reached and nothing is in
+    /// flight.
+    confirm: Option<Confirm>,
+    /// A list prompted by an announcement goes at this time.
+    list_at: Option<Millis>,
     backoff: Millis,
+    /// Requests unanswered in a row.
+    retry: u32,
     known: VecDeque<Prefix>,
     attempts: VecDeque<Prefix>,
     lacking: Vec<Lack>,
@@ -484,7 +534,10 @@ impl MemberSync {
             confirm_at: None,
             quiet_from: None,
             pending: None,
+            confirm: None,
+            list_at: None,
             backoff: 0,
+            retry: 0,
             known: VecDeque::new(),
             attempts: VecDeque::new(),
             lacking: Vec::new(),
@@ -609,6 +662,30 @@ impl MemberSync {
     }
 
     /// Prefixes still lacking.
+    /// True while a reply to one of this machine's requests is due or still
+    /// arriving: the member sends this depot nothing else meanwhile (state
+    /// machines, "Sharing the channel").
+    pub fn reply_due(&self) -> bool {
+        if self.pending.is_some() {
+            return true;
+        }
+        #[cfg(feature = "raptorq")]
+        if let Some(r) = &self.push {
+            return r.need_at.is_some() || r.wait_until.is_some();
+        }
+        false
+    }
+
+    /// The host is holding this machine's request back from the radio, or
+    /// hands it over now: `REQ_WAIT` runs from here.
+    pub fn request_held(&mut self, now: Millis) {
+        if let Some(p) = &mut self.pending
+            && !p.answered
+        {
+            p.wait_from = now;
+        }
+    }
+
     pub fn lacking(&self) -> impl Iterator<Item = Prefix> + '_ {
         self.lacking.iter().map(|l| l.prefix)
     }
@@ -679,9 +756,18 @@ impl MemberSync {
         let mut next: Option<Millis> = None;
         let mut take = |t: Millis| next = Some(next.map_or(t, |n| n.min(t)));
         if let Some(p) = &self.pending {
-            take(p.sent_at.saturating_add(self.timers.req_wait));
+            take(p.wait_from.saturating_add(self.timers.req_wait));
+        } else if let Some(c) = &self.confirm
+            && !matches!(self.phase, Phase::Backoff { .. })
+        {
+            take(c.at);
         }
         match self.phase {
+            Phase::Listing if self.pending.is_none() => {
+                if let Some(t) = self.list_at {
+                    take(t);
+                }
+            }
             Phase::Reconnecting { until } | Phase::Backoff { until, .. } => take(until),
             Phase::Idle => {
                 if self.current().is_some()
@@ -729,14 +815,23 @@ impl MemberSync {
         out: &mut Vec<SyncOutput>,
     ) {
         if let Some(p) = &self.pending
-            && now >= p.sent_at.saturating_add(self.timers.req_wait)
+            && now >= p.wait_from.saturating_add(self.timers.req_wait)
         {
             let p = self.pending.take();
             if let Some(p) = p {
                 self.request_expired(now, p, paths, rng, out);
             }
         }
+        if self.pending.is_none()
+            && !matches!(self.phase, Phase::Backoff { .. })
+            && self.confirm.as_ref().is_some_and(|c| now >= c.at)
+        {
+            self.send_confirm(now, paths, rng, out);
+        }
         match self.phase {
+            Phase::Listing if self.pending.is_none() && self.list_at.is_some_and(|t| now >= t) => {
+                self.start_list(now, paths, rng, out)
+            }
             Phase::Reconnecting { until } if now >= until => self.start_list(now, paths, rng, out),
             Phase::Backoff { until, resume } if now >= until => {
                 self.resume(now, resume, paths, rng, out)
@@ -771,12 +866,28 @@ impl MemberSync {
         if p.answered {
             // Some replays came: the path works. What did not arrive is
             // lacking again, after a fresh backoff.
+            // A replay the depot said it holds and did not send (it does
+            // not fit the path) is given up after `MAX_GET_TRIES`; one that
+            // may simply have been lost is not counted.
+            if let (true, Op::Get { prefixes }) = (p.statused, &p.op) {
+                for l in &mut self.lacking {
+                    if prefixes.contains(&l.prefix) {
+                        l.tries = l.tries.saturating_add(1);
+                    }
+                }
+            }
             self.requeue(now, &p, rng);
             self.settle(now, paths, rng, out);
             return;
         }
         paths.unanswered(self.depot, &p.path);
         if p.purpose == Purpose::Confirm {
+            // Asked again on this machine's own timer, not at the depot's
+            // next announcement.
+            let wait = self.next_retry(rng);
+            if let Some(c) = &mut self.confirm {
+                c.at = now.saturating_add(wait);
+            }
             self.confirm_unchanged(now, p.prior, paths, rng, out);
             return;
         }
@@ -794,19 +905,84 @@ impl MemberSync {
                 Resume::Fetching
             }
         };
-        self.enter_backoff(now, resume, rng);
+        let wait = self.next_retry(rng);
+        self.phase = Phase::Backoff {
+            until: now.saturating_add(wait),
+            resume,
+        };
     }
 
-    /// Prefixes a get asked for and did not receive get a new backoff.
+    /// The wait before asking again after an unanswered request: a random
+    /// time from `RETRY` to twice it. `RETRY` holds for the first
+    /// `PATH_STALE` requests unanswered in a row, since a few lost packets
+    /// say little, then doubles per request to `RETRY_MAX`. The wide
+    /// draw keeps two members whose requests collided from colliding again.
+    fn next_retry(&mut self, rng: &mut impl RngCore) -> Millis {
+        self.retry = self.retry.saturating_add(1);
+        let doublings = self.retry.saturating_sub(u32::from(PATH_STALE)).min(20);
+        let base = self
+            .timers
+            .retry_min
+            .saturating_mul(1 << doublings)
+            .min(self.timers.retry_max);
+        between(rng, base, base.saturating_mul(2)).min(self.timers.retry_max)
+    }
+
+    /// Sends the waiting confirming list.
+    fn send_confirm(
+        &mut self,
+        now: Millis,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<SyncOutput>,
+    ) {
+        let Some(c) = self.confirm.take() else {
+            return;
+        };
+        if self.epochs.contains(&c.epoch) {
+            return;
+        }
+        let (epoch, op, stamp) = (c.epoch, c.op.clone(), c.stamp);
+        if self.send(
+            now,
+            epoch,
+            op,
+            Purpose::Confirm,
+            stamp,
+            false,
+            paths,
+            rng,
+            out,
+        ) {
+            self.confirm = Some(c);
+        }
+    }
+
+    /// A list prompted by an announcement waits `FETCH_BACKOFF`, so the
+    /// members that heard it do not all ask at once.
+    fn list_soon(&mut self, now: Millis, rng: &mut impl RngCore) {
+        self.phase = Phase::Listing;
+        if self.list_at.is_none() {
+            self.list_at = Some(now.saturating_add(between(
+                rng,
+                self.timers.react_min,
+                self.timers.react_max,
+            )));
+        }
+    }
+
+    /// Prefixes a get asked for and did not receive get a new backoff, the
+    /// same for all, so one get asks for them together.
     fn requeue(&mut self, now: Millis, p: &Pending, rng: &mut impl RngCore) {
         if let Op::Get { prefixes } = &p.op {
+            let due = now.saturating_add(between(
+                rng,
+                self.timers.fetch_backoff_min,
+                self.timers.fetch_backoff_max,
+            ));
             for l in &mut self.lacking {
                 if prefixes.contains(&l.prefix) {
-                    l.due = now.saturating_add(between(
-                        rng,
-                        self.timers.fetch_backoff_min,
-                        self.timers.fetch_backoff_max,
-                    ));
+                    l.due = due;
                 }
             }
         }
@@ -865,7 +1041,7 @@ impl MemberSync {
         rng: &mut impl RngCore,
         out: &mut Vec<SyncOutput>,
     ) -> Option<([u8; 4], Path)> {
-        let path = paths.best(self.depot)?;
+        let path = paths.best_or_last(self.depot)?;
         if path.bytes().len() > MAX_REPLY_PATH {
             return None;
         }
@@ -911,10 +1087,11 @@ impl MemberSync {
             path,
             purpose,
             op,
-            sent_at: now,
+            wait_from: now,
             stamp,
             refreshed,
             answered: false,
+            statused: false,
             prior: self.phase,
         });
         true
@@ -943,6 +1120,7 @@ impl MemberSync {
         out: &mut Vec<SyncOutput>,
     ) {
         self.older_stop = None;
+        self.list_at = None;
         if self.cursor == 0 {
             if let Some(floor) = self.newest_floor() {
                 self.newest_wait = None;
@@ -984,6 +1162,7 @@ impl MemberSync {
         out: &mut Vec<SyncOutput>,
     ) {
         self.quiet_from = Some(now);
+        self.list_at = None;
         let Some(epoch) = self.current() else {
             self.phase = Phase::Unknown;
             return;
@@ -1057,8 +1236,10 @@ impl MemberSync {
         }
         self.lacking.retain(|l| l.tries < MAX_GET_TRIES);
         let mut prefixes: heapless::Vec<Prefix, MAX_GET_PREFIXES> = heapless::Vec::new();
+        // Once a get is due it asks for everything lacking that fits: the
+        // request costs the same.
         for l in &self.lacking {
-            if l.due <= now && prefixes.push(l.prefix).is_err() {
+            if prefixes.push(l.prefix).is_err() {
                 break;
             }
         }
@@ -1142,8 +1323,10 @@ impl MemberSync {
         self.scan = false;
         self.newest_wait = None;
         self.lacking.clear();
+        self.confirm = None;
         self.push_failed = false;
         self.backoff = 0;
+        self.retry = 0;
         #[cfg(feature = "raptorq")]
         {
             self.push = None;
@@ -1381,7 +1564,7 @@ impl MemberSync {
             _ => Some((epoch, ann.newest_index)),
         };
         if self.current() != Some(epoch) {
-            self.confirm_from(now, epoch, ann, paths, rng, out);
+            self.confirm_from(now, epoch, ann, rng);
             return;
         }
         // Depot time counts from any announcement in the current confirmed
@@ -1409,7 +1592,7 @@ impl MemberSync {
         match self.phase {
             Phase::Unknown | Phase::Idle => {
                 if above {
-                    self.start_list(now, paths, rng, out);
+                    self.list_soon(now, rng);
                 } else if !self.lacking.is_empty() {
                     self.phase = Phase::Fetching;
                 } else {
@@ -1418,7 +1601,7 @@ impl MemberSync {
             }
             Phase::Reconnecting { .. } => {
                 if above {
-                    self.start_list(now, paths, rng, out);
+                    self.list_soon(now, rng);
                 } else if !self.lacking.is_empty() {
                     self.phase = Phase::Fetching;
                 } else {
@@ -1441,11 +1624,10 @@ impl MemberSync {
         now: Millis,
         epoch: StoreEpoch,
         ann: &Announce,
-        paths: &mut PathBook,
         rng: &mut impl RngCore,
-        out: &mut Vec<SyncOutput>,
     ) {
         if self.pending.is_some()
+            || self.confirm.as_ref().is_some_and(|c| c.epoch == epoch)
             || matches!(self.phase, Phase::Backoff { .. })
             || self
                 .confirm_at
@@ -1453,23 +1635,18 @@ impl MemberSync {
         {
             return;
         }
-        let op = Op::List {
-            since: self.catchup_since(ann.newest_index),
-            max: MAX_LIST_ENTRIES,
-        };
-        if self.send(
-            now,
+        // After `FETCH_BACKOFF`, so the members that heard the announcement
+        // do not all ask at once.
+        self.confirm = Some(Confirm {
             epoch,
-            op,
-            Purpose::Confirm,
-            ann.depot_time,
-            false,
-            paths,
-            rng,
-            out,
-        ) {
-            self.confirm_at = Some(now);
-        }
+            op: Op::List {
+                since: self.catchup_since(ann.newest_index),
+                max: MAX_LIST_ENTRIES,
+            },
+            stamp: ann.depot_time,
+            at: now.saturating_add(between(rng, self.timers.react_min, self.timers.react_max)),
+        });
+        self.confirm_at = Some(now);
     }
 
     /// How a MACed reply to our tag names its epoch. `Some(true)` for a new
@@ -1492,9 +1669,15 @@ impl MemberSync {
         Some(true)
     }
 
+    /// Takes the request in flight when a MACed reply answers it.
     fn take_pending(&mut self, tag: [u8; 4]) -> Option<Pending> {
         match &self.pending {
-            Some(p) if p.tag == tag => self.pending.take(),
+            Some(p) if p.tag == tag => {
+                if p.purpose == Purpose::Confirm {
+                    self.confirm = None;
+                }
+                self.pending.take()
+            }
             _ => None,
         }
     }
@@ -1573,20 +1756,29 @@ impl MemberSync {
                 // Only a real answer ends the backoff run; codes 1 and 2
                 // keep doubling it.
                 self.backoff = 0;
+                self.retry = 0;
+                let mut due = false;
                 if let Op::Get { prefixes } = &p.op {
                     for (i, pre) in prefixes.iter().enumerate() {
                         let held = i < usize::from(status.n) && status.bitmap & (1 << i) != 0;
-                        if held {
-                            // Its replay may still come; ask again later.
-                            if let Some(l) = self.lacking.iter_mut().find(|l| l.prefix == *pre) {
-                                l.tries = l.tries.saturating_add(1);
-                            }
-                        } else {
+                        if !held {
                             // The depot does not hold it: nothing to fetch.
                             self.lacking.retain(|l| l.prefix != *pre);
                         }
                     }
-                    self.requeue(now, &p, rng);
+                    due = prefixes
+                        .iter()
+                        .any(|pre| self.lacking.iter().any(|l| l.prefix == *pre));
+                }
+                if due {
+                    // Replays for the rest are still to come: the reply is
+                    // not over, and nothing else is asked meanwhile.
+                    let mut p = p;
+                    p.answered = true;
+                    p.statused = true;
+                    p.wait_from = now;
+                    self.pending = Some(p);
+                    return;
                 }
                 self.settle(now, paths, rng, out);
             }
@@ -1649,6 +1841,7 @@ impl MemberSync {
         self.observed.reply(now, self.wall);
         paths.confirmed(now, self.depot, &p.path);
         self.backoff = 0;
+        self.retry = 0;
 
         if self.cursor == 0
             && self.older_stop.is_none()
@@ -1719,10 +1912,12 @@ impl MemberSync {
         }
         let mut done = false;
         if let Some(p) = &mut self.pending {
+            p.wait_from = now;
             if !p.answered {
                 p.answered = true;
                 paths.confirmed(now, self.depot, &p.path);
                 self.backoff = 0;
+                self.retry = 0;
             }
             if let Op::Get { prefixes } = &p.op {
                 done = !prefixes
@@ -1802,6 +1997,7 @@ impl MemberSync {
                 paths.confirmed(now, self.depot, &p.path);
             }
             self.backoff = 0;
+            self.retry = 0;
         } else if self.pending.is_some() {
             // A get or list is in flight; carry on with it.
             return;
@@ -1813,11 +2009,10 @@ impl MemberSync {
             busy_at: None,
             decodes: 0,
             rounds: 0,
-            need_at: Some(now.saturating_add(between(
-                rng,
-                self.timers.need_min,
-                self.timers.need_max,
-            ))),
+            need_at: Some(
+                now.saturating_add(self.timers.push_quiet)
+                    .saturating_add(between(rng, self.timers.need_min, self.timers.need_max)),
+            ),
             suppressed: false,
             wait_until: None,
         });
@@ -1848,6 +2043,7 @@ impl MemberSync {
             .position(|d| (d.batch_id(), d.k_t()) == key);
         let batched = round.decoders.iter().any(|d| d.has_batch());
         let heard: usize = round.decoders.iter().map(|d| d.heard()).sum();
+        let had_need = round.need_at.is_some();
         match found {
             Some(i) => round.decoders[i].add_symbol(sym.esi, &sym.symbol),
             // With the batch packet, a symbol of another batch, K or T is
@@ -1871,9 +2067,15 @@ impl MemberSync {
                 round.decoders.push(dec);
             }
         }
-        if round.need_at.is_none() {
-            round.need_at =
-                Some(now.saturating_add(between(rng, self.timers.need_min, self.timers.need_max)));
+        // The round is over when the batch has been quiet for `PUSH_QUIET`:
+        // every symbol kept puts the need back. Symbols carry no MAC, but
+        // only a symbol that is kept counts, and those are bounded.
+        let kept = round.decoders.iter().map(|d| d.heard()).sum::<usize>() > heard;
+        if kept || !had_need {
+            round.need_at = Some(
+                now.saturating_add(self.timers.push_quiet)
+                    .saturating_add(between(rng, self.timers.need_min, self.timers.need_max)),
+            );
             round.wait_until = None;
         }
         if self
@@ -1885,6 +2087,7 @@ impl MemberSync {
                 paths.confirmed(now, self.depot, &p.path);
             }
             self.backoff = 0;
+            self.retry = 0;
         }
         self.try_decode(now, paths, rng, out);
     }

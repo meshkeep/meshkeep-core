@@ -30,6 +30,9 @@ struct Depot {
     entries: Vec<Entry>,
     /// The last path was dropped as stale and nothing has been learned since.
     exhausted: bool,
+    /// That path: member sync goes on asking along it, slowly, so it does
+    /// not depend on hearing an announcement to try again.
+    last: Option<Path>,
     touched: u64,
 }
 
@@ -101,6 +104,7 @@ impl PathBook {
             id,
             entries: Vec::new(),
             exhausted: false,
+            last: None,
             touched,
         });
         let last = self.depots.len() - 1;
@@ -111,6 +115,7 @@ impl PathBook {
         let seq = self.tick();
         let d = self.depot_mut(depot);
         d.exhausted = false;
+        d.last = None;
         if let Some(e) = d.entries.iter_mut().find(|e| e.path == path) {
             e.stamp = now;
             e.seq = seq;
@@ -177,9 +182,10 @@ impl PathBook {
         let e = &mut d.entries[i];
         e.unanswered = e.unanswered.saturating_add(1);
         if e.unanswered >= PATH_STALE {
-            d.entries.remove(i);
+            let e = d.entries.remove(i);
             if d.entries.is_empty() {
                 d.exhausted = true;
+                d.last = Some(e.path);
             }
         }
     }
@@ -201,6 +207,18 @@ impl PathBook {
             .iter()
             .find(|d| d.id == depot)
             .is_some_and(|d| d.entries.iter().any(|e| e.confirmed))
+    }
+
+    /// The best path, or else the last one dropped as stale while nothing
+    /// has been learned since. For member sync only: the outbox treats a
+    /// depot with every path stale as out of reach.
+    pub fn best_or_last(&self, depot: DepotId) -> Option<Path> {
+        self.best(depot).or_else(|| {
+            self.depots
+                .iter()
+                .find(|d| d.id == depot)
+                .and_then(|d| d.last.clone())
+        })
     }
 
     /// Every known path to the depot has been dropped as stale and none learned since.

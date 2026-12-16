@@ -416,9 +416,28 @@ pub struct Member {
     in_flight: Option<Rec>,
     failed: Vec<(Rec, Millis)>,
     tx: VecDeque<Tx>,
+    /// Nothing is handed to the radio before this: `TURNAROUND` after the
+    /// last packet heard.
+    quiet_until: Millis,
+    /// The machine whose request was last handed to the radio. While its
+    /// reply is due, no other request goes.
+    gate: Option<Group>,
     fault: bool,
     tx_dropped: u32,
     events_dropped: u32,
+}
+
+/// A direct-routed packet: one addressed to a depot.
+fn is_direct(raw: &[u8]) -> bool {
+    raw.first().is_some_and(|h| h & 0x03 == 0x02)
+}
+
+/// A link packet from a member: a request.
+fn is_request(raw: &[u8]) -> bool {
+    is_direct(raw)
+        && raw
+            .first()
+            .is_some_and(|h| (h >> 2) & 0x0f == crate::raw::PT_RAW_CUSTOM)
 }
 
 fn encode_stream(s: SenderStream) -> Vec<u8> {
@@ -494,6 +513,8 @@ impl Member {
             in_flight: None,
             failed: Vec::new(),
             tx: VecDeque::new(),
+            quiet_until: 0,
+            gate: None,
             fault: false,
             tx_dropped: 0,
             events_dropped: 0,
@@ -672,9 +693,15 @@ impl Member {
         meta: Option<RxMeta>,
         rng: &mut impl RngCore,
     ) -> bool {
+        // Turnaround: whoever sent this may send again at once, and carrier
+        // sense needs time to hear it. Any packet counts, ours or not.
+        self.quiet_until = self
+            .quiet_until
+            .max(now.mono.saturating_add(crate::radio::TURNAROUND));
         if !self.started {
             return false;
         }
+        self.hold_requests(now.mono);
         let Ok(raw) = RawPacket::decode(bytes) else {
             return false;
         };
@@ -685,6 +712,9 @@ impl Member {
         for i in 0..self.syncs.len() {
             self.feed_sync(now, i, SyncInput::RawHeard { raw: &raw }, rng);
         }
+        // A reply to a sync request may have confirmed a path the outbox
+        // is waiting for.
+        self.feed_outbox(now, OutboxInput::Tick, rng);
         true
     }
 
@@ -773,6 +803,7 @@ impl Member {
         if !self.started {
             return;
         }
+        self.hold_requests(now.mono);
         self.feed_outbox(now, OutboxInput::Tick, rng);
         for i in 0..self.syncs.len() {
             self.feed_sync(now, i, SyncInput::Tick, rng);
@@ -785,11 +816,15 @@ impl Member {
         if !self.started {
             return retries.min();
         }
+        // A packet held for the turnaround goes when it ends; one held for
+        // a reply goes at a sync deadline or on a packet heard.
+        let turnaround = (!self.tx.is_empty()).then_some(self.quiet_until);
         self.syncs
             .iter()
             .filter_map(MemberSync::next_deadline)
             .chain(self.outbox.next_deadline())
             .chain(retries)
+            .chain(turnaround)
             .min()
     }
 
@@ -856,17 +891,87 @@ impl Member {
         self.failed.push((r, now.mono.saturating_add(wait)));
     }
 
-    /// The next packet for the radio, if one may go now.
-    pub fn poll_transmit(&mut self, _now: Now) -> Option<MemberTx> {
+    /// The next packet for the radio, if one may go now (state machines,
+    /// "Sharing the channel"). Nothing goes within `TURNAROUND` of a packet
+    /// heard. While the reply to a request is due or still arriving, nothing
+    /// else addressed to a depot (a direct-routed packet) goes: no other
+    /// request, and no resend along a path. A flood is never held for a
+    /// reply. Call again at [`Member::next_deadline`].
+    pub fn poll_transmit(&mut self, now: Now) -> Option<MemberTx> {
         if self.in_flight.is_some() || !self.outputs.is_empty() {
             return None;
         }
-        let i = self.tx.iter().position(|t| !self.blocked(t))?;
+        self.hold_requests(now.mono);
+        if now.mono < self.quiet_until {
+            return None;
+        }
+        let due = self.gate_due();
+        let i = self
+            .tx
+            .iter()
+            .position(|t| !self.blocked(t) && !self.held(t, due))?;
         let t = self.tx.remove(i)?;
+        if is_request(&t.raw) {
+            match t.group {
+                Group::Outbox => {
+                    if let Some(h) = t.handle {
+                        self.outbox.request_sent(now.mono, h);
+                    }
+                }
+                Group::Sync(d) => {
+                    if let Some(i) = self.sync_index(d) {
+                        self.syncs[i].request_held(now.mono);
+                    }
+                }
+            }
+            self.gate = Some(t.group);
+        }
         Some(MemberTx {
             raw: t.raw,
             handle: t.handle,
         })
+    }
+
+    /// Is a reply to the request last handed over still due or arriving?
+    fn gate_due(&self) -> bool {
+        match self.gate {
+            Some(Group::Outbox) => self.outbox.reply_due(),
+            Some(Group::Sync(d)) => self
+                .sync_index(d)
+                .is_some_and(|i| self.syncs[i].reply_due()),
+            None => false,
+        }
+    }
+
+    /// A packet to a depot waits while a reply is due. The machine that is
+    /// owed the reply may still send: a sync's need is part of its push.
+    fn held(&self, t: &Tx, due: bool) -> bool {
+        due && is_direct(&t.raw)
+            && !(matches!(t.group, Group::Sync(_)) && self.gate == Some(t.group))
+    }
+
+    /// `REQ_WAIT` of a request held back has not begun.
+    fn hold_requests(&mut self, now: Millis) {
+        let due = self.gate_due();
+        if !due {
+            self.gate = None;
+        }
+        let wait = now < self.quiet_until;
+        for k in 0..self.tx.len() {
+            let t = &self.tx[k];
+            if !is_request(&t.raw) || !(wait || self.held(t, due) || self.blocked(t)) {
+                continue;
+            }
+            match (t.group, t.handle) {
+                (Group::Outbox, Some(h)) => self.outbox.request_held(now, h),
+                (Group::Sync(d), _) => {
+                    if let Some(i) = self.sync_index(d) {
+                        self.syncs[i].request_held(now);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // ---- queries ----

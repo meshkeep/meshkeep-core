@@ -421,6 +421,8 @@ fn transmits_that_depend_on_no_unsaved_record_carry_on() {
     assert!(h.sent.is_empty());
     // An announcement from an epoch not yet confirmed makes sync list.
     h.rx(&announce(D1, 1));
+    // After FETCH_BACKOFF, 2 to 10 s.
+    h.advance(11 * S);
     h.drain(move |k| *k != msg);
     assert_eq!(h.requests().len(), 1, "sync's list goes");
     assert!(h.floods().is_empty(), "the flood waits for its record");
@@ -804,4 +806,50 @@ fn depot_observation_on_the_member() {
         h.m.depot_observation(D1).unwrap().last_announce_mono_ms,
         None
     );
+}
+
+// ---- sharing the channel (meshkeep-spec#202) ----
+
+#[test]
+fn nothing_is_handed_to_the_radio_within_the_turnaround_of_a_packet_heard() {
+    let mut h = H::new(&[D1]);
+    h.rx(&text_from([9, 9, 9, 9], 0, "busy"));
+    let heard = h.mono;
+    h.send("hello");
+    h.drain_ok();
+    assert!(h.floods().is_empty(), "held for the turnaround");
+    assert_eq!(h.m.next_deadline(), Some(heard + crate::radio::TURNAROUND));
+    h.advance(crate::radio::TURNAROUND - 1);
+    h.drain_ok();
+    assert!(h.floods().is_empty());
+    h.advance(1);
+    h.drain_ok();
+    assert_eq!(h.floods().len(), 1);
+}
+
+#[test]
+fn one_request_at_a_time_while_a_reply_is_due() {
+    let mut h = H::new(&[D1, D2]);
+    // Both depots announce: each sync wants a confirming list.
+    h.rx(&announce(D1, 1));
+    h.rx(&announce(D2, 1));
+    for _ in 0..11 {
+        h.advance(S);
+        h.drain_ok();
+    }
+    assert_eq!(
+        h.requests().len(),
+        1,
+        "the second waits for the first's reply"
+    );
+    assert_eq!(h.m.status().tx_waiting, 1);
+    // No reply comes. After REQ_WAIT the first is given up and the second
+    // goes; its own REQ_WAIT began only then, so it is not struck as
+    // unanswered while it waited.
+    for _ in 0..35 {
+        h.advance(S);
+        h.drain_ok();
+    }
+    assert!(h.requests().len() >= 2);
+    assert!(h.m.best_path(D1).is_some() && h.m.best_path(D2).is_some());
 }

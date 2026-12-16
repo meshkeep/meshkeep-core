@@ -107,6 +107,17 @@ fn link_raw(payload: &[u8], path: &Path) -> RawPacket {
 }
 
 /// Test harness: one machine, its path book, a fixed-seed RNG and a clock.
+/// The spec timers, but a list prompted by an announcement goes at once, so
+/// a scenario reads the request in the outputs of the announcement. The wait
+/// has its own tests.
+fn prompt() -> SyncTimers {
+    SyncTimers {
+        react_min: 0,
+        react_max: 0,
+        ..SyncTimers::default()
+    }
+}
+
 struct H {
     ms: MemberSync,
     paths: PathBook,
@@ -118,7 +129,7 @@ struct H {
 
 impl H {
     fn new() -> Self {
-        Self::with(MemberSync::new(keys(), D, SyncTimers::default()))
+        Self::with(MemberSync::new(keys(), D, prompt()))
     }
 
     fn with(ms: MemberSync) -> Self {
@@ -484,7 +495,7 @@ fn synced(stored: u32) -> (H, Depot) {
 // ---- epochs ----
 
 #[test]
-fn unconfirmed_epoch_lists_at_most_once_per_10_minutes_and_changes_nothing() {
+fn unconfirmed_epoch_lists_on_its_own_timer_whatever_is_announced_and_changes_nothing() {
     let mut h = H::new();
     let mut d = Depot::new(E1);
     d.fill(0, 3);
@@ -505,24 +516,28 @@ fn unconfirmed_epoch_lists_at_most_once_per_10_minutes_and_changes_nothing() {
             .any(|o| matches!(o, SyncOutput::Announcement { .. }))
     );
     assert_eq!(h.ms.stamp(h.now), 0);
-    // More announcements inside 10 minutes send nothing, answered or not.
+    // More announcements inside 10 minutes prompt nothing: the list goes
+    // again only on the machine's own retry timer, as it does for a twin
+    // that hears no more announcements.
+    let mut twin = H::new();
+    let mut d2 = Depot::new(E1);
+    d2.fill(0, 3);
+    d2.time = 777;
+    twin.heard(&d2.announce(3));
     let start = h.now;
-    let mut lists = 1;
+    let (mut lists, mut twin_lists) = (1, 1);
     while h.now + 30 * S < start + 10 * MIN {
-        h.now += 30 * S;
-        let out = h.heard(&d.announce(3));
-        lists += d.requests_in(&out);
-        lists += d.requests_in(&h.tick());
+        let t = h.now + 30 * S;
+        let out = h.run_until(t);
+        twin_lists += d2.requests_in(&twin.run_until(t));
+        let more = h.heard(&d.announce(3));
+        lists += d.requests_in(&out) + d.requests_in(&more);
     }
-    assert_eq!(lists, 1);
+    assert_eq!(lists, twin_lists);
+    assert!(lists > 1, "an unanswered confirming list is asked again");
     assert!(h.ms.epochs().is_empty());
-    h.now = start + 10 * MIN;
-    let out = h.heard(&d.announce(3));
-    assert!(
-        d.request_in(&out).is_some(),
-        "a second list after 10 minutes"
-    );
     // Only the MACed reply confirms.
+    let (out, _) = h.next_request(&d);
     let out = h.heard_all(&d.answer(&out));
     assert_eq!(confirmed(&out), vec![E1]);
     assert_eq!(h.ms.epochs(), &[E1]);
@@ -602,7 +617,7 @@ fn epoch_change_resets_the_cursor_tells_the_outbox_and_persists() {
     assert_eq!(h.ms.cursor(), 3);
     assert_eq!(h.ms.state(), SyncState::Idle);
     let rec = h.record.clone().unwrap();
-    let back = MemberSync::restore(keys(), D, SyncTimers::default(), &rec).unwrap();
+    let back = MemberSync::restore(keys(), D, prompt(), &rec).unwrap();
     assert_eq!(back.epochs(), &[E1, E2]);
     assert_eq!(back.cursor(), 3);
     // The packets of the new store were fetched.
@@ -727,10 +742,10 @@ fn late_joiner_lists_from_newest_minus_64_rounded_down_to_16() {
     assert_eq!(h.ms.state(), SyncState::Idle);
 
     // A member that confirmed the epoch earlier but has cursor 0.
-    let mut ms = MemberSync::new(keys(), D, SyncTimers::default());
+    let mut ms = MemberSync::new(keys(), D, prompt());
     let _ = ms.epochs.push(E1);
     let rec = ms.record();
-    let mut h = H::with(MemberSync::restore(keys(), D, SyncTimers::default(), &rec).unwrap());
+    let mut h = H::with(MemberSync::restore(keys(), D, prompt(), &rec).unwrap());
     let mut d = Depot::new(E1);
     d.fill(0, 50);
     let out = h.heard(&d.announce(0));
@@ -1031,10 +1046,34 @@ fn no_answer_backs_off_and_counts_towards_path_stale() {
     }
     assert!(!h.paths.has_any(D));
     assert!(h.paths.all_stale(D));
-    // With no path the machine waits for an announcement.
-    let at = h.now;
-    h.run_until(at + 2 * 3_600_000);
-    assert_eq!(h.ms.state(), SyncState::Unknown);
+    // The machine does not wait for an announcement: it goes on asking
+    // along the last path, and an answer brings the path back.
+    let (out, _) = h.next_request(&d);
+    assert_eq!(d.request_in(&out).unwrap().2, path);
+    h.heard_all(&d.answer(&out));
+    assert_eq!(h.paths.best(D), Some(path));
+    assert!(!h.paths.all_stale(D));
+}
+
+#[test]
+fn unanswered_requests_are_retried_at_retry_then_doubling_to_the_ceiling() {
+    let (mut h, d) = synced(5);
+    h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let t = SyncTimers::default();
+    let mut sent = h.now;
+    // The wait after each unanswered request: REQ_WAIT, then a random time
+    // from the base to twice it. The base holds for PATH_STALE requests,
+    // then doubles to RETRY_MAX.
+    let bases = [10, 10, 10, 20, 40, 80, 160, 320, 600, 600, 600];
+    for (i, base) in bases.into_iter().enumerate() {
+        let (_, at) = h.next_request(&d);
+        let wait = at - sent - t.req_wait;
+        assert!(wait >= base * S, "retry {i}: {wait}");
+        assert!(wait <= (2 * base * S).min(t.retry_max), "retry {i}: {wait}");
+        sent = at;
+    }
 }
 
 #[test]
@@ -1153,7 +1192,7 @@ fn a_revoked_depots_traffic_is_ignored() {
 fn restart_keeps_epochs_and_cursor_and_stamps_0_until_it_learns() {
     let (h, mut d) = synced(20);
     let rec = h.record.clone().expect("persisted at Idle");
-    let ms = MemberSync::restore(keys(), D, SyncTimers::default(), &rec).unwrap();
+    let ms = MemberSync::restore(keys(), D, prompt(), &rec).unwrap();
     assert_eq!(ms.epochs(), &[E1]);
     assert_eq!(ms.cursor(), 20);
     assert_eq!(ms.state(), SyncState::Unknown);
@@ -1268,15 +1307,15 @@ fn deadlines_always_move_forward() {
     let (mut h, mut d) = synced(5);
     d.fill(5, 40);
     h.heard(&d.announce(4));
-    // Nobody answers: hours of backoff, never a stuck deadline. Once every
-    // path is stale the machine waits for the depot in Unknown.
-    h.run_until(h.now + 6 * 3_600_000);
+    // Nobody answers: hours of retries, never a stuck deadline, and never
+    // without one. Every path goes stale; the machine goes on asking along
+    // the last, no oftener than the retry ceiling allows.
+    h.run_until(h.now + 5 * 3_600_000);
     assert!(h.paths.all_stale(D));
-    assert_eq!(h.ms.state(), SyncState::Unknown);
-    assert!(h.ms.next_deadline().is_none());
-    // The next announcement brings it back.
-    let out = h.heard(&d.announce(4));
-    assert!(d.request_in(&out).is_some());
+    let out = h.run_until(h.now + 3_600_000);
+    let asked = d.requests_in(&out);
+    assert!((3..=6).contains(&asked), "{asked} requests in an hour");
+    assert!(h.ms.next_deadline().is_some());
 }
 
 // ---- area push ----
@@ -1465,11 +1504,12 @@ mod push {
     }
 
     #[test]
-    fn a_need_follows_after_2_to_10_seconds() {
+    fn a_need_follows_2_to_10_seconds_after_the_batch_goes_quiet() {
         let (mut h, d, _, batch, at) = short_batch();
-        assert_eq!(d.requests_in(&h.run_until(at + 2 * S - 1)), 0);
+        // PUSH_QUIET after the last of the batch heard, then 2 to 10 s.
+        assert_eq!(d.requests_in(&h.run_until(at + 17 * S - 1)), 0);
         let (out, when) = h.next_request(&d);
-        assert!(when <= at + 10 * S);
+        assert!(when <= at + 25 * S);
         let (_, req, _) = d.request_in(&out).unwrap();
         let Op::Need {
             batch_id, count, ..
@@ -1485,12 +1525,12 @@ mod push {
     fn a_need_is_suppressed_by_another_at_least_as_large() {
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_from_other(&d, batch.batch_id, 6));
-        let out = h.run_until(at + 10 * S);
+        let out = h.run_until(at + 25 * S);
         assert_eq!(d.requests_in(&out), 0, "suppressed");
         // A smaller one does not suppress.
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_from_other(&d, batch.batch_id, 5));
-        let out = h.run_until(at + 10 * S);
+        let out = h.run_until(at + 25 * S);
         assert_eq!(d.requests_in(&out), 1);
     }
 
@@ -1500,14 +1540,14 @@ mod push {
         // some of them gets only those from the depot: ours still goes.
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_naming(&d, batch.batch_id, 32, 0x001));
-        let out = h.run_until(at + 10 * S);
+        let out = h.run_until(at + 25 * S);
         assert_eq!(d.requests_in(&out), 1);
         let (_, req, _) = d.request_in(&out).unwrap();
         assert!(matches!(req.op, Op::Need { missing: 0x3ff, .. }));
         // A need naming every source symbol we miss serves us.
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_naming(&d, batch.batch_id, 1, 0x7ff));
-        let out = h.run_until(at + 10 * S);
+        let out = h.run_until(at + 25 * S);
         assert_eq!(d.requests_in(&out), 0, "suppressed");
     }
 
@@ -2015,4 +2055,83 @@ fn a_reply_to_our_request_sets_last_reply() {
     let o = h.ms.observed().view(false);
     assert_eq!(o.last_reply_mono_ms, Some(h.now));
     assert_eq!(o.last_reply_unix, Some(WALL0 + 30));
+}
+
+// ---- sharing the channel (meshkeep-spec#202, #203) ----
+
+#[test]
+fn a_list_prompted_by_an_announcement_waits_fetch_backoff() {
+    // The spec timers, not the harness's prompt ones.
+    let mut h = H::with(MemberSync::new(keys(), D, SyncTimers::default()));
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    // The confirming list of a new epoch.
+    let at = h.now;
+    let out = h.heard(&d.announce(0));
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(d.requests_in(&h.run_until(at + 2 * S - 1)), 0);
+    let (out, when) = h.next_request(&d);
+    assert!(when <= at + 10 * S);
+    converse(&mut h, &d, out);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    // The list after an announcement above the cursor.
+    d.fill(3, 4);
+    let at = h.now;
+    let out = h.heard(&d.announce(0));
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(h.ms.state(), SyncState::Listing);
+    assert_eq!(d.requests_in(&h.run_until(at + 2 * S - 1)), 0);
+    let (out, when) = h.next_request(&d);
+    assert!(when <= at + 10 * S);
+    assert!(matches!(d.request_in(&out).unwrap().1.op, Op::List { .. }));
+}
+
+#[test]
+fn a_status_with_replays_to_follow_keeps_the_request_in_flight() {
+    let (mut h, mut d, _) = two_lacking();
+    let (out, _) = h.next_request(&d);
+    assert!(h.ms.reply_due());
+    // One of the two was evicted: the depot's status goes first, and the
+    // replay of the other follows it.
+    d.store.truncate(11);
+    let mut replies = d.answer(&out);
+    let status = replies.pop().unwrap();
+    assert_eq!(replies.len(), 1);
+    let out = h.heard(&status);
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(h.ms.lacking().count(), 1, "the one not held is dropped");
+    assert!(h.ms.reply_due(), "the replay is still to come");
+    assert_eq!(h.ms.state(), SyncState::Fetching);
+    // REQ_WAIT runs from the status, the last of the reply heard.
+    let at = h.now;
+    assert_eq!(h.ms.next_deadline(), Some(at + 30 * S));
+    h.now += 5 * S;
+    let out = h.heard_all(&replies);
+    assert_eq!(delivered(&out).len(), 1);
+    assert!(!h.ms.reply_due());
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn replays_lost_from_a_reply_are_asked_for_again_together_and_never_given_up() {
+    let (mut h, mut d) = synced(10);
+    d.fill(10, 14);
+    let out = h.heard(&d.announce(0));
+    h.heard_all(&d.answer(&out));
+    assert_eq!(h.ms.lacking().count(), 4);
+    // Round after round, only the first replay of each reply arrives.
+    for left in (1..=4usize).rev() {
+        let (out, _) = h.next_request(&d);
+        let (_, req, _) = d.request_in(&out).unwrap();
+        let Op::Get { prefixes } = &req.op else {
+            panic!("a get");
+        };
+        assert_eq!(prefixes.len(), left, "one get asks for all that lack");
+        let replies = d.answer(&out);
+        let out = h.heard(&replies[0]);
+        assert_eq!(delivered(&out).len(), 1);
+        assert_eq!(h.ms.reply_due(), left > 1);
+    }
+    assert_eq!(h.ms.lacking().count(), 0);
+    assert_eq!(h.ms.state(), SyncState::Idle);
 }
