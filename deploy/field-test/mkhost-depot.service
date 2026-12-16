@@ -26,6 +26,9 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 ProtectClock=true
+# ProtectClock limits devices to the clock; allow the companion serial ports back.
+DeviceAllow=char-ttyACM rw
+DeviceAllow=char-ttyUSB rw
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
