@@ -14,6 +14,7 @@ use core::cell::RefCell;
 
 use meshkeep_core::depot::store::{MAX_CHANNELS, MemStore, Store, StoreError};
 use meshkeep_core::depot::{Depot, DepotOutput, DepotPersist, DepotState, Priority, Provisioning};
+use meshkeep_core::raw::PT_GRP_DATA;
 use meshkeep_core::{
     ChannelSecret, Error, Invite, Member, MemberConfig, MemberKeys, MemberOutput, MemberTerms, Now,
     RawPacket, RecordKey,
@@ -58,6 +59,8 @@ pub struct Tx {
     pub raw: heapless::Vec<u8, 256>,
     pub class: u8,
     pub handle: Option<u32>,
+    /// The depot channel it came from.
+    pub from: Option<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,15 +94,19 @@ pub struct Node<R: RngCore> {
     own_prefix: [u8; 4],
     /// Geometry of the depot log: block count, block bytes.
     geometry: Option<(u32, u32)>,
+    /// Most bytes the RAM log may span; `None` for the whole geometry.
+    log_cap: Option<usize>,
+    needed: usize,
     started: Option<Now>,
     member: Option<Member>,
     member_secret: Option<ChannelSecret>,
+    member_hash: Option<u8>,
     member_records: Vec<(RecordKey, Vec<u8>)>,
     depot_records: Vec<(u8, DepotPersist)>,
     log: Option<Rc<RefCell<MemStore>>>,
     chans: Vec<Chan>,
     out: VecDeque<Held>,
-    tx: VecDeque<(Priority, heapless::Vec<u8, 256>)>,
+    tx: VecDeque<(Priority, heapless::Vec<u8, 256>, u8)>,
     held_out: Option<Held>,
     held_tx: Option<Tx>,
     inflight: Option<Src>,
@@ -108,14 +115,22 @@ pub struct Node<R: RngCore> {
 }
 
 impl<R: RngCore> Node<R> {
-    pub fn new(rng: R, own_prefix: [u8; 4], geometry: Option<(u32, u32)>) -> Self {
+    pub fn new(
+        rng: R,
+        own_prefix: [u8; 4],
+        geometry: Option<(u32, u32)>,
+        log_cap: Option<usize>,
+    ) -> Self {
         Self {
             rng,
             own_prefix,
             geometry,
+            log_cap,
+            needed: 0,
             started: None,
             member: None,
             member_secret: None,
+            member_hash: None,
             member_records: Vec::new(),
             depot_records: Vec::new(),
             log: None,
@@ -146,6 +161,14 @@ impl<R: RngCore> Node<R> {
             | meshkeep_core::member::CLASS_SYNC => {
                 self.member_records.retain(|(k, _)| k != key);
                 self.member_records.push((*key, value.to_vec()));
+                // A member built by an earlier invite gets it too. A newer
+                // format is refused here and again by `start`.
+                if let Some(m) = &mut self.member {
+                    m.restore(key, value).map_err(|e| {
+                        self.counters.last_error = code(&e);
+                        code(&e)
+                    })?;
+                }
                 Ok(())
             }
             CLASS_DEPOT => {
@@ -224,6 +247,7 @@ impl<R: RngCore> Node<R> {
         if self.started.is_some() {
             m.start(now, &mut self.rng).map_err(|e| code(&e))?;
         }
+        self.member_hash = Some(meshkeep_core::channel_hash(&invite.secret));
         self.member_secret = Some(invite.secret);
         self.member = Some(m);
         Ok(())
@@ -244,7 +268,14 @@ impl<R: RngCore> Node<R> {
         if let Some(l) = &self.log {
             return Ok(l.clone());
         }
-        let (count, bytes) = self.geometry.ok_or(MK_ERR_STATE)?;
+        let (mut count, bytes) = self.geometry.ok_or(MK_ERR_STATE)?;
+        if let Some(cap) = self.log_cap
+            && bytes != 0
+        {
+            // The log is RAM until the flash store lands: keep it inside
+            // the heap budget. A smaller log makes the depot report full.
+            count = count.min((cap / bytes as usize) as u32);
+        }
         let l = Rc::new(RefCell::new(
             MemStore::new(count, bytes).map_err(store_code)?,
         ));
@@ -292,9 +323,25 @@ impl<R: RngCore> Node<R> {
             .iter()
             .position(|c| c.hash == hash)
             .ok_or(MK_ERR_INPUT)?;
-        let chan = self.chans.remove(i);
-        chan.depot.remove().map_err(store_code)?;
+        // Remove from the log first: on failure the channel stays, so the
+        // node and the log agree.
+        let slot = self.chans[i].depot.slot();
+        let mut st = self.chans[i].depot.store().clone();
+        if st.epoch(slot).is_some() {
+            st.remove_channel(slot).map_err(store_code)?;
+        }
+        self.chans.remove(i);
         self.out.retain(|h| h.src != Src::Depot(hash));
+        self.tx.retain(|(_, _, from)| *from != hash);
+        if self.held_tx.as_ref().is_some_and(|t| t.from == Some(hash)) {
+            self.held_tx = None;
+        }
+        if matches!(self.held_out, Some(Held { src: Src::Depot(h), .. }) if h == hash) {
+            self.held_out = None;
+        }
+        if self.inflight == Some(Src::Depot(hash)) {
+            self.inflight = None;
+        }
         let mut id = [0u8; 16];
         id[0] = hash;
         self.out.push_back(Held {
@@ -341,18 +388,26 @@ impl<R: RngCore> Node<R> {
             return Ok(false);
         };
         let mut taken = false;
+        let hash_in = (pkt.payload_type == PT_GRP_DATA)
+            .then(|| pkt.payload.first().copied())
+            .flatten();
         if let Some(m) = &mut self.member {
+            let before = m.status();
             let meta = meshkeep_core::RxMeta {
                 snr_x4,
                 rssi: rssi.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8,
             };
-            taken |= m.on_rx_with(now, raw, Some(meta), &mut self.rng);
+            let decoded = m.on_rx_with(now, raw, Some(meta), &mut self.rng);
+            let after = m.status();
+            let acted = (after.outputs_waiting, after.tx_waiting, after.unsaved)
+                != (before.outputs_waiting, before.tx_waiting, before.unsaved);
+            taken |= decoded && (acted || hash_in.is_some() && hash_in == self.member_hash);
         }
         for i in 0..self.chans.len() {
             let h = self.chans[i].hash;
             let outs = self.chans[i].depot.on_raw(now.mono, &pkt, &mut self.rng);
+            taken |= !outs.is_empty() || hash_in == Some(h);
             self.absorb(h, outs);
-            taken = true;
         }
         if taken {
             self.counters.rx_taken += 1;
@@ -399,9 +454,9 @@ impl<R: RngCore> Node<R> {
                     let at = self
                         .tx
                         .iter()
-                        .position(|(p, _)| *p > priority)
+                        .position(|(p, _, _)| *p > priority)
                         .unwrap_or(self.tx.len());
-                    self.tx.insert(at, (priority, raw));
+                    self.tx.insert(at, (priority, raw, hash));
                 }
                 DepotOutput::Omitted { .. } => {}
                 DepotOutput::Persist => {
@@ -480,6 +535,7 @@ impl<R: RngCore> Node<R> {
             return Ok(None);
         };
         if h.out.value.len() > cap {
+            self.needed = h.out.value.len();
             return Err(self.fail(MK_ERR_BUFFER));
         }
         let h = self.held_out.take().ok_or(MK_ERR_STATE)?;
@@ -522,11 +578,12 @@ impl<R: RngCore> Node<R> {
             return Ok(None);
         }
         if self.held_tx.is_none() {
-            self.held_tx = if let Some((p, raw)) = self.tx.pop_front() {
+            self.held_tx = if let Some((p, raw, from)) = self.tx.pop_front() {
                 Some(Tx {
                     raw,
                     class: p as u8,
                     handle: None,
+                    from: Some(from),
                 })
             } else {
                 self.member
@@ -536,6 +593,7 @@ impl<R: RngCore> Node<R> {
                         raw: t.raw,
                         class: TX_MEMBER,
                         handle: t.handle,
+                        from: None,
                     })
             };
         }
@@ -543,6 +601,7 @@ impl<R: RngCore> Node<R> {
             return Ok(None);
         };
         if t.raw.len() > cap {
+            self.needed = t.raw.len();
             return Err(self.fail(MK_ERR_BUFFER));
         }
         let t = self.held_tx.take();
@@ -554,6 +613,11 @@ impl<R: RngCore> Node<R> {
     /// firmware should report it sent with the transmitted command.
     pub fn last_handle(&self) -> Option<u32> {
         self.last_handle
+    }
+
+    /// The size the last `MK_ERR_BUFFER` needed.
+    pub fn needed(&self) -> usize {
+        self.needed
     }
 
     pub fn roles(&self) -> u8 {

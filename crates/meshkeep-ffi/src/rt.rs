@@ -6,7 +6,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,8 +15,8 @@ use rand_core::{CryptoRng, Error as RandError, RngCore};
 pub type RandomFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize);
 pub type AllocFn = unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void;
 pub type FreeFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize);
-pub type LogFn = unsafe extern "C" fn(*mut c_void, u8, *const u8, usize);
-pub type PanicFn = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+pub type LogFn = unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize);
+pub type PanicFn = unsafe extern "C" fn(*mut c_void, *const c_char, usize);
 
 /// The hooks the host gave `mk_init`, copied.
 #[derive(Clone, Copy)]
@@ -87,7 +87,7 @@ pub fn log(level: u8, args: core::fmt::Arguments<'_>) {
     let mut s = heapless::String::<120>::new();
     let _ = s.write_fmt(args);
     // SAFETY: the host gave this hook; the buffer is valid for its length.
-    unsafe { f(h.ctx, level, s.as_ptr(), s.len()) };
+    unsafe { f(h.ctx, level, s.as_ptr().cast(), s.len()) };
 }
 
 /// The platform's hardware random source as a core RNG.
@@ -168,7 +168,7 @@ fn on_panic(info: &core::panic::PanicInfo<'_>) -> ! {
     let _ = write!(s, "{info}");
     if let Some(f) = h.panic {
         // SAFETY: the host gave this hook; the buffer is valid.
-        unsafe { f(h.ctx, s.as_ptr(), s.len()) };
+        unsafe { f(h.ctx, s.as_ptr().cast(), s.len()) };
     }
     loop {
         core::hint::spin_loop();

@@ -16,8 +16,8 @@ jobs:
           components: rustfmt, clippy
           targets: thumbv7em-none-eabihf
       - run: cargo fmt --check -p meshkeep-ffi
-      - run: cargo clippy -p meshkeep-ffi --all-targets --no-deps -- -D warnings
-      - run: cargo clippy -p meshkeep-ffi --profile firmware --no-deps -- -D warnings
+      - run: cargo clippy -p meshkeep-ffi --all-targets -- -D warnings
+      - run: cargo clippy -p meshkeep-ffi --profile firmware -- -D warnings
       - run: cargo test -p meshkeep-ffi
       - name: Header is current
         run: |

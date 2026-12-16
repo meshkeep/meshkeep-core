@@ -88,7 +88,12 @@ pub fn invite_text() -> alloc::string::String {
 }
 
 fn node() -> Node<Xorshift> {
-    Node::new(Xorshift(0x5eed_0055_f001_0001), PREFIX, Some((40, 4096)))
+    Node::new(
+        Xorshift(0x5eed_0055_f001_0001),
+        PREFIX,
+        Some((40, 4096)),
+        None,
+    )
 }
 
 /// Answers every persist and collects events, until nothing is waiting.
@@ -247,7 +252,7 @@ fn calls_out_of_order_and_bad_input_are_errors() {
 
 #[test]
 fn a_depot_needs_storage_and_a_removed_channel_deletes_its_record() {
-    let mut none = Node::new(Xorshift(1), PREFIX, None);
+    let mut none = Node::new(Xorshift(1), PREFIX, None, None);
     assert_eq!(
         none.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
             .err(),
@@ -292,6 +297,21 @@ fn a_restored_depot_record_keeps_its_epoch() {
 
 // ---- the C entry points, with Rust callbacks ----
 
+fn platform_copy(p: &mk_platform) -> mk_platform {
+    mk_platform {
+        size: p.size,
+        ctx: p.ctx,
+        random: p.random,
+        alloc: p.alloc,
+        free: p.free,
+        heap_budget: p.heap_budget,
+        log: p.log,
+        panic: p.panic,
+        store: p.store,
+        own_prefix: p.own_prefix,
+    }
+}
+
 unsafe extern "C" fn c_random(ctx: *mut c_void, dest: *mut u8, len: usize) {
     // SAFETY: the test passes a pointer to a u64 seed.
     let seed = unsafe { &mut *(ctx as *mut Xorshift) };
@@ -305,8 +325,14 @@ unsafe extern "C" fn c_alloc(_: *mut c_void, _: usize, _: usize) -> *mut c_void 
 
 unsafe extern "C" fn c_free(_: *mut c_void, _: *mut c_void, _: usize, _: usize) {}
 
+unsafe extern "C" fn c_panic(_: *mut c_void, _: *const core::ffi::c_char, _: usize) {}
+
+/// The C entry points share one node, so their tests take turns.
+static ONE_NODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_c_entry_points_drive_a_depot() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0055_f002_0002);
     let ops = mk_storage_ops {
         ctx: core::ptr::null_mut(),
@@ -326,7 +352,7 @@ fn the_c_entry_points_drive_a_depot() {
         free: Some(c_free),
         heap_budget: 0,
         log: None,
-        panic: None,
+        panic: Some(c_panic),
         store: &ops,
         own_prefix: PREFIX,
     };
@@ -335,6 +361,12 @@ fn the_c_entry_points_drive_a_depot() {
         assert_eq!(mk_init(0, 9, &platform, &mut c), MK_ERR_ABI);
         assert_eq!(mk_init(1, 1, &platform, &mut c), MK_ERR_ABI);
         assert_eq!(mk_init(0, 1, core::ptr::null(), &mut c), MK_ERR_ARG);
+        // The panic hook is required.
+        let no_panic = mk_platform {
+            panic: None,
+            ..platform_copy(&platform)
+        };
+        assert_eq!(mk_init(0, 1, &no_panic, &mut c), MK_ERR_ARG);
         assert_eq!(mk_init(0, 1, &platform, &mut c), MK_OK);
         let t0 = mk_now {
             mono_ms: 0,
@@ -431,5 +463,151 @@ fn the_c_fixtures_are_current() {
     assert!(
         have == s,
         "fixtures.h is stale: rerun with MK_UPDATE_FIXTURES=1"
+    );
+}
+
+#[test]
+fn a_member_record_restored_after_the_invite_still_reaches_it() {
+    let mut first = node();
+    first
+        .configure(at(0), MK_CFG_INVITE, invite_text().as_bytes())
+        .unwrap();
+    first.start(at(0)).unwrap();
+    drain(&mut first, at(0));
+    first.command(at(1), &codec::encode_send("one")).unwrap();
+    let mut written: Vec<([u8; 17], Vec<u8>)> = Vec::new();
+    while let Some(o) = first.poll_output(MK_RECORD_MAX).unwrap() {
+        if o.kind == MK_OUT_PERSIST {
+            written.retain(|(k, _)| *k != o.key);
+            written.push((o.key, o.value));
+            first.persist_done(at(1), true).unwrap();
+        }
+    }
+    assert!(!written.is_empty());
+    let mut second = node();
+    second
+        .configure(at(0), MK_CFG_INVITE, invite_text().as_bytes())
+        .unwrap();
+    for (k, v) in &written {
+        second.restore(&node::record_key(k), v).unwrap();
+    }
+    second.start(at(0)).unwrap();
+    assert_eq!(second.member_status().unwrap().outbox_messages, 1);
+}
+
+#[test]
+fn the_ram_log_is_clamped_to_the_budget_and_too_small_a_budget_is_refused() {
+    // 40 blocks of 4 KB would be 160 KB; a 32 KB cap leaves 8 blocks.
+    let mut n = Node::new(Xorshift(3), PREFIX, Some((40, 4096)), Some(32 * 1024));
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+        .unwrap();
+    // Too few blocks for the log's reserve is a geometry error.
+    let mut tiny = Node::new(Xorshift(3), PREFIX, Some((40, 4096)), Some(8 * 1024));
+    assert_eq!(
+        tiny.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+            .err(),
+        Some(MK_ERR_ARG)
+    );
+}
+
+#[test]
+fn a_full_buffer_reports_the_size_needed_and_a_foreign_packet_is_not_taken() {
+    let mut n = node();
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+        .unwrap();
+    n.start(at(0)).unwrap();
+    assert_eq!(n.poll_output(1).err(), Some(MK_ERR_BUFFER));
+    assert!(n.needed() > 1);
+    drain(&mut n, at(0));
+    // A channel packet of another channel.
+    let other = MemberKeys::derive(&ChannelSecret([9; 16]));
+    let payload = channel::seal(&other, &[1; 20]).unwrap();
+    let foreign = RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: Path::from_wire(1, &[0xAA]).unwrap(),
+        payload,
+    }
+    .encode()
+    .unwrap();
+    assert!(!n.on_rx(at(10), &foreign, 0, 0).unwrap());
+    assert_eq!((n.counters.rx_taken, n.counters.rx_ignored), (0, 1));
+    assert!(n.on_rx(at(20), &sealed_grp(), 0, 0).unwrap());
+    assert_eq!(n.counters.rx_taken, 1);
+}
+
+#[test]
+fn removing_a_channel_drops_its_queued_packets() {
+    let mut n = node();
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+        .unwrap();
+    n.start(at(0)).unwrap();
+    drain(&mut n, at(0));
+    n.on_rx(at(1_000), &sealed_grp(), 0, 0).unwrap();
+    n.tick(at(30_000)).unwrap();
+    assert!(n.depot_summary().pending > 0);
+    let hash = meshkeep_core::channel_hash(&ChannelSecret(SECRET));
+    n.configure(at(30_000), MK_CFG_REMOVE_CHANNEL, &[hash])
+        .unwrap();
+    assert_eq!(n.depot_summary().pending, 0);
+}
+
+static ENTERED: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(i32::MIN);
+
+unsafe extern "C" fn reentrant_random(c: *mut c_void, dest: *mut u8, len: usize) {
+    // SAFETY: the test passes a pointer to the node pointer as the context.
+    unsafe {
+        let core = *(c as *mut *mut mk_core);
+        let r = mk_tick(
+            core,
+            mk_now {
+                mono_ms: 0,
+                unix_s: 0,
+            },
+        );
+        ENTERED.store(r, core::sync::atomic::Ordering::Relaxed);
+        core::ptr::write_bytes(dest, 0, len);
+    }
+}
+
+#[test]
+fn a_callback_that_calls_back_in_gets_an_error() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut core_ptr: *mut mk_core = core::ptr::null_mut();
+    let platform = mk_platform {
+        size: core::mem::size_of::<mk_platform>() as u32,
+        ctx: (&mut core_ptr as *mut *mut mk_core).cast(),
+        random: Some(reentrant_random),
+        alloc: Some(c_alloc),
+        free: Some(c_free),
+        heap_budget: 0,
+        log: None,
+        panic: Some(c_panic),
+        store: core::ptr::null(),
+        own_prefix: PREFIX,
+    };
+    let t = mk_now {
+        mono_ms: 0,
+        unix_s: 0,
+    };
+    let invite = invite_text();
+    // SAFETY: valid platform and buffers. Starting a member draws random
+    // bytes, and the hook ticks the node from inside the call.
+    unsafe {
+        assert_eq!(mk_init(0, 1, &platform, &mut core_ptr), MK_OK);
+        assert_eq!(
+            mk_configure(core_ptr, t, MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(core_ptr, t), MK_OK);
+        let cmd = codec::encode_send("x");
+        assert_eq!(mk_command(core_ptr, t, cmd.as_ptr(), cmd.len()), MK_OK);
+        // The node is usable again afterwards.
+        assert_eq!(mk_tick(core_ptr, t), MK_OK);
+    }
+    assert_eq!(
+        ENTERED.load(core::sync::atomic::Ordering::Relaxed),
+        MK_ERR_STATE,
+        "the callback's call was refused"
     );
 }

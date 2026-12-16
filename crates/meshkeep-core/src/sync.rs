@@ -51,7 +51,9 @@ use rand_core::RngCore;
 
 use crate::channel;
 use crate::error::Error;
-use crate::identity::{canonicalize, content_hash};
+#[cfg(feature = "raptorq")]
+use crate::identity::canonicalize;
+use crate::identity::content_hash;
 use crate::keys::{LinkKeys, MemberKeys};
 use crate::link::request::{MAX_GET_PREFIXES, MAX_LIST_ENTRIES, MAX_REPLY_PATH, SINCE_ALIGN};
 use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};

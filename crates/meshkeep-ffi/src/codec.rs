@@ -68,11 +68,9 @@ fn text(out: &mut Vec<u8>, s: &str) {
 /// Parses a command. Errors are `MK_ERR_*` codes.
 pub fn decode_command(b: &[u8]) -> Result<Command<'_>, i32> {
     let (&version, rest) = b.split_first().ok_or(MK_ERR_INPUT)?;
-    if version > FORMAT {
+    // Any other tag is another encoding or a newer one of this.
+    if version != FORMAT {
         return Err(MK_ERR_VERSION);
-    }
-    if version == 0 {
-        return Err(MK_ERR_INPUT);
     }
     let (&kind, body) = rest.split_first().ok_or(MK_ERR_INPUT)?;
     match kind {
@@ -244,10 +242,12 @@ mod tests {
     #[test]
     fn newer_version_and_unknown_kind_are_refused() {
         assert_eq!(decode_command(&[2, CMD_SEND]).err(), Some(MK_ERR_VERSION));
-        assert_eq!(decode_command(&[1, 99]).err(), Some(MK_ERR_INPUT));
+        // The core's future postcard encodings start at 1.
+        assert_eq!(decode_command(&[1, CMD_SEND]).err(), Some(MK_ERR_VERSION));
+        assert_eq!(decode_command(&[FORMAT, 99]).err(), Some(MK_ERR_INPUT));
         assert_eq!(decode_command(&[]).err(), Some(MK_ERR_INPUT));
         assert_eq!(
-            decode_command(&[1, CMD_DISCARD, 0]).err(),
+            decode_command(&[FORMAT, CMD_DISCARD, 0]).err(),
             Some(MK_ERR_INPUT)
         );
     }

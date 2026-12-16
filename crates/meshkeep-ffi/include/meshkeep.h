@@ -55,12 +55,14 @@ typedef struct mk_core mk_core;
 #define MK_ERR_ARG -2
 
 /*
- The caller's buffer is too small; the item stays queued.
+ The caller's buffer is too small; the item stays queued and `*len` is
+ set to the size needed.
  */
 #define MK_ERR_BUFFER -3
 
 /*
- Call out of order, such as `mk_rx` before `mk_start`.
+ Call out of order, such as `mk_rx` before `mk_start`, or a call made from
+ inside a platform callback.
  */
 #define MK_ERR_STATE -4
 
@@ -115,7 +117,8 @@ typedef struct mk_core mk_core;
 #define MK_RX_IGNORED 0
 
 /*
- `mk_rx` result: a role took the packet.
+ `mk_rx` result: a role took the packet: a channel packet of the member's
+ or a depot's channel, or a link packet that made a machine act.
  */
 #define MK_RX_TAKEN 1
 
@@ -151,7 +154,10 @@ typedef struct mk_core mk_core;
 #define MK_CAP_DEPOT 4
 
 /*
- Highest command and event encoding this library reads and writes.
+ The format byte of the hand-written command and event encoding. It is
+ outside the range 1 to 0x7f that the core's future `postcard` encodings
+ will use as format versions, so the two cannot be confused. Any other
+ first byte is refused with `MK_ERR_VERSION`.
 
  Commands and events are `format (1) || kind (1) || fields`, integers
  little-endian. A message id is 18 bytes: sender prefix (4), sender epoch
@@ -167,7 +173,7 @@ typedef struct mk_core mk_core;
  `depot (4), unix (4)`; depot state `channel hash (1), state (1)` (0 running,
  1 full, 2 stuck). Readers skip kinds they do not know.
  */
-#define MK_FORMAT 1
+#define MK_FORMAT 129
 
 /*
  Command kind: send a text.
@@ -257,7 +263,11 @@ typedef struct mk_core mk_core;
 
 /*
  The depot log as a block device (depot-store.md). Until the flash store
- lands only the geometry is read; the log lives in RAM.
+ lands (spec #70) only the geometry is read and the callbacks are never
+ called: the log lives in RAM, so the geometry must describe a RAM-sized
+ log, and the log is further clamped to a quarter of `heap_budget` (when
+ that is not 0), after which the depot reports full and evicts. Packets
+ are lost at every reboot.
  */
 typedef struct {
   void *ctx;
@@ -293,17 +303,18 @@ typedef struct {
   void *(*alloc)(void*, size_t, size_t);
   void (*free)(void*, void*, size_t, size_t);
   /*
-   Bytes the core may hold at once; 0 for no limit.
+   Bytes the core may hold at once; 0 for no limit. An allocation past it
+   fails, which panics and so calls the `panic` hook.
    */
   size_t heap_budget;
   /*
    Level 1 error to 4 debug; one plain-ASCII line, no newline.
    */
-  void (*log)(void*, uint8_t, const uint8_t*, size_t);
+  void (*log)(void*, uint8_t, const char*, size_t);
   /*
-   Must not return.
+   Required. Logs the message and resets or aborts; must not return.
    */
-  void (*panic)(void*, const uint8_t*, size_t);
+  void (*panic)(void*, const char*, size_t);
   /*
    NULL without a depot role.
    */
@@ -388,12 +399,16 @@ uint32_t mk_abi_version(void);
 /*
  Creates the one node. Pass `MK_ABI_MAJOR` and `MK_ABI_MINOR` from the
  header; a different major, or minor while the major is 0, is `MK_ERR_ABI`.
- Calling it again replaces the node.
+ Calling it again replaces the node. `random`, `alloc`, `free` and `panic`
+ are required.
  */
 int32_t mk_init(uint32_t abi_major, uint32_t abi_minor, const mk_platform *platform, mk_core **out);
 
 /*
- Gives back one stored record, before `mk_start`.
+ Gives back one stored record, before `mk_start`. Records may come before
+ or after `mk_configure`; they wait for the invite or depot channel they
+ belong to. A record of a newer format returns `MK_ERR_VERSION`: keep it;
+ `mk_start` then refuses with `MK_ERR_VERSION` for the whole node.
  */
 int32_t mk_restore(mk_core *c, const uint8_t *key, const uint8_t *value, size_t len);
 
@@ -437,7 +452,8 @@ uint64_t mk_next_deadline(const mk_core *c);
 /*
  Takes the next output. Returns 1 and fills the item, 0 if none is
  waiting, or an error. `key` is untouched for events. After a persist
- nothing more comes until `mk_persist_done`.
+ nothing more comes until `mk_persist_done`. On `MK_ERR_BUFFER` the item
+ stays queued and `*len` is the size it needs.
  */
 int32_t mk_poll_output(mk_core *c,
                        uint8_t *kind,
@@ -453,7 +469,8 @@ int32_t mk_persist_done(mk_core *c, mk_now n, bool ok);
 
 /*
  Takes the next packet to transmit, in transmit order. Returns 1 and
- fills it, 0 if none is due, or an error. `tx_class` is `MK_TX_*`.
+ fills it, 0 if none is due, or an error. `tx_class` is `MK_TX_*`. On
+ `MK_ERR_BUFFER` the packet stays queued and `*len` is its size.
  */
 int32_t mk_poll_tx(mk_core *c, mk_now n, uint8_t *buf, size_t cap, size_t *len, uint8_t *tx_class);
 

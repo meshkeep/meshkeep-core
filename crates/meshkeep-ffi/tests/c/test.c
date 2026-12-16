@@ -45,14 +45,14 @@ static void on_free(void *ctx, void *ptr, size_t size, size_t align) {
     free(ptr);
 }
 
-static void on_log(void *ctx, uint8_t level, const uint8_t *msg, size_t len) {
+static void on_log(void *ctx, uint8_t level, const char *msg, size_t len) {
     (void)ctx;
-    fprintf(stderr, "log %u: %.*s\n", level, (int)len, (const char *)msg);
+    fprintf(stderr, "log %u: %.*s\n", level, (int)len, msg);
 }
 
-static void on_panic(void *ctx, const uint8_t *msg, size_t len) {
+static void on_panic(void *ctx, const char *msg, size_t len) {
     (void)ctx;
-    fprintf(stderr, "panic: %.*s\n", (int)len, (const char *)msg);
+    fprintf(stderr, "panic: %.*s\n", (int)len, msg);
     abort();
 }
 
@@ -162,6 +162,16 @@ static void test_depot(void) {
     /* A buffer that is too small leaves a waiting packet queued. */
     int32_t r = mk_poll_tx(c, at(now), buf, 1, &len, &cls);
     CHECK(r == MK_ERR_BUFFER || r == 0);
+    if (r == MK_ERR_BUFFER) {
+        CHECK(len > 1 && len <= MK_TX_MAX); /* the size needed */
+        CHECK(mk_poll_tx(c, at(now), buf, len, &len, &cls) == 1);
+    }
+
+    /* A packet of another channel is not taken. */
+    uint8_t foreign[sizeof FIX_SEALED_GRP_DATA];
+    memcpy(foreign, FIX_SEALED_GRP_DATA, sizeof foreign);
+    foreign[3] ^= 0xff; /* the channel hash byte follows the one path hash */
+    CHECK(mk_rx(c, at(now), foreign, sizeof foreign, 0, 0) == MK_RX_IGNORED);
 }
 
 /* A companion: submit a text and take the flood to transmit. */
