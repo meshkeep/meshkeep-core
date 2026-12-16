@@ -20,6 +20,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - run: cargo clippy -p meshkeep-core --no-default-features --features alloc --all-targets -- -D warnings
+      - run: cargo test -p meshkeep-core --no-default-features --features alloc
       - name: Cache RFC 6330
         uses: actions/cache@v4
         with:
