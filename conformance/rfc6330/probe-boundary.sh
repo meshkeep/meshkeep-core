@@ -30,6 +30,15 @@ probe() { # probe <name> <expected text>: edit already applied in $tmp/<name>
     fi
 }
 
+pass_probe() { # pass_probe <name>: edit applied; the check must still pass
+    relock "$1"
+    if out=$("$tmp/$1/conformance/rfc6330/check-boundary.sh" 2>&1); then
+        echo "ok probe $1 (passes)"
+    else
+        echo "PROBE FAIL $1: check failed but should pass:"; echo "$out"; fail=1
+    fi
+}
+
 # Baseline: the real tree passes.
 if "$root/conformance/rfc6330/check-boundary.sh" >/dev/null; then
     echo "ok baseline"
@@ -56,10 +65,10 @@ printf '\n[workspace.dependencies]\nfec = { package = "raptorq", version = "=2.0
 sed -i 's/^\[dependencies\]$/[dependencies]\nfec.workspace = true/' "$tmp/workspace-deps/$HOST"
 probe workspace-deps "meshkeep-host"
 
-# 4. Same, as a dev-dependency.
+# 4. Same, as a renamed dev-dependency.
 fresh dev-dep
-printf '\n[dev-dependencies]\nraptorq = "=2.0.2"\n' >>"$tmp/dev-dep/crates/meshkeep-companion/Cargo.toml"
-probe dev-dep "meshkeep-companion"
+sed -i 's/^\[dev-dependencies\]$/[dev-dependencies]\nfec = { package = "\\u0072aptorq", version = "=2.0.2" }/' "$tmp/dev-dep/crates/meshkeep-companion/Cargo.toml"
+probe dev-dep "meshkeep-companion declares raptorq"
 
 # 5. The suite crate pulls raptorq in under a rename.
 fresh suite-rename
@@ -70,6 +79,31 @@ probe suite-rename "meshkeep-rfc6330-conformance"
 fresh loose-pin
 sed -i 's/^raptorq = { version = "=2.0.2"/raptorq = { version = "2"/' "$tmp/loose-pin/$CORE"
 probe loose-pin "want =2.0.2"
+
+# 7. A real crate reference in source outside fec.
+fresh use-raptorq
+printf '\nuse raptorq::Encoder as _;\n' >>"$tmp/use-raptorq/crates/meshkeep-host/src/lib.rs"
+probe use-raptorq "names raptorq outside"
+
+# 8. An identifier that merely contains the word must not trip the check.
+fresh ident-raptorq
+printf '\n#[allow(dead_code)]\nfn without_raptorq_ok() {}\n' >>"$tmp/ident-raptorq/crates/meshkeep-host/src/lib.rs"
+pass_probe ident-raptorq
+
+# 9. Source replacement: the registry crate swapped for a vendored copy.
+fresh vendored-source
+(cd "$tmp/vendored-source" && cargo vendor --offline --versioned-dirs vendor >cfg.txt 2>/dev/null &&
+    mkdir .cargo && cp cfg.txt .cargo/config.toml)
+probe vendored-source "registry cache"
+
+# 10. A vendored copy under another name, as a path dependency.
+fresh renamed-copy
+src=$(ls -d "$HOME"/.cargo/registry/src/*/raptorq-2.0.2 | head -n 1)
+mkdir "$tmp/renamed-copy/third_party"
+cp -r "$src" "$tmp/renamed-copy/third_party/fecq"
+sed -i 's/^name = "raptorq"/name = "fecq"/' "$tmp/renamed-copy/third_party/fecq/Cargo.toml"
+sed -i 's/^\[dependencies\]$/[dependencies]\nfecq = { path = "..\/..\/third_party\/fecq" }/' "$tmp/renamed-copy/$HOST"
+probe renamed-copy "local package outside crates/"
 
 [ "$fail" = 0 ] && echo "ok: all boundary probes"
 exit "$fail"

@@ -18,8 +18,23 @@ OWNER = "meshkeep-core"
 
 meta = json.load(sys.stdin)
 label = sys.argv[1] if len(sys.argv) > 1 else "workspace"
+repo = sys.argv[2].rstrip("/") if len(sys.argv) > 2 else None
 pk = {p["id"]: p for p in meta["packages"]}
 problems = []
+
+# Every package must be a registry package whose sources sit in the cargo
+# registry cache (so source replacement and vendor directories cannot appear),
+# or one of this repo's own: crates/ and the suite crate. Cargo makes any path
+# dependency under the workspace root a member, so membership proves nothing:
+# a vendored copy under another name is caught by its location.
+for i, p in sorted(pk.items()):
+    mp = p["manifest_path"]
+    if p["source"] is None:
+        own = repo is not None and (mp.startswith(repo + "/crates/") or mp == repo + "/conformance/rfc6330/Cargo.toml")
+        if not own:
+            problems.append(f"{label}: {p['name']} is a local package outside crates/ ({mp})")
+    elif p["source"] != CRATES_IO or "/registry/src/" not in mp:
+        problems.append(f"{label}: {p['name']} {p['version']} is not from the crates.io registry cache ({p['source']}, {mp})")
 
 rq_ids = {i for i, p in pk.items() if p["name"] == "raptorq"}
 for i in sorted(rq_ids):
