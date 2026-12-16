@@ -1055,7 +1055,7 @@ fn region_of(invite: &Invite) -> Option<[u8; 16]> {
     }
 }
 
-const CLIENT_USAGE: &str = "usage: mkhost client [--state DIR] (--tcp HOST:PORT | --serial PATH) COMMAND\n\
+const CLIENT_USAGE: &str = "usage: mkhost client [--state DIR] (--tcp HOST:PORT | --port PATH) COMMAND\n\
 commands: join INVITE | send TEXT [--wait SECS] | watch | status | history\n\
 status and history need no radio";
 
@@ -1081,7 +1081,11 @@ fn parse(args: Vec<String>) -> std::result::Result<(StateDir, Option<Link>, Cmd)
         match a.as_str() {
             "--state" => state = it.next(),
             "--tcp" => link = it.next().map(Link::Tcp),
-            "--serial" => link = it.next().map(Link::Serial),
+            "--port" => link = it.next().map(Link::Serial),
+            "--serial" => {
+                eprintln!("mkhost: --serial is deprecated, use --port");
+                link = it.next().map(Link::Serial);
+            }
             _ => rest.push(a),
         }
     }

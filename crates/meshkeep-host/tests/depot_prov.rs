@@ -209,6 +209,8 @@ struct State {
     script: VecDeque<Fault>,
     /// Every payload the host wrote.
     log: Vec<Vec<u8>>,
+    /// The depot reboots as soon as it has answered a wipe.
+    reboot_on_wipe: bool,
 }
 
 #[derive(Clone)]
@@ -232,6 +234,7 @@ impl Pipe {
             out: VecDeque::new(),
             script: VecDeque::new(),
             log: Vec::new(),
+            reboot_on_wipe: true,
         })))
     }
 
@@ -313,7 +316,9 @@ impl State {
         while let Some(r) = self.server.poll() {
             if r.wipe {
                 self.node.held.clear();
-                self.server = started();
+                if self.reboot_on_wipe {
+                    self.server = started();
+                }
             }
             let mut frame = r.frame;
             match self.script.pop_front().unwrap_or(Fault::Pass) {
@@ -466,7 +471,10 @@ async fn claim_add_list_readd_remove_settings_reset() {
 
         // Add: a depot ID from the RNG, the invite reissued one version up with it pinned.
         let d = first_draw();
-        let lines = s.add(&pw(), &inv0.to_text(), &[], &mut rng).await.unwrap();
+        let lines = s
+            .add(&pw(), &inv0.to_text(), &[], false, &mut rng)
+            .await
+            .unwrap();
         all_ascii(&lines);
         assert_eq!(lines.len(), 2);
         let epoch = pipe.held()[0].1;
@@ -500,7 +508,7 @@ async fn claim_add_list_readd_remove_settings_reset() {
         // replaced, and there is no new invite because the depot is already pinned.
         let paths = [path(2, 0xA1), path(32, 0xB2)];
         let lines = s
-            .add(&pw(), &inv1.to_text(), &paths, &mut rng)
+            .add(&pw(), &inv1.to_text(), &paths, false, &mut rng)
             .await
             .unwrap();
         assert_eq!(
@@ -535,7 +543,7 @@ async fn claim_add_list_readd_remove_settings_reset() {
         );
         assert_eq!(
             s.remove(&pw(), d).await.unwrap(),
-            [format!("depot {} removed", hex(&d))]
+            [format!("depot {} not held", hex(&d))]
         );
         assert_eq!(pipe.held(), []);
         s.end().await.unwrap();
@@ -548,7 +556,9 @@ async fn claim_add_list_readd_remove_settings_reset() {
             0x01,
             "HELLO last"
         );
-        s.add(&pw(), &inv0.to_text(), &[], &mut rng).await.unwrap();
+        s.add(&pw(), &inv0.to_text(), &[], false, &mut rng)
+            .await
+            .unwrap();
         assert!(pipe.configure_frames() > configure_before);
 
         // Reset: no password, the depot is blank again and claimable.
@@ -677,6 +687,7 @@ async fn a_lost_reply_is_resent_with_no_double_effect() {
                     &pw(),
                     &invite([9; 16], 1, &[]).to_text(),
                     &long_paths(),
+                    false,
                     &mut rng,
                 )
                 .await
@@ -749,8 +760,33 @@ async fn an_unpinned_depot_id_left_by_an_earlier_attempt_is_reused() {
     }
     let mut s = connect(&pipe, &clock).await;
     let mut rng = Xorshift(SEED);
+    // The held channel has an area path: without paths the add is refused and nothing is sent.
+    let before = pipe.configure_frames();
+    let e = s
+        .add(
+            &pw(),
+            &invite([7; 16], 1, &[]).to_text(),
+            &[],
+            false,
+            &mut rng,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("--clear-paths") && e.contains("1 area paths"),
+        "{e}"
+    );
+    assert_eq!(pipe.configure_frames(), before);
+    assert_eq!(pipe.held(), [(d1, 0x1004, 1)]);
     let lines = s
-        .add(&pw(), &invite([7; 16], 1, &[]).to_text(), &[], &mut rng)
+        .add(
+            &pw(),
+            &invite([7; 16], 1, &[]).to_text(),
+            &[],
+            true,
+            &mut rng,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -798,7 +834,13 @@ async fn a_depot_id_held_for_another_channel_with_the_same_hash_draws_a_new_one(
     let mut s = connect(&pipe, &clock).await;
     let mut rng = Xorshift(SEED);
     let lines = s
-        .add(&pw(), &invite([7; 16], 1, &[]).to_text(), &[], &mut rng)
+        .add(
+            &pw(),
+            &invite([7; 16], 1, &[]).to_text(),
+            &[],
+            false,
+            &mut rng,
+        )
         .await
         .unwrap();
     let d = first_draw();
@@ -827,7 +869,13 @@ async fn add_refuses_when_the_invite_has_eight_depots_and_the_depot_is_full() {
 
     let eight: Vec<[u8; 4]> = (1..=8u8).map(|i| [i; 4]).collect();
     let e = s
-        .add(&pw(), &invite([3; 16], 1, &eight).to_text(), &[], &mut rng)
+        .add(
+            &pw(),
+            &invite([3; 16], 1, &eight).to_text(),
+            &[],
+            false,
+            &mut rng,
+        )
         .await
         .unwrap_err();
     assert!(e.to_string().contains("8 depots"), "{e}");
@@ -848,7 +896,13 @@ async fn add_refuses_when_the_invite_has_eight_depots_and_the_depot_is_full() {
             .push(Held { rec, epoch: 1 });
     }
     let e = s
-        .add(&pw(), &invite([0x77; 16], 1, &[]).to_text(), &[], &mut rng)
+        .add(
+            &pw(),
+            &invite([0x77; 16], 1, &[]).to_text(),
+            &[],
+            false,
+            &mut rng,
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -890,4 +944,16 @@ fn argument_errors_come_before_the_port_is_opened() {
     assert!(usage(&["remove", "--port", "/dev/null", "--depot-id", "zz"]).contains("8 hex"));
     assert!(usage(&["add", "--port", "/dev/null"]).contains("--invite"));
     assert!(usage(&["settings", "--port", "/dev/null", "--espnow", "maybe"]).contains("on or off"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_reset_answer_still_reports_the_wipe() {
+    let pipe = Pipe::new(Kind::Companion);
+    let clock = TickClock::default();
+    let mut s = connect(&pipe, &clock).await;
+    s.claim(&pw()).await.unwrap();
+    // The OK is lost; the resend meets a depot that is wiping and answers LOCKED.
+    pipe.0.lock().unwrap().reboot_on_wipe = false;
+    pipe.script(&[Fault::Drop]);
+    assert_eq!(s.reset().await.unwrap(), ["depot wiped, rebooting"]);
 }

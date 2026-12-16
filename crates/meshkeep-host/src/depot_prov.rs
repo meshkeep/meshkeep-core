@@ -16,11 +16,12 @@ use meshkeep_core::proto::client::{
     device_query_frame, op_name, serial_frame, status_name,
 };
 use meshkeep_core::proto::{
-    CMD_DEVICE_QUERY, DENIED, F_MAX, NOT_ALLOWED, OK, PASSWORD_MAX, PASSWORD_MIN,
+    CMD_DEVICE_QUERY, DENIED, F_MAX, LOCKED, NOT_ALLOWED, OK, PASSWORD_MAX, PASSWORD_MIN,
 };
 use meshkeep_core::{DepotId, Invite, channel_hash};
 use rand_core::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::depot_cmd::{CmdError, OsRng, flag_values, hex, one_flag, unhex};
 
@@ -30,6 +31,9 @@ const EVENT_VERSION: u8 = 0x81;
 const DRAW_TRIES: u32 = 64;
 /// The serial speed of a radio's UART (USB CDC ignores it).
 const SERIAL_BAUD: u32 = 115_200;
+
+/// Printed once when an invite, which holds the channel secret, is given on the command line.
+pub const INVITE_ARGV_WARNING: &str = "mkhost: --invite exposes the channel secret to other users and shell history: prefer --invite-file";
 
 fn err(s: impl Into<String>) -> CmdError {
     CmdError::Config(s.into())
@@ -72,8 +76,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Port<S, C> {
     }
 
     async fn write_payload(&mut self, payload: &[u8]) -> Result<(), CmdError> {
-        self.io.write_all(&serial_frame(payload)).await?;
+        // The frame may hold a password or keys: wipe the serial copy once it is out.
+        let mut wire = Zeroizing::new(serial_frame(payload));
+        self.io.write_all(&wire).await?;
         self.io.flush().await?;
+        wire.zeroize();
         Ok(())
     }
 
@@ -119,6 +126,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Port<S, C> {
         loop {
             match step {
                 Step::Send(f) => {
+                    let f = Zeroizing::new(f);
                     self.write_payload(&f).await?;
                     step = self.wait(&mut ex).await?;
                 }
@@ -188,7 +196,7 @@ fn refused(op: u8, status: u8) -> CmdError {
     let note = match status {
         DENIED => " (wrong password, or guessing is held off for 60 s)",
         NOT_ALLOWED => " (not allowed on this link)",
-        7 => " (locked)",
+        LOCKED => " (locked)",
         STATUS_ERR_FULL => " (the depot holds the most channels it can)",
         _ => "",
     };
@@ -214,6 +222,15 @@ fn parse_err(op: u8) -> CmdError {
 /// A depot ID as 8 hex digits.
 pub fn depot_hex(d: [u8; 4]) -> String {
     hex(&d)
+}
+
+/// Checks an invite and area paths without touching the depot.
+pub fn check_add(invite_text: &str, area_paths: &[Vec<u8>]) -> Result<Invite, CmdError> {
+    let invite = Invite::from_text(invite_text).map_err(|_| err("invite is not valid"))?;
+    let refs: Vec<&[u8]> = area_paths.iter().map(Vec::as_slice).collect();
+    depot_record(&invite.secret, DepotId([0; 4]), &refs)
+        .map_err(|_| err("area paths are not valid: up to 8, each path_len then its bytes"))?;
+    Ok(invite)
 }
 
 /// One provisioning visit to a depot.
@@ -368,18 +385,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Session<S, C> {
         pw: &Password,
         invite_text: &str,
         area_paths: &[Vec<u8>],
+        clear_paths: bool,
         rng: &mut impl RngCore,
     ) -> Result<Vec<String>, CmdError> {
-        let invite = Invite::from_text(invite_text).map_err(|_| err("invite is not valid"))?;
+        let invite = check_add(invite_text, area_paths)?;
         let refs: Vec<&[u8]> = area_paths.iter().map(Vec::as_slice).collect();
         let hash = channel_hash(&invite.secret);
         let pinned = |d: [u8; 4]| invite.depots.iter().any(|x| x.0 == d);
         let record_for = |d: [u8; 4]| {
             depot_record(&invite.secret, DepotId(d), &refs)
+                .map(Zeroizing::new)
                 .map_err(|_| err("area paths are not valid: up to 8, each path_len then its bytes"))
         };
-        // Check the paths before anything is sent.
-        record_for([0; 4])?;
+        // The depot reports only a digest of its area paths, so a record without paths would
+        // silently drop the ones it holds.
+        let guard = |c: &meshkeep_core::proto::ChannelRead| {
+            if c.path_count > 0 && area_paths.is_empty() && !clear_paths {
+                Err(err(format!(
+                    "depot holds {} area paths: give --area-path, or --clear-paths to drop them",
+                    c.path_count
+                )))
+            } else {
+                Ok(())
+            }
+        };
 
         self.unlock(pw).await?;
         let held = self.channels().await?;
@@ -388,6 +417,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Session<S, C> {
         let mut sent = false;
         // The depot holds a depot ID the invite already pins: this channel again.
         if let Some(c) = held.iter().find(|c| c.hash == hash && pinned(c.depot_id)) {
+            guard(c)?;
             chosen = Some(c.depot_id);
         }
         // Left by an earlier attempt that never reached the invite, or another channel that
@@ -397,6 +427,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Session<S, C> {
                 .iter()
                 .filter(|c| c.hash == hash && !pinned(c.depot_id))
             {
+                guard(c)?;
                 let r = self
                     .port
                     .run(
@@ -475,11 +506,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Session<S, C> {
 
     pub async fn remove(&mut self, pw: &Password, d: [u8; 4]) -> Result<Vec<String>, CmdError> {
         self.unlock(pw).await?;
+        let was_held = self.channels().await?.iter().any(|c| c.depot_id == d);
         ok(self
             .port
             .run(self.client.configure_depot_remove(DepotId(d)))
             .await?)?;
-        Ok(vec![format!("depot {} removed", depot_hex(d))])
+        Ok(vec![if was_held {
+            format!("depot {} removed", depot_hex(d))
+        } else {
+            format!("depot {} not held", depot_hex(d))
+        }])
     }
 
     pub async fn settings(
@@ -515,7 +551,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Session<S, C> {
     /// Wipes every channel, the password and the store. USB only; the depot reboots, so there is
     /// no closing `HELLO`.
     pub async fn reset(&mut self) -> Result<Vec<String>, CmdError> {
-        ok(self.port.run(self.client.depot_reset()).await?)?;
+        let r = self.port.run(self.client.depot_reset()).await?;
+        // A resend after a lost OK meets a depot that is already wiping: it answers LOCKED to
+        // everything until it reboots.
+        if r.status != OK && r.status != LOCKED {
+            return Err(refused(r.op, r.status));
+        }
         Ok(vec!["depot wiped, rebooting".into()])
     }
 }
@@ -597,11 +638,14 @@ fn read_line_hidden(prompt: &str, tty: bool) -> Result<Password, CmdError> {
         eprint!("{prompt}");
         let _ = io::stderr().flush();
         if saved.is_some() {
+            // No echo, and no signal on Ctrl-C: it arrives as a byte, so the terminal can be
+            // put back before exiting.
             stty("-echo");
+            stty("-isig");
         }
     }
-    let mut line = String::new();
-    let r = io::stdin().lock().read_line(&mut line);
+    let mut line: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(128));
+    let r = io::stdin().lock().read_until(b'\n', &mut line);
     if let Some(s) = saved {
         stty(&s);
     }
@@ -609,11 +653,13 @@ fn read_line_hidden(prompt: &str, tty: bool) -> Result<Password, CmdError> {
         eprintln!();
     }
     r?;
-    let mut b = std::mem::take(&mut line).into_bytes();
-    while matches!(b.last(), Some(b'\n' | b'\r')) {
-        b.pop();
+    if line.contains(&0x03) {
+        std::process::exit(130);
     }
-    Ok(Password::new(b))
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
+    Ok(Password::new(std::mem::take(&mut *line)))
 }
 
 fn parse_depot_hex(s: &str) -> Result<[u8; 4], CmdError> {
@@ -652,7 +698,7 @@ pub async fn cmd_depot_prov(args: &[String]) -> Result<(), CmdError> {
                 "--invite-file",
                 "--area-path",
             ],
-            &[],
+            &["--clear-paths"],
             Need::Existing,
         ),
         "remove" => (
@@ -687,7 +733,10 @@ pub async fn cmd_depot_prov(args: &[String]) -> Result<(), CmdError> {
                     opt_flag(rest, "--invite")?,
                     opt_flag(rest, "--invite-file")?,
                 ) {
-                    (Some(t), None) => t,
+                    (Some(t), None) => {
+                        eprintln!("{INVITE_ARGV_WARNING}");
+                        t
+                    }
                     (None, Some(f)) => std::fs::read_to_string(f)?,
                     _ => {
                         return Err(CmdError::Usage(
@@ -701,6 +750,7 @@ pub async fn cmd_depot_prov(args: &[String]) -> Result<(), CmdError> {
                     CmdError::Usage("--area-path is hex: path_len then the path".into())
                 })?);
             }
+            check_add(invite.as_deref().unwrap_or_default(), &areas)?;
         }
         "remove" => depot_id = Some(parse_depot_hex(&one_flag(rest, "--depot-id")?)?),
         "settings" => {
@@ -745,6 +795,7 @@ pub async fn cmd_depot_prov(args: &[String]) -> Result<(), CmdError> {
                 pw(),
                 invite.as_deref().unwrap_or_default(),
                 &areas,
+                rest.iter().any(|a| a == "--clear-paths"),
                 &mut rng,
             )
             .await

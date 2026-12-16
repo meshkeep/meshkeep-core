@@ -56,7 +56,7 @@ sudo install -m 0600 -o meshkeep-depot -g meshkeep-depot depot.toml /etc/meshkee
 sudo install -m 0644 mkhost-depot.service /etc/systemd/system/
 ```
 
-Edit `--radio` in the unit to the companion's stable path (`ls /dev/serial/by-id/`), then:
+Edit `--port` in the unit to the companion's stable path (`ls /dev/serial/by-id/`), then:
 
 ```
 sudo systemctl daemon-reload

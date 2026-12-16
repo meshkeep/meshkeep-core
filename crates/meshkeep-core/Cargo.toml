@@ -20,6 +20,7 @@ hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 hkdf = { version = "0.12", default-features = false }
 subtle = { version = "2", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 heapless = { version = "0.8", default-features = false }
 rand_core = { version = "0.6", default-features = false }
 # Published crate only: no [patch], fork or git source (ADR 0028; checked by CI).

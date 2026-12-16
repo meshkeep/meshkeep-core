@@ -51,7 +51,8 @@ pub const SERIAL_TO_RADIO: u8 = b'<';
 /// Marker of a frame from the radio.
 pub const SERIAL_FROM_RADIO: u8 = b'>';
 
-/// `<`, the length (2, little-endian) and the payload.
+/// `<`, the length (2, little-endian) and the payload. The copy holds whatever the payload
+/// does: wipe it once written.
 pub fn serial_frame(payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(payload.len() + 3);
     v.push(SERIAL_TO_RADIO);
@@ -284,7 +285,8 @@ pub fn op_name(op: u8) -> &'static str {
 /// What an exchange asks the host to do next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Write this frame and wait [`REPLY_TIMEOUT_MS`] for the next one.
+    /// Write this frame and wait [`REPLY_TIMEOUT_MS`] for the next one. It may hold a password or
+    /// keys: wipe it once written.
     Send(Vec<u8>),
     /// The frame was not for this exchange: keep waiting.
     Wait,
@@ -327,9 +329,7 @@ impl Drop for Exchange {
 }
 
 fn wipe(b: &mut [u8]) {
-    b.fill(0);
-    // So the stores are not removed as dead.
-    core::hint::black_box(&*b);
+    zeroize::Zeroize::zeroize(b);
 }
 
 fn single(op: u8, tag: u8, body: &[u8]) -> Vec<u8> {
@@ -356,6 +356,9 @@ fn parts(op: u8, tag: u8, data: &[u8], f: usize) -> Vec<Vec<u8>> {
 
 impl Exchange {
     fn build(&mut self) {
+        for f in &mut self.frames {
+            wipe(f);
+        }
         self.frames = if self.chunked {
             parts(self.op, self.tag, &self.data, self.f)
         } else {
