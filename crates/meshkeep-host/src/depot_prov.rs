@@ -619,10 +619,10 @@ pub fn read_password(file: Option<&str>, confirm: bool) -> Result<Password, CmdE
     Ok(first)
 }
 
-fn stty(arg: &str) -> Option<String> {
+fn stty(args: &[&str]) -> Option<String> {
     use std::process::{Command, Stdio};
     let out = Command::new("stty")
-        .arg(arg)
+        .args(args)
         .stdin(Stdio::inherit())
         .stderr(Stdio::null())
         .output()
@@ -633,30 +633,62 @@ fn stty(arg: &str) -> Option<String> {
 }
 
 fn read_line_hidden(prompt: &str, tty: bool) -> Result<Password, CmdError> {
-    let saved = if tty { stty("-g") } else { None };
+    use std::io::Read;
+    let saved = if tty { stty(&["-g"]) } else { None };
     if tty {
         eprint!("{prompt}");
         let _ = io::stderr().flush();
-        if saved.is_some() {
-            // No echo, and no signal on Ctrl-C: it arrives as a byte, so the terminal can be
-            // put back before exiting.
-            stty("-echo");
-            stty("-isig");
-        }
+    }
+    // Raw-ish mode on a terminal: no echo, no line buffering, Ctrl-C as a byte, so it acts at
+    // once and the saved state can be put back before exiting.
+    let raw = saved.is_some();
+    if raw {
+        stty(&["-echo", "-icanon", "-isig", "min", "1"]);
     }
     let mut line: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(128));
-    let r = io::stdin().lock().read_until(b'\n', &mut line);
+    let mut interrupted = false;
+    let mut result = Ok(());
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    loop {
+        let mut b = [0u8; 1];
+        match input.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => match b[0] {
+                b'\n' | b'\r' => break,
+                0x03 if raw => {
+                    interrupted = true;
+                    break;
+                }
+                0x04 if raw => break,
+                0x08 | 0x7f if raw => {
+                    // Drop one character, which may be several UTF-8 bytes.
+                    while let Some(c) = line.pop() {
+                        if c & 0xC0 != 0x80 {
+                            break;
+                        }
+                    }
+                }
+                c => line.push(c),
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
     if let Some(s) = saved {
-        stty(&s);
+        stty(&[&s]);
     }
     if tty {
         eprintln!();
     }
-    r?;
-    if line.contains(&0x03) {
+    if interrupted {
         std::process::exit(130);
     }
-    while matches!(line.last(), Some(b'\n' | b'\r')) {
+    result?;
+    while matches!(line.last(), Some(b'\r')) {
         line.pop();
     }
     Ok(Password::new(std::mem::take(&mut *line)))
