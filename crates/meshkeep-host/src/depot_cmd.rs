@@ -699,6 +699,12 @@ impl Transport for Link {
             Link::Tcp(t) => t.recv().await,
         }
     }
+    fn resync_recovers_poison(&self) -> bool {
+        match self {
+            Link::Serial(t) => t.resync_recovers_poison(),
+            Link::Tcp(t) => t.resync_recovers_poison(),
+        }
+    }
     async fn resync(&mut self) -> io::Result<()> {
         match self {
             Link::Serial(t) => t.resync().await,

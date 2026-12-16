@@ -20,4 +20,4 @@ pub use client::{ChannelInfo, Clock, Companion, DeviceInfo, Event, NoClock, Self
 pub use error::{Error, Result};
 pub use fake::{FakeClock, FakeRadio, SendStall};
 pub use frame::{FRAME_FROM_RADIO, FRAME_TO_RADIO, MAX_FRAME_SIZE, MAX_RAW_PACKET, encode_frame};
-pub use transport::{StreamTransport, Transport, serial, tcp};
+pub use transport::{RESYNC_PAD, StreamTransport, Transport, serial, tcp};

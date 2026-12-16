@@ -526,3 +526,229 @@ fn set_radio_params_keeps_current_repeat() {
         assert_eq!(sent[2].len(), 12);
     });
 }
+
+/// The firmware's serial frame parser (ArduinoSerialInterface.cpp:44-70, a2921870), written by
+/// hand. Collects every frame it would hand to the command handler.
+#[derive(Default)]
+struct FirmwareParser {
+    state: u8, // 0 idle, 1 header found, 2 length low found, 3 in payload
+    len: usize,
+    buf: Vec<u8>,
+    executed: Vec<Vec<u8>>,
+}
+
+impl FirmwareParser {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &c in bytes {
+            match self.state {
+                0 => {
+                    if c == b'<' {
+                        self.state = 1;
+                    }
+                }
+                1 => {
+                    self.len = c as usize;
+                    self.state = 2;
+                }
+                2 => {
+                    self.len |= (c as usize) << 8;
+                    self.buf.clear();
+                    self.state = if self.len > 0 { 3 } else { 0 };
+                }
+                _ => {
+                    self.buf.push(c);
+                    if self.buf.len() >= self.len {
+                        self.executed.push(std::mem::take(&mut self.buf));
+                        self.state = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resync_pad_bytes() {
+    assert_eq!(RESYNC_PAD.len(), 179);
+    assert!(RESYNC_PAD.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn resync_pad_leaves_the_parser_idle() {
+    let clean = encode_frame(FRAME_TO_RADIO, &[22, 3]);
+    for payload_len in [1usize, 8, 100, 176] {
+        let payload: Vec<u8> = std::iter::once(65u8)
+            .chain((1..payload_len).map(|i| i as u8))
+            .collect();
+        let wire = encode_frame(FRAME_TO_RADIO, &payload);
+        for cut in 0..wire.len() {
+            let mut fw = FirmwareParser::default();
+            fw.feed(&wire[..cut]);
+            fw.feed(&RESYNC_PAD);
+            assert_eq!(fw.state, 0, "len {payload_len} cut {cut}: parser not idle");
+            // Cut before the payload: only command code 0 can run, which the firmware refuses.
+            if cut <= 3 {
+                for e in &fw.executed {
+                    assert_eq!(e[0], 0, "len {payload_len} cut {cut}");
+                }
+            }
+            fw.executed.clear();
+            fw.feed(&clean);
+            assert_eq!(
+                fw.executed,
+                vec![vec![22, 3]],
+                "len {payload_len} cut {cut}"
+            );
+        }
+    }
+}
+
+/// A transport that accepts a fixed number of bytes, then refuses to complete a write.
+struct LimitedWriter {
+    sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    room: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tokio::io::AsyncWrite for LimitedWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let room = self.room.load(SeqCst);
+        if room == 0 {
+            return std::task::Poll::Pending;
+        }
+        let n = buf.len().min(room);
+        self.room.store(room - n, SeqCst);
+        self.sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncRead for LimitedWriter {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[test]
+fn cancelled_send_is_completed_by_resync() {
+    run(async {
+        // CMD_SET_DEVICE_TIME 0x01020304: [6, 4, 3, 2, 1]
+        let payload = [6u8, 4, 3, 2, 1];
+        let wire = encode_frame(FRAME_TO_RADIO, &payload);
+        for cut in 1..wire.len() {
+            let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let room = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(cut));
+            let mut t = StreamTransport::new_serial(LimitedWriter {
+                sink: sink.clone(),
+                room: room.clone(),
+            });
+            assert!(cancel_after_first_wait!(t.send(&payload)).is_none());
+            // The pending write is dropped; give the port room for the resync.
+            room.store(1000, std::sync::atomic::Ordering::SeqCst);
+            t.resync().await.unwrap();
+            let got = sink.lock().unwrap().clone();
+            let mut fw = FirmwareParser::default();
+            fw.feed(&got);
+            assert_eq!(fw.executed, vec![payload.to_vec()], "cut {cut}");
+            assert_eq!(fw.state, 0, "cut {cut}");
+        }
+    });
+}
+
+#[test]
+fn serial_resync_writes_the_pad_and_tcp_writes_nothing() {
+    use tokio::io::AsyncReadExt;
+    run(async {
+        let (a, mut b) = tokio::io::duplex(1024);
+        let mut t = StreamTransport::new_serial(a);
+        t.resync().await.unwrap();
+        drop(t);
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, RESYNC_PAD.to_vec());
+
+        let (a, mut b) = tokio::io::duplex(1024);
+        let mut t = StreamTransport::new(a);
+        assert!(!t.resync_recovers_poison());
+        t.resync().await.unwrap();
+        drop(t);
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty());
+    });
+}
+
+#[test]
+fn tcp_resync_does_not_clear_poison() {
+    run(async {
+        let mut radio = FakeRadio::new();
+        radio.tcp_like(true);
+        radio.stall_send(SendStall::AtFlush);
+        let mut c = Companion::new(radio);
+        assert!(cancel_after_first_wait!(c.get_time()).is_none());
+        assert!(c.is_poisoned());
+        assert!(matches!(c.resync(50).await, Err(Error::Poisoned)));
+        assert!(c.is_poisoned());
+        assert_eq!(c.transport_mut().resyncs, 0);
+        // A fresh, unpoisoned TCP connection may still resync.
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new();
+        radio.tcp_like(true);
+        radio.stall_when_empty(true);
+        let mut fresh = Companion::with_clock(radio, clock.clone(), Some(100));
+        let (r, _) = tokio::join!(fresh.resync(50), async { clock.advance(50) });
+        r.unwrap();
+        assert_eq!(fresh.transport_mut().resyncs, 1);
+    });
+}
+
+#[test]
+fn unexpected_code_from_request_code_poisons() {
+    run(async {
+        // device_query expects code 13 and gets OK (0).
+        let mut c = Companion::new(FakeRadio::with_frames(&[&[0]]));
+        assert!(matches!(c.device_query(3).await, Err(Error::Unexpected(0))));
+        assert!(c.is_poisoned());
+        assert!(matches!(c.get_time().await, Err(Error::Poisoned)));
+        // A radio error reply still does not poison.
+        let mut c = Companion::new(FakeRadio::with_frames(&[&[1, 2]]));
+        assert!(matches!(c.device_query(3).await, Err(Error::Radio(2))));
+        assert!(!c.is_poisoned());
+    });
+}
+
+#[test]
+fn resync_drops_a_frame_that_never_started() {
+    run(async {
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let room = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut t = StreamTransport::new_serial(LimitedWriter {
+            sink: sink.clone(),
+            room: room.clone(),
+        });
+        assert!(cancel_after_first_wait!(t.send(&[6, 4, 3, 2, 1])).is_none());
+        room.store(1000, std::sync::atomic::Ordering::SeqCst);
+        t.resync().await.unwrap();
+        assert_eq!(*sink.lock().unwrap(), RESYNC_PAD.to_vec());
+    });
+}

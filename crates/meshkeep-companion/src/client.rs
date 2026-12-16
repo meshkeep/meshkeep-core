@@ -222,8 +222,12 @@ impl<T: Transport, C: Clock> Companion<T, C> {
     /// Re-establish framing on a fresh serial connection: pad out any partial frame the
     /// firmware may be holding, then discard everything received until the line has been
     /// quiet for `quiet_ms` on the clock (stale answers and pushes are dropped). Clears
-    /// the poisoned state. Not needed on TCP.
+    /// the poisoned state. On a transport that cannot recover (TCP) a poisoned connection
+    /// stays poisoned and this returns `Error::Poisoned`: open a fresh connection instead.
     pub async fn resync(&mut self, quiet_ms: u64) -> Result<()> {
+        if self.is_poisoned() && !self.t.resync_recovers_poison() {
+            return Err(Error::Poisoned);
+        }
         self.t.resync().await?;
         self.events.clear();
         self.in_flight = false;
@@ -337,6 +341,8 @@ impl<T: Transport, C: Clock> Companion<T, C> {
         if f[0] == want {
             Ok(f)
         } else {
+            // The answer may belong to another command; the stream is out of step.
+            self.poisoned = true;
             Err(Error::Unexpected(f[0]))
         }
     }

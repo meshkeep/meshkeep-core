@@ -30,6 +30,7 @@ pub struct FakeRadio {
     stall: bool,
     send_stall: SendStall,
     pub resyncs: usize,
+    tcp_like: bool,
 }
 
 impl FakeRadio {
@@ -46,6 +47,11 @@ impl FakeRadio {
     /// can cancel a call mid-command. Frames queued later are still delivered.
     pub fn stall_when_empty(&mut self, on: bool) {
         self.stall = on;
+    }
+
+    /// Behave like TCP: `resync` cannot recover a poisoned connection.
+    pub fn tcp_like(&mut self, on: bool) {
+        self.tcp_like = on;
     }
 
     /// Make `send` hang at the given point.
@@ -83,6 +89,10 @@ impl Transport for FakeRadio {
                 "fake radio script exhausted",
             )),
         }
+    }
+
+    fn resync_recovers_poison(&self) -> bool {
+        !self.tcp_like
     }
 
     async fn resync(&mut self) -> io::Result<()> {
