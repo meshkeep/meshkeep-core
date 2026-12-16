@@ -431,11 +431,21 @@ static int32_t dev_erase(void *ctx, uint32_t b) {
     return 0;
 }
 
+static int32_t dev_erase_noop(void *ctx, uint32_t b) {
+    (void)ctx;
+    return b < DEV_BLOCKS ? 0 : -1;
+}
+
 static int32_t dev_sync(void *ctx) {
     fake_dev *d = ctx;
     memcpy(d->dur, d->cur, sizeof d->cur);
     d->syncs++;
     return 0;
+}
+
+static int32_t dev_blank(void *ctx, uint32_t b, uint32_t off, uint32_t len) {
+    (void)ctx; (void)b; (void)off; (void)len;
+    return 1; /* a card or file: always */
 }
 
 static mk_storage_ops dev_ops(fake_dev *d) {
@@ -511,6 +521,28 @@ static void test_block_depot(void) {
     CHECK(after.held_packets == 1);
 }
 
+/* The same on a card: blank is a callback, erase does nothing. */
+static void test_block_depot_blank_callback(void) {
+    static fake_dev dev;
+    memset(dev.cur, 0x5a, sizeof dev.cur);
+    memset(dev.dur, 0x5a, sizeof dev.dur);
+    mk_storage_ops ops = dev_ops(&dev);
+    ops.blank = dev_blank;
+    ops.erase = dev_erase_noop;
+    mk_platform p = platform(&ops);
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_configure(c, at(0), MK_CFG_DEPOT_CHANNEL, FIX_DEPOT_PROVISIONING,
+                       sizeof FIX_DEPOT_PROVISIONING) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    drain(c, 0, NULL);
+    CHECK(mk_rx(c, at(1000), FIX_SEALED_GRP_DATA, sizeof FIX_SEALED_GRP_DATA, 20, -90) ==
+          MK_RX_TAKEN);
+    mk_depot_channel ch;
+    memset(&ch, 0, sizeof ch);
+    CHECK(mk_depot_channel_read(c, 0, &ch) == 1 && ch.held_packets == 1);
+}
+
 /* A device with some callbacks missing, or a RAM log that cannot fit a
  * quarter of the budget, is refused at init. */
 static void test_log_refused_at_init(void) {
@@ -539,6 +571,7 @@ int main(void) {
     test_member();
     test_proto();
     test_block_depot();
+    test_block_depot_blank_callback();
     test_log_refused_at_init();
     printf("ok\n");
     return 0;

@@ -327,13 +327,14 @@ typedef struct mk_core mk_core;
 /*
  The depot log as a block device (depot-store.md). With all four callbacks
  set the log lives on the device and uses none of `heap_budget` beyond its
- index: packets and epochs survive a reboot. `blank` is not a callback; a
- range counts as blank when it reads as 0xFF. With all four NULL only the
+ index: packets and epochs survive a reboot. `blank` is optional (see
+ below). With all four NULL only the
  geometry is read and the log lives in RAM (for hosts and tests): it is
  clamped to a quarter of `heap_budget` (when that is not 0), `mk_init`
  returns `MK_ERR_ARG` if that is below the smallest log (five 4 KB
  blocks), and packets are lost at every reboot. Some but not all callbacks
- set is `MK_ERR_ARG`. Callbacks return 0, or a negative value on failure.
+ set is `MK_ERR_ARG`, as is a device whose index cannot fit `heap_budget`.
+ Callbacks return 0, or a negative value on failure.
  */
 typedef struct {
   void *ctx;
@@ -347,6 +348,14 @@ typedef struct {
    Durable on return.
    */
   int32_t (*sync)(void*);
+  /*
+   Optional, added in ABI 0.4. Whether `len` bytes at `off` of `block`
+   can be programmed without an erase: 1 yes, 0 no, negative on failure.
+   NULL reads the range and takes all 0xFF as blank, which is right for
+   NOR flash. A file or card, where the answer is always 1 and `erase`
+   may be a no-op, must set it, or every start opens a new segment.
+   */
+  int32_t (*blank)(void*, uint32_t, uint32_t, uint32_t);
 } mk_storage_ops;
 
 /*

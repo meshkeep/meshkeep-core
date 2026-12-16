@@ -349,6 +349,7 @@ fn the_c_entry_points_drive_a_depot() {
         prog: None,
         erase: None,
         sync: None,
+        blank: None,
     };
     let platform = mk_platform {
         size: core::mem::size_of::<mk_platform>() as u32,
@@ -1027,6 +1028,7 @@ const OPS: mk_storage_ops = mk_storage_ops {
     prog: None,
     erase: None,
     sync: None,
+    blank: None,
 };
 
 #[test]
@@ -1260,6 +1262,8 @@ struct FakeDev {
     progs: u32,
     syncs: u32,
     fail_reads: bool,
+    /// A card: erase does nothing, a program overwrites, blank is always true.
+    card: bool,
 }
 
 impl FakeDev {
@@ -1271,6 +1275,7 @@ impl FakeDev {
             progs: 0,
             syncs: 0,
             fail_reads: false,
+            card: false,
         }
     }
 
@@ -1288,6 +1293,7 @@ impl FakeDev {
             prog: with_callbacks.then_some(dev_prog as _),
             erase: with_callbacks.then_some(dev_erase as _),
             sync: with_callbacks.then_some(dev_sync as _),
+            blank: (with_callbacks && self.card).then_some(dev_blank as _),
         }
     }
 }
@@ -1314,9 +1320,9 @@ unsafe extern "C" fn dev_prog(
     let d = unsafe { &mut *(ctx as *mut FakeDev) };
     let at = b as usize * d.block + off as usize;
     let src = unsafe { core::slice::from_raw_parts(data, len) };
-    // NOR rule: a program only clears bits.
+    // NOR rule: a program only clears bits. A card overwrites.
     for (o, s) in d.cur[at..at + len].iter_mut().zip(src) {
-        *o &= *s;
+        *o = if d.card { *s } else { *o & *s };
     }
     d.progs += 1;
     0
@@ -1325,10 +1331,17 @@ unsafe extern "C" fn dev_prog(
 unsafe extern "C" fn dev_erase(ctx: *mut c_void, b: u32) -> i32 {
     // SAFETY: as above.
     let d = unsafe { &mut *(ctx as *mut FakeDev) };
+    if d.card {
+        return 0;
+    }
     let at = b as usize * d.block;
     let n = d.block;
     d.cur[at..at + n].fill(0xff);
     0
+}
+
+unsafe extern "C" fn dev_blank(_: *mut c_void, _: u32, _: u32, _: u32) -> i32 {
+    1
 }
 
 unsafe extern "C" fn dev_sync(ctx: *mut c_void) -> i32 {
@@ -1470,4 +1483,71 @@ fn the_log_device_is_checked_at_init() {
         p.heap_budget = 128 * 1024;
         assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
     }
+}
+
+#[test]
+fn a_card_log_is_not_opened_or_evicted_by_restarts_alone() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0227_0000_0003);
+    let mut dev = FakeDev::new(16, 65536);
+    dev.card = true;
+    // A used card: junk, not 0xFF.
+    dev.cur.fill(0x5a);
+    dev.dur.fill(0x5a);
+    let ops = dev.ops(true);
+    assert!(ops.blank.is_some());
+    let platform = depot_platform(&mut seed, &ops);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let grp = sealed_grp();
+    let prov = provisioning();
+    let mut used = Vec::new();
+    // SAFETY: valid platform, node and buffers; the device outlives the calls.
+    unsafe {
+        for boot in 0..40 {
+            assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+            for (k, v) in &recs.0 {
+                assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+            }
+            assert_eq!(
+                mk_configure(c, ms(0), MK_CFG_DEPOT_CHANNEL, prov.as_ptr(), prov.len()),
+                MK_OK
+            );
+            assert_eq!(mk_start(c, ms(0)), MK_OK);
+            recs.drain(c, 0);
+            if boot == 0 {
+                assert_eq!(
+                    mk_rx(c, ms(1_000), grp.as_ptr(), grp.len(), 20, -90),
+                    MK_RX_TAKEN
+                );
+            }
+            // Run until the depot transmits, which raises its send ceiling.
+            let mut now = 0;
+            let mut sent = false;
+            for _ in 0..200 {
+                let d = mk_next_deadline(c);
+                assert_ne!(d, MK_NO_DEADLINE);
+                now = now.max(d);
+                assert_eq!(mk_tick(c, ms(now)), MK_OK);
+                recs.drain(c, now);
+                let (mut tx, mut len, mut class) = ([0u8; MK_TX_MAX], 0usize, 0u8);
+                if mk_poll_tx(c, ms(now), tx.as_mut_ptr(), tx.len(), &mut len, &mut class) == 1 {
+                    sent = true;
+                    break;
+                }
+                now += 1;
+            }
+            assert!(sent);
+            let mut st = mk_status {
+                size: core::mem::size_of::<mk_status>() as u32,
+                ..Default::default()
+            };
+            assert_eq!(mk_status_read(c, &mut st), MK_OK);
+            used.push(st.store_used);
+            assert_eq!(st.held_packets, 1, "boot {boot}");
+            dev.power_cut();
+        }
+    }
+    // Restarts alone never opened another segment.
+    assert!(used.iter().all(|u| *u == used[0]), "{used:?}");
 }

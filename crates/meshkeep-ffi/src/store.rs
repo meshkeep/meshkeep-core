@@ -23,6 +23,7 @@ pub type ReadFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) ->
 pub type ProgFn = unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32;
 pub type EraseFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 pub type SyncFn = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type BlankFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32;
 
 /// The platform's block device, through the `mk_storage_ops` callbacks.
 /// Copied at `mk_init`, so the platform's struct need not outlive the call.
@@ -33,6 +34,7 @@ pub struct CStorage {
     pub prog: ProgFn,
     pub erase: EraseFn,
     pub sync: SyncFn,
+    pub blank: Option<BlankFn>,
 }
 
 fn status(r: i32) -> Result<(), StorageError> {
@@ -50,11 +52,14 @@ impl Storage for CStorage {
         // SAFETY: the platform's callback, given a valid buffer and length.
         status(unsafe { (self.read)(self.ctx, block, off, buf.as_mut_ptr(), buf.len()) })
     }
-    /// The ABI has no `blank` callback: a range is blank when it reads as
-    /// erased, all 0xFF. That is exact on NOR flash; on a file or card it
-    /// only costs log space, since junk left by an earlier write is never
-    /// taken for free space.
+    /// The platform's `blank` if it has one; else a range is blank when it
+    /// reads as erased, all 0xFF, which is exact on NOR flash.
     fn blank(&mut self, block: u32, off: u32, len: u32) -> Result<bool, StorageError> {
+        if let Some(f) = self.blank {
+            // SAFETY: the platform's callback.
+            let r = unsafe { f(self.ctx, block, off, len) };
+            return if r < 0 { Err(StorageError) } else { Ok(r != 0) };
+        }
         let mut buf = [0u8; 64];
         let mut at = off;
         let end = off + len;
