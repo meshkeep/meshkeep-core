@@ -140,7 +140,7 @@ impl H {
 
     fn rx(&mut self, t: Millis, client: u8, tr: Transport, frame: &[u8]) -> Rx {
         self.s
-            .rx(at(t), client, tr, frame, &mut self.b, &mut self.rng)
+            .rx(at(t), tr, client, frame, &mut self.b, &mut self.rng)
     }
 
     /// Answers every record write `ok`; returns how many.

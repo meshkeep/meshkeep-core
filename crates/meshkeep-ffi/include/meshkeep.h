@@ -615,8 +615,8 @@ int32_t mk_depot_announcements_read(const mk_core *c,
  */
 int32_t mk_proto_rx(mk_core *c,
                     mk_now n,
-                    uint8_t client,
                     uint8_t transport,
+                    uint8_t client,
                     const uint8_t *frame,
                     size_t len);
 

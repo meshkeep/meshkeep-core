@@ -900,8 +900,8 @@ pub unsafe extern "C" fn mk_depot_announcements_read(
 pub unsafe extern "C" fn mk_proto_rx(
     c: *mut mk_core,
     n: mk_now,
-    client: u8,
     transport: u8,
+    client: u8,
     frame: *const u8,
     len: usize,
 ) -> i32 {
@@ -915,7 +915,7 @@ pub unsafe extern "C" fn mk_proto_rx(
         Ok(
             match core
                 .server
-                .rx(now(n), client, t, f, &mut core.node, &mut rng)
+                .rx(now(n), t, client, f, &mut core.node, &mut rng)
             {
                 sp::Rx::Meshkeep => 1,
                 sp::Rx::Stock => 0,

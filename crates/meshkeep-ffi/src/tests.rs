@@ -983,7 +983,7 @@ unsafe fn ask(
 ) -> Vec<u8> {
     // SAFETY: `c` is the node; the buffers are valid.
     unsafe {
-        assert_eq!(mk_proto_rx(c, ms(t), client, tr, f.as_ptr(), f.len()), 1);
+        assert_eq!(mk_proto_rx(c, ms(t), tr, client, f.as_ptr(), f.len()), 1);
         recs.drain(c, t);
         let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
         let mut buf = [0u8; MK_PROTO_FRAME_MAX];
@@ -1043,14 +1043,14 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
         let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, 0x81, 173];
         assert_eq!(
-            mk_proto_rx(c, ms(0), 1, ser, hello.as_ptr(), 8),
+            mk_proto_rx(c, ms(0), ser, 1, hello.as_ptr(), 8),
             MK_ERR_STATE
         );
         assert_eq!(mk_start(c, ms(0)), MK_OK);
-        assert_eq!(mk_proto_rx(c, ms(0), 1, 4, hello.as_ptr(), 8), MK_ERR_ARG);
+        assert_eq!(mk_proto_rx(c, ms(0), 4, 1, hello.as_ptr(), 8), MK_ERR_ARG);
 
         // The stock handshake is not Meshkeep.
-        assert_eq!(mk_proto_rx(c, ms(0), 1, ser, [22u8, 3].as_ptr(), 2), 0);
+        assert_eq!(mk_proto_rx(c, ms(0), ser, 1, [22u8, 3].as_ptr(), 2), 0);
 
         let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 3, 0, 0, 0];
         for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
@@ -1141,7 +1141,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         let wipe = [0xD0, 0x0B, 0x30, b'W', b'I', b'P', b'E'];
         assert_eq!(ask(c, &mut recs, 0, 3, ble, &wipe)[3], 9);
         ask(c, &mut recs, 0, 4, ser, &hello);
-        assert_eq!(mk_proto_rx(c, ms(0), 4, ser, wipe.as_ptr(), 7), 1);
+        assert_eq!(mk_proto_rx(c, ms(0), ser, 4, wipe.as_ptr(), 7), 1);
         let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
         let mut buf = [0u8; MK_PROTO_FRAME_MAX];
         assert_eq!(
@@ -1201,7 +1201,7 @@ fn a_failed_password_write_holds_the_reply_and_the_transmits() {
         );
         let mut f = alloc::vec![0xD0, 0x09, 2, 0, 1];
         f.extend_from_slice(PASSWORD);
-        assert_eq!(mk_proto_rx(c, ms(0), 1, ser, f.as_ptr(), f.len()), 1);
+        assert_eq!(mk_proto_rx(c, ms(0), ser, 1, f.as_ptr(), f.len()), 1);
         let out = |key: &mut [u8; MK_KEY_LEN]| {
             let (mut kind, mut len) = (0u8, 0usize);
             let mut buf = [0u8; MK_RECORD_MAX];

@@ -580,13 +580,13 @@ impl Server {
         self.sessions.iter_mut().find(|s| s.client == client)
     }
 
-    /// One frame from `client` over `transport`. Every Meshkeep frame gets
+    /// One frame over `transport` from `client`. Every Meshkeep frame gets
     /// exactly one reply from [`Self::poll`].
     pub fn rx<B: Backend>(
         &mut self,
         now: Now,
-        client: u8,
         transport: Transport,
+        client: u8,
         frame: &[u8],
         backend: &mut B,
         rng: &mut (impl RngCore + CryptoRng),

@@ -290,7 +290,7 @@ static void drain_keep_epoch(mk_core *c, uint8_t epoch[2]) {
 static size_t ask(mk_core *c, uint8_t client, uint8_t transport,
                   const uint8_t *frame, size_t len, uint8_t *reply,
                   uint8_t epoch[2]) {
-    CHECK(mk_proto_rx(c, at(0), client, transport, frame, len) == 1);
+    CHECK(mk_proto_rx(c, at(0), transport, client, frame, len) == 1);
     drain_keep_epoch(c, epoch);
     uint8_t via = 0xff, who = 0xff, flags = 0xff;
     size_t got = 0;
@@ -318,7 +318,7 @@ static void test_proto(void) {
 
     /* The stock handshake is not Meshkeep. */
     static const uint8_t query[2] = {22, 3};
-    CHECK(mk_proto_rx(c, at(0), 1, ser, query, 2) == 0);
+    CHECK(mk_proto_rx(c, at(0), ser, 1, query, 2) == 0);
 
     /* HELLO: magic, protocol 1, ABI, core version (skipped), capabilities
      * depot, command and event version 0x81, max transfer 1024, roles depot,
@@ -388,7 +388,7 @@ static void test_proto(void) {
     n = ask(c, 2, MK_TRANSPORT_BLE, hello, sizeof hello, r, epoch);
     n = ask(c, 2, MK_TRANSPORT_BLE, wipe, sizeof wipe, r, epoch);
     CHECK(n == 4 && r[3] == 9); /* NOT_ALLOWED */
-    CHECK(mk_proto_rx(c, at(0), 1, ser, wipe, sizeof wipe) == 1);
+    CHECK(mk_proto_rx(c, at(0), ser, 1, wipe, sizeof wipe) == 1);
     uint8_t via = 0xff, who = 0, flags = 0;
     CHECK(mk_proto_poll(c, at(0), &via, &who, r, sizeof r, &n, &flags) == 1);
     CHECK(via == ser && who == 1 && flags == MK_PROTO_WIPE && n == 4 && r[3] == 0);
