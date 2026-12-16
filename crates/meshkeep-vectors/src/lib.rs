@@ -1247,6 +1247,7 @@ impl Gen {
                 .map_err(|_| "depots")?,
             region: heapless::String::new(),
             event_name: heapless::String::new(),
+            espnow_channel: None,
         };
         invite.region.push_str(&region).map_err(|_| "region")?;
         invite
@@ -1310,6 +1311,81 @@ impl Gen {
         })
     }
 
+    /// The invite of `v_invite` with the ESP-NOW channel 6 as its last byte.
+    fn v_invite_espnow(&mut self) -> R<Vector> {
+        let region = Self::region_name();
+        let mut invite = Invite {
+            version: 3,
+            secret: ChannelSecret(SECRET),
+            valid_from: T0,
+            valid_until: T0 + 172_800,
+            depots: heapless::Vec::from_slice(&[DepotId(DEPOT), DepotId(OTHER_DEPOT)])
+                .map_err(|_| "depots")?,
+            region: heapless::String::new(),
+            event_name: heapless::String::new(),
+            espnow_channel: Some(6),
+        };
+        invite.region.push_str(&region).map_err(|_| "region")?;
+        invite
+            .event_name
+            .push_str(REGION_EVENT)
+            .map_err(|_| "name")?;
+        let bytes = invite.to_bytes().map_err(ctx("to_bytes"))?;
+        let text = invite.to_text();
+        ensure(
+            text.is_ascii() && text.starts_with("MESHKEEP:"),
+            "invite espnow text",
+        )?;
+
+        let mut want = vec![1u8];
+        want.extend_from_slice(&3u16.to_le_bytes());
+        want.extend_from_slice(&SECRET);
+        want.extend_from_slice(&T0.to_le_bytes());
+        want.extend_from_slice(&(T0 + 172_800).to_le_bytes());
+        want.push(2);
+        want.extend_from_slice(&DEPOT);
+        want.extend_from_slice(&OTHER_DEPOT);
+        want.push(region.len() as u8);
+        want.extend_from_slice(region.as_bytes());
+        want.push(REGION_EVENT.len() as u8);
+        want.extend_from_slice(REGION_EVENT.as_bytes());
+        want.push(6);
+        ensure(bytes == want, "invite espnow bytes against the layout")?;
+
+        let back = Invite::from_text(&text).map_err(ctx("from_text"))?;
+        ensure(
+            back.espnow_channel == Some(6) && back.to_bytes().map_err(ctx("to_bytes"))? == bytes,
+            "invite espnow text round trip",
+        )?;
+        let back = Invite::from_bytes(&bytes).map_err(ctx("from_bytes"))?;
+        ensure(back.to_text() == text, "invite espnow bytes round trip")?;
+        self.opened("invite-espnow-channel");
+
+        let mut inputs = Rows::new();
+        inputs
+            .num("format", 1)
+            .num("invite_version", 3)
+            .hex("channel_secret", &SECRET)
+            .num("valid_from", T0.into())
+            .num("valid_until", (T0 + 172_800).into())
+            .hex_list("depot_ids", &[DEPOT.to_vec(), OTHER_DEPOT.to_vec()])
+            .str("region", &region)
+            .str("event_name", REGION_EVENT)
+            .num("espnow_channel", 6);
+        let mut o = Rows::new();
+        o.num("length", bytes.len() as u64)
+            .hex("bytes", &bytes)
+            .str("text", &text);
+        Ok(Vector {
+            id: "invite-espnow-channel".into(),
+            title: "Invite with ESP-NOW channel".into(),
+            note: "The invite vector with the optional ESP-NOW channel byte (6) as its last byte."
+                .into(),
+            inputs,
+            outputs: o,
+        })
+    }
+
     fn v_invite_update(&mut self) -> R<(Vector, Msg)> {
         let hdr = header(3, 0, 9, T0 + 120);
         let upd = InviteUpdate {
@@ -1368,6 +1444,7 @@ impl Gen {
             depots: heapless::Vec::from_slice(&[DepotId(DEPOT), DepotId(OTHER_DEPOT)]).unwrap(),
             region: heapless::String::new(),
             event_name: heapless::String::new(),
+            espnow_channel: None,
         };
         invite.region.push_str(&Self::region_name()).unwrap();
         invite.event_name.push_str(REGION_EVENT).unwrap();
@@ -1546,6 +1623,7 @@ pub fn generate() -> R<Output> {
     let (upd, _) = g.v_invite_update()?;
     vs.push(upd);
     vs.push(g.v_region(&m0)?);
+    vs.push(g.v_invite_espnow()?);
 
     let mut fixed = Rows::new();
     fixed

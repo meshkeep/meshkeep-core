@@ -83,6 +83,7 @@ pub fn invite_text() -> alloc::string::String {
         depots: heapless::Vec::from_slice(&[DEPOT]).unwrap(),
         region: heapless::String::new(),
         event_name: heapless::String::try_from("Test").unwrap(),
+        espnow_channel: None,
     }
     .to_text()
 }

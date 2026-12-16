@@ -193,6 +193,7 @@ fn invite() -> Invite {
         depots,
         region: heapless::String::new(),
         event_name: heapless::String::try_from("Test Event").unwrap(),
+        espnow_channel: None,
     }
 }
 

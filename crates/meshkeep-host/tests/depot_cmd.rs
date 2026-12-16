@@ -314,6 +314,7 @@ fn invite_text() -> String {
         depots: heapless::Vec::new(),
         region,
         event_name: name,
+        espnow_channel: None,
     }
     .to_text()
 }
