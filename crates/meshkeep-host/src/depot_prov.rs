@@ -6,7 +6,7 @@
 //! channel secret only ever leaves in the reissued invite the organiser asked for.
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, IsTerminal, Write as _};
+use std::io::{self, IsTerminal, Write as _};
 
 use meshkeep_companion::Clock;
 use meshkeep_core::depot::{DepotChannelRecord, depot_record};
