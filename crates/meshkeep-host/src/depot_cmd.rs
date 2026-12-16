@@ -88,7 +88,7 @@ impl From<CompError> for CmdError {
 // ---------------------------------------------------------------------------
 // Provisioning file
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     for x in b {
         let _ = write!(s, "{x:02x}");
@@ -96,7 +96,7 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
-fn unhex(s: &str) -> Result<Vec<u8>, CmdError> {
+pub(crate) fn unhex(s: &str) -> Result<Vec<u8>, CmdError> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return Err(CmdError::Config(format!("bad hex: {s}")));
     }
@@ -654,14 +654,14 @@ impl RngCore for OsRng {
     }
 }
 
-fn flag_values(args: &[String], name: &str) -> Vec<String> {
+pub(crate) fn flag_values(args: &[String], name: &str) -> Vec<String> {
     args.windows(2)
         .filter(|w| w[0] == name && !w[1].starts_with("--"))
         .map(|w| w[1].clone())
         .collect()
 }
 
-fn one_flag(args: &[String], name: &str) -> Result<String, CmdError> {
+pub(crate) fn one_flag(args: &[String], name: &str) -> Result<String, CmdError> {
     let mut v = flag_values(args, name);
     match v.len() {
         1 => Ok(v.remove(0)),
@@ -676,7 +676,10 @@ pub fn cmd_provision(args: &[String]) -> Result<(), CmdError> {
         flag_values(args, "--invite").is_empty(),
         flag_values(args, "--invite-file").is_empty(),
     ) {
-        (false, true) => one_flag(args, "--invite")?,
+        (false, true) => {
+            eprintln!("{}", crate::depot_prov::INVITE_ARGV_WARNING);
+            one_flag(args, "--invite")?
+        }
         (true, false) => fs::read_to_string(one_flag(args, "--invite-file")?)?,
         _ => {
             return Err(CmdError::Usage(
@@ -758,12 +761,21 @@ pub fn version_line() -> String {
     )
 }
 
-/// `mkhost depot --config depot.toml --radio <serial path or host:port> --data <dir>`
+/// `--port`, or the older `legacy` name with a deprecation line.
+pub(crate) fn port_flag(args: &[String], legacy: &str) -> Result<String, CmdError> {
+    if flag_values(args, legacy).is_empty() {
+        return one_flag(args, "--port");
+    }
+    eprintln!("mkhost: {legacy} is deprecated, use --port");
+    one_flag(args, legacy)
+}
+
+/// `mkhost depot --config depot.toml --port <serial path or host:port> --data <dir>`
 ///
 /// Runs until stopped; a lost radio connection is retried every 5 seconds of the host clock.
 pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
     let cfg_path = one_flag(args, "--config")?;
-    let radio = one_flag(args, "--radio")?;
+    let radio = port_flag(args, "--radio")?;
     let data = PathBuf::from(one_flag(args, "--data")?);
     let prov = provisioning_from_toml(&fs::read_to_string(&cfg_path)?)?;
     println!("{}", version_line());

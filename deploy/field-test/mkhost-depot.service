@@ -10,7 +10,7 @@ Group=meshkeep-depot
 # Serial access to the companion.
 SupplementaryGroups=dialout
 # Set the radio to the stable path of the companion, see the README.
-ExecStart=/usr/local/bin/mkhost depot --config /etc/meshkeep-depot/depot.toml --radio /dev/serial/by-id/CHANGE-ME --data /var/lib/meshkeep-depot
+ExecStart=/usr/local/bin/mkhost depot --config /etc/meshkeep-depot/depot.toml --port /dev/serial/by-id/CHANGE-ME --data /var/lib/meshkeep-depot
 Restart=always
 RestartSec=5
 # State lives in /var/lib/meshkeep-depot.
