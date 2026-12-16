@@ -207,6 +207,30 @@ impl SimDev {
         }
     }
 
+    /// A program cut short. On NOR each unit independently took fully, not at
+    /// all, or half (any bit of it may be left either way). On a card the
+    /// whole program is pending and each unit survives or not at the cut.
+    fn apply_torn(&mut self, block: u32, off: u32, data: &[u8]) {
+        let prog = self.geo.prog_size as usize;
+        if self.medium == Medium::Card {
+            self.apply_prog(block, off, data, data.len() / prog, false);
+            return;
+        }
+        let base = self.at(block, off);
+        for u in 0..data.len() / prog {
+            let a = base + u * prog;
+            let unit = &data[u * prog..(u + 1) * prog];
+            match self.next() % 3 {
+                0 => {}
+                1 => self.write_unit(a, unit, None),
+                _ => {
+                    let mask: Vec<u8> = (0..prog).map(|_| self.next() as u8).collect();
+                    self.write_unit(a, unit, Some(&mask));
+                }
+            }
+        }
+    }
+
     fn write_unit(&mut self, a: usize, data: &[u8], weak: Option<&[u8]>) {
         let n = data.len();
         match self.medium {
@@ -282,8 +306,7 @@ impl Storage for SimDev {
                 return Err(StorageError);
             }
             Some(CutMode::Torn) => {
-                let k = (self.next() % (units as u64 + 1)) as usize;
-                self.apply_prog(block, off, data, k, true);
+                self.apply_torn(block, off, data);
                 self.die();
                 return Err(StorageError);
             }
@@ -297,8 +320,7 @@ impl Storage for SimDev {
         if self.fail_progs_all || self.fail_progs > 0 {
             self.fail_progs = self.fail_progs.saturating_sub(1);
             if self.fail_tears {
-                let k = (self.next() % (units as u64 + 1)) as usize;
-                self.apply_prog(block, off, data, k, true);
+                self.apply_torn(block, off, data);
             }
             return Err(StorageError);
         }
@@ -327,16 +349,24 @@ impl Storage for SimDev {
                 return Err(StorageError);
             }
             Some(CutMode::Torn) => {
-                let k = (self.next() % n as u64) as usize;
-                fill(self, k);
-                // The rest of a half-erased NOR block is neither old nor
-                // new: scramble a stretch of it.
                 if self.medium == Medium::Nor {
-                    for i in a + k..a + (k + 64).min(n) {
-                        let m = self.next() as u8;
-                        self.cur[i] |= m;
-                        self.dur[i] = self.cur[i];
+                    // Any stretch of the block may be old, erased or half
+                    // erased, so a header can survive while records go.
+                    for c in (a..a + n).step_by(64) {
+                        let kind = self.next() % 3;
+                        for i in c..(c + 64).min(a + n) {
+                            let m = self.next() as u8;
+                            match kind {
+                                0 => {}
+                                1 => self.cur[i] = 0xff,
+                                _ => self.cur[i] |= m,
+                            }
+                            self.dur[i] = self.cur[i];
+                        }
                     }
+                } else {
+                    let k = (self.next() % n as u64) as usize;
+                    fill(self, k);
                 }
                 self.die();
                 return Err(StorageError);

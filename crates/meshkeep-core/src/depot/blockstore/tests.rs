@@ -1197,3 +1197,214 @@ fn the_keyed_copy_is_written_before_the_checkpoints_and_a_stop_between_steps_is_
         assert!(n > c);
     }
 }
+
+// ----- hold-back, fingerprint and the segment end check -----
+
+fn list_fp(s: &mut Bs, slot: Slot) -> u32 {
+    let held = s.held(slot);
+    let mut since = s.newest_index(slot) - held;
+    let mut fp = 0;
+    loop {
+        let (l, more) = s.list_since(slot, since, 32).unwrap();
+        for (_, pre) in &l {
+            fp ^= u32::from_le_bytes(pre.0);
+        }
+        if !more {
+            break;
+        }
+        since = l.last().unwrap().0;
+    }
+    fp
+}
+
+#[test]
+fn evicted_block_is_held_back_after_a_hole() {
+    // A failed erase leaves a bad block; after a restart it is a hole inside
+    // the live region, so ring order can reach the evicted tail.
+    let mut s = nor();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut n = 1;
+    while s.live_segments() < 3 {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    let segs = s.live_segments();
+    s.device_mut().fail_erases = 1;
+    while s.live_segments() == segs {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    assert_eq!(s.bad.len(), 1);
+    for _ in 0..60 {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    let (s, r) = reopen(s, 3);
+    assert_eq!(r, Recovery::Intact);
+    let base = s.device().clone();
+    let mut reached = 0;
+    for step in 1..=150u64 {
+        for mode in [CutMode::Before, CutMode::Torn, CutMode::After] {
+            let mut d = base.clone();
+            d.reboot();
+            let (mut s, _) = open_on(d, 1);
+            s.device_mut().arm(step, mode);
+            let mut acked = Vec::new();
+            let mut k = n;
+            while let Ok(i) = put(&mut s, A, k) {
+                acked.push((i, k));
+                k += 1;
+                if k > n + 600 {
+                    break;
+                }
+            }
+            let mut d = s.into_device();
+            d.reboot();
+            let (mut s2, r) = open_on(d, 2);
+            if r != Recovery::Intact {
+                reached += 1;
+                continue;
+            }
+            for (_, k) in acked.iter().rev().take(5) {
+                assert_eq!(s2.contains(A, &h(*k)), Ok(true));
+            }
+        }
+    }
+    assert_eq!(reached, 0, "cuts that gave a new log");
+}
+
+#[test]
+fn fingerprint_stays_exact_when_a_damaged_segment_is_evicted() {
+    let mut s = nor();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut n = 1;
+    while s.live_segments() < 4 {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    // Damage a record in the middle of the tail segment.
+    let tail = s.segs.front().unwrap().block;
+    let off = s.lay.hdr + 5 * 192;
+    s.device_mut().flip_bit(tail, off + 30, 1);
+    while s.drain_evictions().is_empty() {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    let fp = list_fp(&mut s, A);
+    assert_eq!(s.fingerprint(A), fp, "fingerprint after the segment went");
+}
+
+#[test]
+fn evicted_block_is_held_back_when_a_retry_wraps_to_it() {
+    let mut s = nor();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut n = 1;
+    while s.live_segments() < 3 {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    let segs = s.live_segments();
+    s.device_mut().fail_erases = 1;
+    while s.live_segments() == segs {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    for _ in 0..60 {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    let (s, r) = reopen(s, 3);
+    assert_eq!(r, Recovery::Intact);
+    let base = s.device().clone();
+    let mut bad = Vec::new();
+    for pre in 0..120u32 {
+        for step in 1..=8u64 {
+            for mode in [CutMode::Torn, CutMode::After] {
+                let mut d = base.clone();
+                d.reboot();
+                let (mut s, _) = open_on(d, 1);
+                let mut k = n;
+                for _ in 0..pre {
+                    put(&mut s, A, k).unwrap();
+                    k += 1;
+                }
+                let before = s.live_segments();
+                s.device_mut().fail_erases = 1;
+                s.device_mut().arm(step, mode);
+                let mut j = 0;
+                while put(&mut s, A, k).is_ok() && j < 60 {
+                    k += 1;
+                    j += 1;
+                }
+                let _ = before;
+                let mut d = s.into_device();
+                d.reboot();
+                let (_, r) = open_on(d, 2);
+                if r != Recovery::Intact {
+                    bad.push((pre, step, mode));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+fn a_segment_that_ends_before_its_recorded_gap_is_a_new_log() {
+    // The last record of a non-head segment is a packet of B and B has no
+    // later records, so only the end vs gap-from check can see it go.
+    let make = |damage: bool| {
+        let mut s = nor();
+        s.add_channel(A, StoreEpoch(1)).unwrap();
+        s.add_channel(B, StoreEpoch(2)).unwrap();
+        let mut n = 1;
+        loop {
+            let used = s.head().used;
+            let rec = s.lay.pad(RECORD_OVERHEAD + PAY as u32);
+            let last = used + rec <= s.lay.limit && used + 2 * rec > s.lay.limit;
+            if last && s.live_segments() >= 2 {
+                break;
+            }
+            put(&mut s, A, n).unwrap();
+            n += 1;
+        }
+        let (block, off) = (s.head().block, s.head().used);
+        put(&mut s, B, n).unwrap();
+        n += 1;
+        for _ in 0..3 {
+            put(&mut s, A, n).unwrap();
+            n += 1;
+        }
+        assert!(s.segs.iter().any(|g| g.block == block && g.used > off));
+        let mut d = s.into_device();
+        if damage {
+            d.flip_bit(block, off + 40, 2);
+        }
+        d.reboot();
+        open_on(d, 5).1
+    };
+    assert_eq!(make(false), Recovery::Intact);
+    assert!(matches!(make(true), Recovery::NewLog(_)));
+}
+
+#[test]
+fn usable_blocks_below_reserve_plus_two_after_an_erase_failure_is_stuck_at_once() {
+    let mut s = nor();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    let mut n = 1;
+    while s.head().used + 2 * s.lay.pad(RECORD_OVERHEAD + PAY as u32) <= s.lay.limit {
+        put(&mut s, A, n).unwrap();
+        n += 1;
+    }
+    let head = s.head().block;
+    let ring: Vec<u32> = (1..=5).map(|k| (head + k) % 8).collect();
+    s.bad.extend(ring[1..5].iter().copied());
+    s.device_mut().fail_erases = 1;
+    let mut r = put(&mut s, A, n);
+    if r.is_ok() {
+        r = put(&mut s, A, n + 1);
+    }
+    assert_eq!(r, Err(StoreError::Write));
+    assert_eq!(s.fault(), Some(Fault::Write));
+    assert_eq!(s.device().erases.iter().sum::<u32>(), 1, "no retry");
+}

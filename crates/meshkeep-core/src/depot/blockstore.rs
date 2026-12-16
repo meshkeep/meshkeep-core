@@ -623,6 +623,9 @@ struct SegCount {
     n: u32,
     /// Arrival running time, seconds, of the channel's first record here.
     first_arrival: u32,
+    /// XOR of the first four hash bytes of this channel's records here, so
+    /// eviction updates the fingerprint without reading the segment.
+    fp: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -662,12 +665,17 @@ impl Chan {
         self.last_held = index;
         self.frags.push_back(u16::from_le_bytes([hash[0], hash[1]]));
         self.fp ^= hash_word(hash);
+        let w = hash_word(hash);
         match self.counts.back_mut() {
-            Some(c) if c.seq == seq => c.n += 1,
+            Some(c) if c.seq == seq => {
+                c.n += 1;
+                c.fp ^= w;
+            }
             _ => self.counts.push_back(SegCount {
                 seq,
                 n: 1,
                 first_arrival: arrival,
+                fp: w,
             }),
         }
     }
@@ -1222,7 +1230,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         match r {
             Ok(()) => {}
             // A damaged record in the segment that is about to go is just
-            // evicted; the fingerprint is rebuilt at the next start.
+            // evicted: its records after the damage are not reported in `drain_evictions`, but the counts and the fingerprint stay exact.
             Err(Rd::Bad) => {}
             Err(Rd::Io) => {
                 self.fault = Some(Fault::Read);
@@ -1231,15 +1239,11 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         }
         self.segs.pop_front();
         for c in &mut self.chans {
-            if c.counts.front().is_some_and(|k| k.seq == seg.seq) {
-                let n = c.counts.pop_front().map_or(0, |k| k.n) as usize;
-                c.frags.drain(..n.min(c.frags.len()));
-            }
-            for d in drops
-                .iter()
-                .filter(|d| d.slot == c.slot && d.epoch == c.epoch)
+            if c.counts.front().is_some_and(|k| k.seq == seg.seq)
+                && let Some(k) = c.counts.pop_front()
             {
-                c.fp ^= hash_word(&d.hash.0);
+                c.frags.drain(..(k.n as usize).min(c.frags.len()));
+                c.fp ^= k.fp;
             }
         }
         self.dropped.extend(drops);
@@ -1399,7 +1403,10 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
                     Ok(()) => {}
                     Err(StoreError::Full) => return Err(StoreError::Full),
                     Err(e) => {
-                        if self.fault.is_some() || attempt == 1 {
+                        if self.fault.is_some()
+                            || attempt == 1
+                            || self.usable_blocks() < self.lay.reserve() + 2
+                        {
                             self.fault.get_or_insert(Fault::Write);
                             return Err(e);
                         }
