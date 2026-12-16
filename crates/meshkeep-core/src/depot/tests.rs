@@ -969,11 +969,12 @@ fn replay_cache_does_not_carry_across_an_epoch_change() {
     // The tag is cached: a repeat is ignored.
     assert!(d.on_raw(MIN, &r, &mut rng).is_empty());
 
-    let (mut store, persisted) = d.into_parts();
-    store.lose_log();
-    let mut d = new_epoch_after(store, persisted.unwrap(), old, &mut rng);
+    // The same depot loses its log and takes a new epoch.
+    d.store_mut().lose_log();
+    d.on_raw(MIN, &grp(9, &Path::empty(2)), &mut rng);
+    d.persist_done(MIN, true, &mut rng);
     let epoch = d.epoch().unwrap();
-    d.on_raw(MIN, &grp(1, &Path::empty(2)), &mut rng);
+    assert_ne!(epoch, old);
 
     // The same tag in the new epoch is a new request, not a replay.
     let r = request(7, stamp(2 * MIN), epoch, list, &path(&[1, 2]));
