@@ -94,6 +94,10 @@ impl Transport for ScriptRadio {
                     f[0] = codes::resp::CHANNEL_INFO;
                     f[1] = frame[1];
                     f[34..].copy_from_slice(secret);
+                    if *secret != [0u8; 16] {
+                        // A used slot has a name.
+                        f[2] = b'x';
+                    }
                     f
                 }
                 None => vec![codes::resp::ERR, 2],
