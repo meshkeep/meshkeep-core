@@ -1,0 +1,29 @@
+name: ffi
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  ffi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.1
+        with:
+          components: rustfmt, clippy
+          targets: thumbv7em-none-eabihf
+      - run: cargo fmt --check -p meshkeep-ffi
+      - run: cargo clippy -p meshkeep-ffi --all-targets -- -D warnings
+      - run: cargo clippy -p meshkeep-ffi --profile firmware -- -D warnings
+      - run: cargo test -p meshkeep-ffi
+      - name: Header is current
+        run: |
+          cargo install cbindgen --locked --version 0.29.4
+          crates/meshkeep-ffi/gen-header.sh --check
+      - name: C test against the static library
+        run: crates/meshkeep-ffi/tests/c/run.sh
+      - run: cargo build -p meshkeep-ffi --target thumbv7em-none-eabihf
+      - run: cargo build -p meshkeep-ffi --profile firmware --target thumbv7em-none-eabihf

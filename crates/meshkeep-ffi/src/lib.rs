@@ -1,0 +1,668 @@
+//! Meshkeep core C ABI for firmware (meshkeep-spec `docs/core-interface.md`,
+//! "Firmware: the C ABI"). A static library over the core; `include/meshkeep.h`
+//! is generated from this file by cbindgen. Thin: no protocol decisions.
+//!
+//! All calls come from one thread. Callbacks must not call `mk_*`.
+
+// `no_std` with the platform allocator and panic handler only when panics
+// abort and this is not the unit-test build: the firmware profile, and the
+// bare-metal targets, which abort by default. Host checks and tests on the
+// default profile link std instead, since unwinding needs it.
+#![cfg_attr(all(panic = "abort", not(test)), no_std)]
+#![allow(non_camel_case_types)]
+#![allow(clippy::missing_safety_doc)]
+
+extern crate alloc;
+
+mod codec;
+mod node;
+mod rt;
+mod store;
+
+use core::ffi::{c_char, c_void};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use meshkeep_core::Now;
+
+use node::Node;
+use rt::{Hooks, PlatformRng, Racy};
+
+/// ABI major version. While 0, the minor must match exactly.
+pub const MK_ABI_MAJOR: u32 = 0;
+/// ABI minor version.
+pub const MK_ABI_MINOR: u32 = 1;
+
+/// Largest raw packet from `mk_poll_tx`.
+pub const MK_TX_MAX: usize = 256;
+/// Record key length: class (1) plus id (16).
+pub const MK_KEY_LEN: usize = 17;
+/// Largest record value or encoded event.
+pub const MK_RECORD_MAX: usize = 1024;
+/// `mk_next_deadline` result when nothing is scheduled.
+pub const MK_NO_DEADLINE: u64 = u64::MAX;
+
+/// Success.
+pub const MK_OK: i32 = 0;
+/// Header and library versions differ.
+pub const MK_ERR_ABI: i32 = -1;
+/// Null pointer or impossible length.
+pub const MK_ERR_ARG: i32 = -2;
+/// The caller's buffer is too small; the item stays queued and `*len` is
+/// set to the size needed.
+pub const MK_ERR_BUFFER: i32 = -3;
+/// Call out of order, such as `mk_rx` before `mk_start`, or a call made from
+/// inside a platform callback.
+pub const MK_ERR_STATE: i32 = -4;
+/// Config, invite or command bytes invalid.
+pub const MK_ERR_INPUT: i32 = -5;
+/// Record or command from a newer version.
+pub const MK_ERR_VERSION: i32 = -6;
+/// The depot log failed.
+pub const MK_ERR_STORAGE: i32 = -7;
+/// A fixed capacity is reached, such as the outbox.
+pub const MK_ERR_FULL: i32 = -8;
+
+/// `mk_configure` kind: a depot channel as provisioned (wire format section 8).
+pub const MK_CFG_DEPOT_CHANNEL: u8 = 1;
+/// `mk_configure` kind: `MESHKEEP:` invite text.
+pub const MK_CFG_INVITE: u8 = 2;
+/// `mk_configure` kind: remove a depot channel; one byte, the channel hash.
+pub const MK_CFG_REMOVE_CHANNEL: u8 = 3;
+
+/// `mk_poll_output` kind: write this record; answer with `mk_persist_done`.
+pub const MK_OUT_PERSIST: u8 = 1;
+/// `mk_poll_output` kind: an encoded event for the user interface.
+pub const MK_OUT_EVENT: u8 = 2;
+
+/// `mk_rx` result: not for this node.
+pub const MK_RX_IGNORED: i32 = 0;
+/// `mk_rx` result: a role took the packet: a channel packet of the member's
+/// or a depot's channel, or a link packet that made a machine act.
+pub const MK_RX_TAKEN: i32 = 1;
+
+/// Transmit classes of a depot's packets.
+pub const MK_TX_STATUS_OR_CHECK: u8 = 0;
+pub const MK_TX_ANNOUNCE: u8 = 1;
+pub const MK_TX_REPLAY: u8 = 2;
+pub const MK_TX_PUSH_SYMBOL: u8 = 3;
+/// Transmit class of the member's own packets (outbox and sync).
+pub const MK_TX_MEMBER: u8 = 4;
+
+/// Capability: the radio runs the outbox.
+pub const MK_CAP_OUTBOX: u64 = 1;
+/// Capability: the radio runs member sync with pinned depots.
+pub const MK_CAP_MEMBER_SYNC: u64 = 2;
+/// Capability: the radio runs the depot role.
+pub const MK_CAP_DEPOT: u64 = 4;
+
+/// Record class of a depot channel's epoch record; the id is the channel
+/// hash, then zeros. Classes 1 to 3 are the member's.
+pub(crate) const CLASS_DEPOT: u8 = 4;
+
+/// The format byte of the hand-written command and event encoding. It is
+/// outside the range 1 to 0x7f that the core's future `postcard` encodings
+/// will use as format versions, so the two cannot be confused. Any other
+/// first byte is refused with `MK_ERR_VERSION`.
+///
+/// Commands and events are `format (1) || kind (1) || fields`, integers
+/// little-endian. A message id is 18 bytes: sender prefix (4), sender epoch
+/// (2), sequence (4), digest (8). Commands: send `text` (UTF-8 to the end);
+/// discard and retry `id`; fetch older `depot (4)`; transmitted `handle (4)`.
+/// Events: queued `id, sender_ts (4), text`; state `id, state (1), arg (1)`
+/// (0 queued, 1 sent, 2 waiting, 3 checking, 4 held, 5 stored with the depot
+/// count in arg, 6 retired with arg 1 if expired, 7 discarded); refused
+/// `reason (1)`; depot not storing `depot (4)`; heard `received (4), payload`;
+/// message `id, sender_ts (4), source (1), has_rx (1), snr_x4 (1), rssi (1),
+/// text`; gap `sender prefix (4), epoch (2), sequence (4)`; invite update
+/// `version (2), valid_until (4), n (1), n depots (4 each)`; checked at
+/// `depot (4), unix (4)`; depot state `channel hash (1), state (1)` (0 running,
+/// 1 full, 2 stuck). Readers skip kinds they do not know.
+pub const MK_FORMAT: u8 = 0x81;
+
+/// Command kind: send a text.
+pub const MK_CMD_SEND: u8 = 1;
+/// Command kind: discard a message that is not stored.
+pub const MK_CMD_DISCARD: u8 = 2;
+/// Command kind: try a held message again.
+pub const MK_CMD_RETRY: u8 = 3;
+/// Command kind: ask a depot for older history.
+pub const MK_CMD_FETCH_OLDER: u8 = 4;
+/// Command kind: an outbox packet went on air; the handle comes from
+/// `mk_last_tx_handle`.
+pub const MK_CMD_TRANSMITTED: u8 = 5;
+
+/// Event kind.
+pub const MK_EV_QUEUED: u8 = 1;
+/// Event kind.
+pub const MK_EV_STATE: u8 = 2;
+/// Event kind.
+pub const MK_EV_REFUSED: u8 = 3;
+/// Event kind.
+pub const MK_EV_DEPOT_NOT_STORING: u8 = 4;
+/// Event kind.
+pub const MK_EV_HEARD: u8 = 5;
+/// Event kind.
+pub const MK_EV_MESSAGE: u8 = 6;
+/// Event kind.
+pub const MK_EV_GAP: u8 = 7;
+/// Event kind.
+pub const MK_EV_INVITE_UPDATE: u8 = 8;
+/// Event kind.
+pub const MK_EV_CHECKED_AT: u8 = 9;
+/// Event kind.
+pub const MK_EV_STORAGE_FAULT: u8 = 10;
+/// Event kind.
+pub const MK_EV_STORAGE_RECOVERED: u8 = 11;
+/// Event kind.
+pub const MK_EV_DEPOT_STATE: u8 = 12;
+
+/// Time, passed on every stateful call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mk_now {
+    /// Monotonic milliseconds since this boot.
+    pub mono_ms: u64,
+    /// Wall clock in Unix seconds, 0 if unknown.
+    pub unix_s: u32,
+}
+
+impl From<mk_now> for Now {
+    fn from(n: mk_now) -> Now {
+        Now::new(n.mono_ms, (n.unix_s != 0).then_some(n.unix_s))
+    }
+}
+
+/// The depot log as a block device (depot-store.md). Until the flash store
+/// lands (spec #70) only the geometry is read and the callbacks are never
+/// called: the log lives in RAM, so the geometry must describe a RAM-sized
+/// log, and the log is further clamped to a quarter of `heap_budget` (when
+/// that is not 0), after which the depot reports full and evicts. Packets
+/// are lost at every reboot.
+#[repr(C)]
+pub struct mk_storage_ops {
+    pub ctx: *mut c_void,
+    pub block_size: u32,
+    pub block_count: u32,
+    pub prog_size: u32,
+    pub read: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> i32>,
+    pub prog: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32>,
+    pub erase: Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
+    /// Durable on return.
+    pub sync: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+}
+
+/// What the platform gives the core. Fields only ever append; `size` tells
+/// the library which exist.
+#[repr(C)]
+pub struct mk_platform {
+    /// `sizeof(mk_platform)`.
+    pub size: u32,
+    pub ctx: *mut c_void,
+    /// Fill `len` bytes from the hardware random source.
+    pub random: Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize)>,
+    /// Allocate, or return NULL if it cannot.
+    pub alloc: Option<unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void>,
+    pub free: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize)>,
+    /// Bytes the core may hold at once; 0 for no limit. An allocation past it
+    /// fails, which panics and so calls the `panic` hook.
+    pub heap_budget: usize,
+    /// Level 1 error to 4 debug; one plain-ASCII line, no newline.
+    pub log: Option<unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize)>,
+    /// Required. Logs the message and resets or aborts; must not return.
+    pub panic: Option<unsafe extern "C" fn(*mut c_void, *const c_char, usize)>,
+    /// NULL without a depot role.
+    pub store: *const mk_storage_ops,
+    /// The first four bytes of this radio's public key, which name the
+    /// member's messages. Added in ABI 0.1 after the sketch.
+    pub own_prefix: [u8; 4],
+}
+
+/// Counters and flags. Fields only ever append; `size` is set by the caller
+/// to `sizeof(mk_status)` and the library fills what fits.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct mk_status {
+    pub size: u32,
+    /// `major << 16 | minor`.
+    pub abi_version: u32,
+    /// Bit 0 member, bit 1 depot.
+    pub roles: u8,
+    /// Depot: 0 running, 1 full, 2 stuck (the worst of its channels).
+    pub store_state: u8,
+    pub store_epoch: u16,
+    pub held_packets: u32,
+    /// Running time in seconds at which the oldest held packet arrived.
+    pub oldest_held_s: u32,
+    pub outbox_messages: u32,
+    pub outputs_waiting: u32,
+    pub tx_waiting: u32,
+    pub rx_taken: u32,
+    pub rx_ignored: u32,
+    /// `MK_CAP_*` bits: work this radio does instead of the app.
+    pub capabilities: u64,
+    /// Highest command encoding it reads.
+    pub command_version: u8,
+    /// Bit 0 storage fault.
+    pub faults: u8,
+    pub heap_budget: u32,
+    pub heap_used: u32,
+    pub heap_peak: u32,
+    pub last_error: i32,
+}
+
+/// The node, opaque to C.
+pub struct mk_core {
+    node: Node<PlatformRng>,
+}
+
+static CORE: Racy<Option<mk_core>> = Racy::new(None);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Held for the length of one entry point. A platform callback that calls
+/// back into the library finds it taken and gets `MK_ERR_STATE`.
+struct Entered;
+
+impl Entered {
+    fn new() -> Result<Self, i32> {
+        if BUSY.swap(true, Ordering::Acquire) {
+            Err(MK_ERR_STATE)
+        } else {
+            Ok(Entered)
+        }
+    }
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn now(n: mk_now) -> Now {
+    n.into()
+}
+
+/// Runs `f` on the node `c` names, with the library entered.
+fn with_core<T>(
+    c: *const mk_core,
+    f: impl FnOnce(&mut mk_core) -> Result<T, i32>,
+) -> Result<T, i32> {
+    let _g = Entered::new()?;
+    // SAFETY: single-threaded contract, and `Entered` stops re-entry; the
+    // pointer must be the one `mk_init` returned, the address of the static.
+    let slot = unsafe { &mut *CORE.get() };
+    match slot {
+        Some(core) if core::ptr::eq(core, c) => f(core),
+        _ => Err(MK_ERR_ARG),
+    }
+}
+
+fn done(what: &str, r: Result<(), i32>) -> i32 {
+    match r {
+        Ok(()) => MK_OK,
+        Err(c) => {
+            rt::log(1, format_args!("{what}: error {c}"));
+            c
+        }
+    }
+}
+
+fn slice<'a>(p: *const u8, len: usize) -> Result<&'a [u8], i32> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if p.is_null() {
+        return Err(MK_ERR_ARG);
+    }
+    // SAFETY: the caller promises `len` readable bytes.
+    Ok(unsafe { core::slice::from_raw_parts(p, len) })
+}
+
+/// Copies `src` to `dst` unless it is empty (`dst` may then be NULL).
+unsafe fn put(dst: *mut u8, src: &[u8]) {
+    if !src.is_empty() {
+        // SAFETY: the caller checked `dst` has room for `src.len()`.
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+    }
+}
+
+/// The ABI version the library was built with, `major << 16 | minor`.
+#[unsafe(no_mangle)]
+pub extern "C" fn mk_abi_version() -> u32 {
+    MK_ABI_MAJOR << 16 | MK_ABI_MINOR
+}
+
+/// Reads one `mk_platform` field if the caller's struct is long enough to
+/// hold it, through a raw pointer so a shorter struct is never over-read.
+macro_rules! field {
+    ($p:expr, $size:expr, $f:ident, $t:ty) => {
+        if $size >= core::mem::offset_of!(mk_platform, $f) + core::mem::size_of::<$t>() {
+            // SAFETY: the field lies within the `size` bytes the caller gave.
+            Some(unsafe { core::ptr::addr_of!((*$p).$f).read_unaligned() })
+        } else {
+            None
+        }
+    };
+}
+
+/// Creates the one node. Pass `MK_ABI_MAJOR` and `MK_ABI_MINOR` from the
+/// header; a different major, or minor while the major is 0, is `MK_ERR_ABI`.
+/// Calling it again replaces the node. `random`, `alloc`, `free` and `panic`
+/// are required.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_init(
+    abi_major: u32,
+    abi_minor: u32,
+    platform: *const mk_platform,
+    out: *mut *mut mk_core,
+) -> i32 {
+    if abi_major != MK_ABI_MAJOR || (MK_ABI_MAJOR == 0 && abi_minor != MK_ABI_MINOR) {
+        return MK_ERR_ABI;
+    }
+    if platform.is_null() || out.is_null() {
+        return MK_ERR_ARG;
+    }
+    let Ok(_g) = Entered::new() else {
+        return MK_ERR_STATE;
+    };
+    // SAFETY: non-null; only the first four bytes are read to get `size`.
+    let size = unsafe { core::ptr::addr_of!((*platform).size).read_unaligned() } as usize;
+    // Fields past `size` do not exist for this caller and read as absent.
+    let ctx = field!(platform, size, ctx, *mut c_void);
+    let random = field!(platform, size, random, *const u8).flatten();
+    let alloc = field!(platform, size, alloc, *const u8).flatten();
+    let free = field!(platform, size, free, *const u8).flatten();
+    let budget = field!(platform, size, heap_budget, usize).unwrap_or(0);
+    let log = field!(platform, size, log, *const u8).flatten();
+    let panic = field!(platform, size, panic, *const u8).flatten();
+    let store = field!(platform, size, store, *const u8).unwrap_or(core::ptr::null());
+    let own_prefix = field!(platform, size, own_prefix, [u8; 4]).unwrap_or([0; 4]);
+    if random.is_none() || alloc.is_none() || free.is_none() || panic.is_none() {
+        return MK_ERR_ARG;
+    }
+    let geometry = if store.is_null() {
+        None
+    } else {
+        // SAFETY: non-null; the platform promises a valid struct.
+        let s = unsafe { &*store };
+        Some((s.block_count, s.block_size))
+    };
+    // Drop any earlier node under the old hooks, then install the new ones.
+    // SAFETY: single-threaded contract, `Entered` held.
+    unsafe { *CORE.get() = None };
+    rt::set_hooks(
+        Hooks {
+            ctx: ctx.unwrap_or(core::ptr::null_mut()),
+            random,
+            alloc,
+            free,
+            log,
+            panic,
+        },
+        budget,
+    );
+    // A quarter of the budget bounds the RAM log; the rest is the machines'.
+    let log_cap = (budget != 0).then_some(budget / 4);
+    let node = Node::new(PlatformRng, own_prefix, geometry, log_cap);
+    // SAFETY: single-threaded contract, `Entered` held.
+    let slot = unsafe { &mut *CORE.get() };
+    let core = slot.insert(mk_core { node });
+    // SAFETY: `out` is non-null.
+    unsafe { *out = core };
+    MK_OK
+}
+
+/// Gives back one stored record, before `mk_start`. Records may come before
+/// or after `mk_configure`; they wait for the invite or depot channel they
+/// belong to. A record of a newer format returns `MK_ERR_VERSION`: keep it;
+/// `mk_start` then refuses with `MK_ERR_VERSION` for the whole node.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_restore(
+    c: *mut mk_core,
+    key: *const u8,
+    value: *const u8,
+    len: usize,
+) -> i32 {
+    let r = with_core(c, |core| {
+        let k: [u8; MK_KEY_LEN] = slice(key, MK_KEY_LEN)?.try_into().map_err(|_| MK_ERR_ARG)?;
+        let v = slice(value, len)?;
+        core.node.restore(&node::record_key(&k), v)
+    });
+    done("mk_restore", r)
+}
+
+/// Arms the machines.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_start(c: *mut mk_core, n: mk_now) -> i32 {
+    let r = with_core(c, |core| core.node.start(now(n)));
+    done("mk_start", r)
+}
+
+/// Applies one configuration item; `kind` is `MK_CFG_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_configure(
+    c: *mut mk_core,
+    n: mk_now,
+    kind: u8,
+    bytes: *const u8,
+    len: usize,
+) -> i32 {
+    let r = with_core(c, |core| {
+        core.node.configure(now(n), kind, slice(bytes, len)?)
+    });
+    done("mk_configure", r)
+}
+
+/// A user action, encoded as in the command format (first byte `MK_FORMAT`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_command(c: *mut mk_core, n: mk_now, cmd: *const u8, len: usize) -> i32 {
+    let r = with_core(c, |core| core.node.command(now(n), slice(cmd, len)?));
+    done("mk_command", r)
+}
+
+/// Every raw packet the radio decodes. Returns `MK_RX_IGNORED`,
+/// `MK_RX_TAKEN` or an error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_rx(
+    c: *mut mk_core,
+    n: mk_now,
+    raw: *const u8,
+    len: usize,
+    snr_x4: i8,
+    rssi_dbm: i16,
+) -> i32 {
+    let r = with_core(c, |core| {
+        core.node.on_rx(now(n), slice(raw, len)?, snr_x4, rssi_dbm)
+    });
+    match r {
+        Ok(true) => MK_RX_TAKEN,
+        Ok(false) => MK_RX_IGNORED,
+        Err(e) => done("mk_rx", Err(e)),
+    }
+}
+
+/// Runs what is due. Call it when the clock reaches `mk_next_deadline` and
+/// after any other call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_tick(c: *mut mk_core, n: mk_now) -> i32 {
+    let r = with_core(c, |core| core.node.tick(now(n)));
+    done("mk_tick", r)
+}
+
+/// When to call `mk_tick` next, in monotonic ms, or `MK_NO_DEADLINE`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_next_deadline(c: *const mk_core) -> u64 {
+    with_core(c, |core| Ok(core.node.next_deadline()))
+        .map_or(MK_NO_DEADLINE, |d| d.unwrap_or(MK_NO_DEADLINE))
+}
+
+/// Takes the next output. Returns 1 and fills the item, 0 if none is
+/// waiting, or an error. `key` is untouched for events. After a persist
+/// nothing more comes until `mk_persist_done`. On `MK_ERR_BUFFER` the item
+/// stays queued and `*len` is the size it needs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_poll_output(
+    c: *mut mk_core,
+    kind: *mut u8,
+    key: *mut u8,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> i32 {
+    let r = with_core(c, |core| {
+        if kind.is_null() || key.is_null() || len.is_null() || (buf.is_null() && cap > 0) {
+            return Err(MK_ERR_ARG);
+        }
+        match core.node.poll_output(cap) {
+            Err(MK_ERR_BUFFER) => {
+                // SAFETY: `len` is non-null.
+                unsafe { *len = core.node.needed() };
+                Err(MK_ERR_BUFFER)
+            }
+            Err(e) => Err(e),
+            Ok(None) => Ok(0),
+            Ok(Some(o)) => {
+                // SAFETY: pointers checked; `cap` bytes are writable and the
+                // value fits.
+                unsafe {
+                    *kind = o.kind;
+                    if o.kind == MK_OUT_PERSIST {
+                        put(key, &o.key);
+                    }
+                    put(buf, &o.value);
+                    *len = o.value.len();
+                }
+                Ok(1)
+            }
+        }
+    });
+    r.unwrap_or_else(|e| done("mk_poll_output", Err(e)))
+}
+
+/// Answers the last persist: `ok` only once the record is durable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_persist_done(c: *mut mk_core, n: mk_now, ok: bool) -> i32 {
+    let r = with_core(c, |core| core.node.persist_done(now(n), ok));
+    done("mk_persist_done", r)
+}
+
+/// Takes the next packet to transmit, in transmit order. Returns 1 and
+/// fills it, 0 if none is due, or an error. `tx_class` is `MK_TX_*`. On
+/// `MK_ERR_BUFFER` the packet stays queued and `*len` is its size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_poll_tx(
+    c: *mut mk_core,
+    n: mk_now,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+    tx_class: *mut u8,
+) -> i32 {
+    let r = with_core(c, |core| {
+        if len.is_null() || tx_class.is_null() || (buf.is_null() && cap > 0) {
+            return Err(MK_ERR_ARG);
+        }
+        match core.node.poll_transmit(now(n), cap) {
+            Err(MK_ERR_BUFFER) => {
+                // SAFETY: `len` is non-null.
+                unsafe { *len = core.node.needed() };
+                Err(MK_ERR_BUFFER)
+            }
+            Err(e) => Err(e),
+            Ok(None) => Ok(0),
+            Ok(Some(t)) => {
+                // SAFETY: pointers checked; `cap` bytes are writable and the
+                // packet fits.
+                unsafe {
+                    put(buf, &t.raw);
+                    *len = t.raw.len();
+                    *tx_class = t.class;
+                }
+                Ok(1)
+            }
+        }
+    });
+    r.unwrap_or_else(|e| done("mk_poll_tx", Err(e)))
+}
+
+/// Added after the sketch. If the packet `mk_poll_tx` last returned is an
+/// outbox packet, returns 1 and its handle: report it on air with the
+/// transmitted command. Returns 0 otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_last_tx_handle(c: *const mk_core, handle: *mut u32) -> i32 {
+    with_core(c, |core| {
+        if handle.is_null() {
+            return Err(MK_ERR_ARG);
+        }
+        Ok(match core.node.last_handle() {
+            Some(h) => {
+                // SAFETY: non-null.
+                unsafe { *handle = h };
+                1
+            }
+            None => 0,
+        })
+    })
+    .unwrap_or_else(|e| e)
+}
+
+/// Fills a status record.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) -> i32 {
+    let r = with_core(c, |core| {
+        if out.is_null() {
+            return Err(MK_ERR_ARG);
+        }
+        let node = &core.node;
+        let d = node.depot_summary();
+        let m = node.member_status().unwrap_or_default();
+        let (used, peak, budget) = rt::heap();
+        let mut caps = 0;
+        if node.roles() & 1 != 0 {
+            caps |= MK_CAP_OUTBOX | MK_CAP_MEMBER_SYNC;
+        }
+        if node.roles() & 2 != 0 {
+            caps |= MK_CAP_DEPOT;
+        }
+        let mut s = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            abi_version: mk_abi_version(),
+            roles: node.roles(),
+            store_state: d.state,
+            store_epoch: d.epoch,
+            held_packets: d.held,
+            oldest_held_s: d.oldest_s,
+            outbox_messages: m.outbox_messages,
+            outputs_waiting: d.outputs + m.outputs_waiting,
+            tx_waiting: d.pending + m.tx_waiting,
+            rx_taken: node.counters.rx_taken,
+            rx_ignored: node.counters.rx_ignored,
+            capabilities: caps,
+            command_version: codec::FORMAT,
+            faults: u8::from(m.storage_fault),
+            heap_budget: budget as u32,
+            heap_used: used as u32,
+            heap_peak: peak as u32,
+            last_error: node.counters.last_error,
+        };
+        // SAFETY: non-null; only the caller's `size` bytes are written.
+        unsafe {
+            let have = core::ptr::addr_of!((*out).size).read_unaligned() as usize;
+            let want = have.min(core::mem::size_of::<mk_status>());
+            if want < 4 {
+                return Err(MK_ERR_ARG);
+            }
+            s.size = want as u32;
+            core::ptr::copy_nonoverlapping(
+                (&s as *const mk_status).cast::<u8>(),
+                out.cast::<u8>(),
+                want,
+            );
+        }
+        Ok(())
+    });
+    done("mk_status_read", r)
+}
+
+#[cfg(test)]
+mod tests;

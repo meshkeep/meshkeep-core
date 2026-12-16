@@ -1,8 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["crates/meshkeep-core", "crates/meshkeep-companion", "crates/meshkeep-host", "crates/meshkeep-vectors"]
+members = ["crates/meshkeep-core", "crates/meshkeep-companion", "crates/meshkeep-host", "crates/meshkeep-vectors", "crates/meshkeep-ffi"]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/meshkeep/meshkeep-core"
+
+# The profile firmware and the C test build meshkeep-ffi with (ABI doc: opt-level
+# s, fat LTO, one codegen unit, abort on panic). Not the release profile, so
+# the host crates keep theirs.
+[profile.firmware]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

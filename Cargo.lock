@@ -258,6 +258,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshkeep-ffi"
+version = "0.0.0"
+dependencies = [
+ "heapless",
+ "meshkeep-core",
+ "rand_core",
+]
+
+[[package]]
 name = "meshkeep-host"
 version = "0.0.0"
 dependencies = [
