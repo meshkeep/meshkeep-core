@@ -1398,6 +1398,36 @@ mod push {
     }
 
     #[test]
+    fn decodes_are_bounded_per_round_across_guesses() {
+        use crate::fec::push::MAX_DECODES;
+        let (mut h, d) = lacking(10);
+        h.next_request(&d);
+        // The batch packet is missed and forgeries arrive under five batch
+        // IDs with K = 1, so guesses keep being dropped and made afresh.
+        for i in 0..400u32 {
+            let mut symbol = heapless::Vec::new();
+            symbol.resize(41, (i % 251) as u8 + 1).unwrap();
+            let sym = crate::link::PushSymbol {
+                batch_id: 0x9000 + (i % 5) as u16,
+                esi: 1 + (i / 5) as u16,
+                k: 1,
+                t: 41,
+                symbol,
+            };
+            let p = seal_push_symbol(&d.keys(), d.id, d.epoch, &sym, 0).unwrap();
+            h.heard(&link_raw(&p, &empty_path()));
+            h.advance(0);
+            let Some(round) = &h.ms.push else {
+                break;
+            };
+            assert!(round.decodes <= MAX_DECODES);
+        }
+        // The round ran out of decodes and fell back to gets.
+        assert!(h.ms.push.is_none());
+        assert_ne!(h.ms.state(), SyncState::Pushing);
+    }
+
+    #[test]
     fn eight_lacking_use_gets() {
         let (mut h, d) = lacking(8);
         let (out, _) = h.next_request(&d);

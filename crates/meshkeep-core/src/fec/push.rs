@@ -366,6 +366,11 @@ impl BatchDecoder {
             && (self.fresh || self.next < self.sets.len())
     }
 
+    /// Decodes run so far.
+    pub fn decodes(&self) -> u16 {
+        self.spent
+    }
+
     /// The batch was not recovered within [`MAX_DECODES`] decodes.
     pub fn spent(&self) -> bool {
         self.done.is_none() && self.spent >= MAX_DECODES

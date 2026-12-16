@@ -92,6 +92,8 @@ const DECODES_PER_CALL: usize = 2;
 /// so a forged first symbol cannot pin them.
 #[cfg(feature = "raptorq")]
 const MAX_GUESSES: usize = 4;
+#[cfg(feature = "raptorq")]
+use crate::fec::push::MAX_DECODES;
 /// Recent payloads kept to pre-fill a push batch's source symbols.
 #[cfg(feature = "raptorq")]
 const PAYLOAD_CACHE: usize = 32;
@@ -325,6 +327,9 @@ struct PushRound {
     decoders: Vec<crate::fec::push::BatchDecoder>,
     /// Decoding is left over: tick again at this time.
     busy_at: Option<Millis>,
+    /// Decodes run this round, by every decoder it has had: at most
+    /// [`MAX_DECODES`](crate::fec::push::MAX_DECODES).
+    decodes: u16,
     /// Needs sent or suppressed.
     rounds: u8,
     /// When to decide on the next need.
@@ -1005,6 +1010,7 @@ impl MemberSync {
                     self.push = Some(PushRound {
                         decoders: Vec::new(),
                         busy_at: None,
+                        decodes: 0,
                         rounds: 0,
                         need_at: None,
                         suppressed: false,
@@ -1767,6 +1773,7 @@ impl MemberSync {
         self.push = Some(PushRound {
             decoders: alloc::vec![decoder],
             busy_at: None,
+            decodes: 0,
             rounds: 0,
             need_at: Some(now.saturating_add(between(
                 rng,
@@ -1879,15 +1886,22 @@ impl MemberSync {
         };
         // Without the batch packet, opening each payload is what tells a
         // decode spoiled by a forged push symbol from the batch.
-        let decoded = round
-            .decoders
-            .iter_mut()
-            .find(|d| d.busy())
-            .and_then(|d| d.decode_with(|p| opens(keys, p), DECODES_PER_CALL));
+        let left = usize::from(MAX_DECODES.saturating_sub(round.decodes));
+        let mut decoded = None;
+        if let Some(d) = round.decoders.iter_mut().find(|d| d.busy())
+            && left > 0
+        {
+            let before = d.decodes();
+            decoded = d.decode_with(|p| opens(keys, p), DECODES_PER_CALL.min(left));
+            round.decodes = round
+                .decodes
+                .saturating_add(d.decodes().saturating_sub(before));
+        }
         if decoded.is_none() {
-            let busy = round.decoders.iter().any(|d| d.busy());
+            let spent = round.decodes >= MAX_DECODES;
+            let busy = !spent && round.decoders.iter().any(|d| d.busy());
             round.busy_at = busy.then_some(now);
-            if !busy && round.lead().is_some_and(|d| d.spent()) {
+            if spent || (!busy && round.lead().is_some_and(|d| d.spent())) {
                 // Too many decodes failed: get what is lacking instead.
                 self.push_fallback(now, paths, rng, out);
                 return;
