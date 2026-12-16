@@ -141,7 +141,12 @@ unsafe impl GlobalAlloc for PlatformAlloc {
         let p = unsafe { f(h.ctx, l.size(), l.align()) } as *mut u8;
         if !p.is_null() {
             let now = USED.fetch_add(l.size(), Ordering::Relaxed) + l.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
+            // Load and store, not `fetch_max`: Espressif's LLVM (Rust 1.93)
+            // drops a branch label when it expands an atomic max on Xtensa
+            // ("Undefined temporary symbol"). One thread calls the ABI.
+            if now > PEAK.load(Ordering::Relaxed) {
+                PEAK.store(now, Ordering::Relaxed);
+            }
         }
         p
     }
