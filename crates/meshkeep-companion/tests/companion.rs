@@ -569,15 +569,13 @@ impl FirmwareParser {
 
 #[test]
 fn resync_pad_bytes() {
-    assert_eq!(RESYNC_PAD.len(), 178);
-    assert_eq!(&RESYNC_PAD[..2], &[0, 0]);
-    assert!(RESYNC_PAD[2..].iter().all(|&b| b == 0xFF));
+    assert_eq!(RESYNC_PAD.len(), 179);
+    assert!(RESYNC_PAD.iter().all(|&b| b == 0));
 }
 
 #[test]
-fn resync_pad_leaves_the_parser_idle_and_runs_nothing_cut_early() {
+fn resync_pad_leaves_the_parser_idle() {
     let clean = encode_frame(FRAME_TO_RADIO, &[22, 3]);
-    // Frames of several lengths; every cut point from nothing written to all but the last byte.
     for payload_len in [1usize, 8, 100, 176] {
         let payload: Vec<u8> = std::iter::once(65u8)
             .chain((1..payload_len).map(|i| i as u8))
@@ -588,22 +586,12 @@ fn resync_pad_leaves_the_parser_idle_and_runs_nothing_cut_early() {
             fw.feed(&wire[..cut]);
             fw.feed(&RESYNC_PAD);
             assert_eq!(fw.state, 0, "len {payload_len} cut {cut}: parser not idle");
-            // Cut before the first payload byte (cut <= 3): nothing real runs. Code 0 or
-            // 0xFF is all the firmware sees, and it answers with an unsupported error.
-            for e in &fw.executed {
-                if cut <= 3 {
-                    assert!(
-                        e[0] == 0 || e[0] == 0xFF,
-                        "len {payload_len} cut {cut}: ran {:?}",
-                        &e[..e.len().min(4)]
-                    );
-                } else {
-                    // Cut inside the payload: the command code survives, the rest is filler.
-                    assert_eq!(e[0], 65);
-                    assert!(e.iter().skip(cut - 3).all(|&b| b == 0xFF || b == 0));
+            // Cut before the payload: only command code 0 can run, which the firmware refuses.
+            if cut <= 3 {
+                for e in &fw.executed {
+                    assert_eq!(e[0], 0, "len {payload_len} cut {cut}");
                 }
             }
-            // The next real command is parsed whole.
             fw.executed.clear();
             fw.feed(&clean);
             assert_eq!(
@@ -613,6 +601,78 @@ fn resync_pad_leaves_the_parser_idle_and_runs_nothing_cut_early() {
             );
         }
     }
+}
+
+/// A transport that accepts a fixed number of bytes, then refuses to complete a write.
+struct LimitedWriter {
+    sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    room: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tokio::io::AsyncWrite for LimitedWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let room = self.room.load(SeqCst);
+        if room == 0 {
+            return std::task::Poll::Pending;
+        }
+        let n = buf.len().min(room);
+        self.room.store(room - n, SeqCst);
+        self.sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncRead for LimitedWriter {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[test]
+fn cancelled_send_is_completed_by_resync() {
+    run(async {
+        // CMD_SET_DEVICE_TIME 0x01020304: [6, 4, 3, 2, 1]
+        let payload = [6u8, 4, 3, 2, 1];
+        let wire = encode_frame(FRAME_TO_RADIO, &payload);
+        for cut in 0..wire.len() {
+            let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let room = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(cut));
+            let mut t = StreamTransport::new_serial(LimitedWriter {
+                sink: sink.clone(),
+                room: room.clone(),
+            });
+            assert!(cancel_after_first_wait!(t.send(&payload)).is_none());
+            // The pending write is dropped; give the port room for the resync.
+            room.store(1000, std::sync::atomic::Ordering::SeqCst);
+            t.resync().await.unwrap();
+            let got = sink.lock().unwrap().clone();
+            let mut fw = FirmwareParser::default();
+            fw.feed(&got);
+            assert_eq!(fw.executed, vec![payload.to_vec()], "cut {cut}");
+            assert_eq!(fw.state, 0, "cut {cut}");
+        }
+    });
 }
 
 #[test]

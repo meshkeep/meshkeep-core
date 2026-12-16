@@ -23,19 +23,19 @@ pub trait Transport: Send {
     }
 }
 
-/// Bytes `resync` writes on serial, from any firmware parser state (ArduinoSerialInterface.cpp:44-70).
-/// Two zeros: a header cut after `<` reads as a zero length frame and is dropped; a cut after the
-/// low length byte completes the header and the zeros become command code 0, which the firmware
-/// refuses (MyMesh.cpp:2051). Then 176 bytes of 0xFF, the largest frame: they finish any partial
-/// frame, are ignored when the parser is idle (not `<`), and fill the arguments of a command cut
-/// mid-payload with values the firmware's range checks refuse (radio params, raw packets).
-/// A command already cut after its code byte still runs, with those arguments.
-pub const RESYNC_PAD: [u8; 2 + 176] = {
-    let mut p = [0xFFu8; 2 + 176];
-    p[0] = 0;
-    p[1] = 0;
-    p
-};
+/// Bytes `resync` writes on serial after any unsent tail: zeros, enough to finish the largest
+/// frame (3 header bytes and 176 payload). Zeros are ignored when the parser is idle (they are
+/// not `<`). They drop a header cut short, and complete a payload cut short (ArduinoSerialInterface.cpp:44-70).
+/// A length header above 179 left by noise or another writer is not cleared.
+///
+/// The pad covers a frame left half sent by a previous process. A command cut after its code byte
+/// then runs with zero arguments: set_device_time (refused, time in the past), set_tuning_params
+/// (rx delay 0, airtime factor 0), set_radio_tx_power (0 dBm, accepted and saved), set_channel
+/// (an empty name and zero secret; slot 0 if cut right after the code) and send_raw_packet
+/// (can transmit a packet of zeros when cut after a header byte). Set_radio_params is refused
+/// at every cut except just before its repeat byte. A frame cut in the current process is
+/// completed with its own bytes instead (`StreamTransport::resync`), so none of this applies.
+pub const RESYNC_PAD: [u8; 3 + 176] = [0u8; 3 + 176];
 
 /// Longest header-declared length treated as a real frame. Frames above 176 bytes are
 /// returned whole so the client can reject them; longer is line noise and is skipped.
@@ -48,9 +48,12 @@ const SERIAL_BAUD: u32 = 115_200;
 pub struct StreamTransport<S> {
     io: S,
     buf: Vec<u8>,
-    /// Serial only: `resync` writes `RESYNC_PAD` to finish a frame the firmware may be holding.
-    /// TCP has no partial frames to finish, and a poisoned TCP connection must be replaced.
-    pad_on_resync: bool,
+    /// Serial: `resync` finishes any frame the firmware may be holding. TCP has no partial
+    /// frames, and a poisoned TCP connection must be replaced.
+    is_serial: bool,
+    /// Bytes of the frame being sent that are not yet written. After a cancelled `send`,
+    /// `resync` writes them so the command completes as intended.
+    unsent: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
@@ -58,14 +61,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
         StreamTransport {
             io,
             buf: Vec::new(),
-            pad_on_resync: false,
+            is_serial: false,
+            unsent: Vec::new(),
         }
     }
 
     /// A stream with serial semantics: `resync` pads out a partial frame the firmware may hold.
     pub fn new_serial(io: S) -> Self {
         StreamTransport {
-            pad_on_resync: true,
+            is_serial: true,
             ..Self::new(io)
         }
     }
@@ -108,15 +112,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> {
     async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.io
-            .write_all(&encode_frame(FRAME_TO_RADIO, frame))
-            .await?;
+        self.unsent = encode_frame(FRAME_TO_RADIO, frame);
+        while !self.unsent.is_empty() {
+            // write is cancel-safe: if dropped, nothing was written and `unsent` is exact.
+            let n = self.io.write(&self.unsent).await?;
+            self.unsent.drain(..n);
+        }
         self.io.flush().await
     }
 
     async fn resync(&mut self) -> io::Result<()> {
         self.buf.clear();
-        if self.pad_on_resync {
+        if self.is_serial {
+            if !self.unsent.is_empty() {
+                let tail = std::mem::take(&mut self.unsent);
+                self.io.write_all(&tail).await?;
+            }
             self.io.write_all(&RESYNC_PAD).await?;
             self.io.flush().await?;
         }
@@ -124,7 +135,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> 
     }
 
     fn resync_recovers_poison(&self) -> bool {
-        self.pad_on_resync
+        self.is_serial
     }
 
     async fn recv(&mut self) -> io::Result<Vec<u8>> {
