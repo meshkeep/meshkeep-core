@@ -6,7 +6,13 @@ license.workspace = true
 repository.workspace = true
 description = "Meshkeep host depot: file-backed storage and a depot on a stock companion"
 
+[[bin]]
+name = "mkhost"
+path = "src/main.rs"
+
 [dependencies]
+qrcode = { version = "0.14", default-features = false }
+heapless = { version = "0.8", default-features = false }
 meshkeep-core = { path = "../meshkeep-core", features = ["std", "raptorq"] }
 meshkeep-companion = { path = "../meshkeep-companion" }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
@@ -15,4 +21,3 @@ tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
-heapless = { version = "0.8", default-features = false }

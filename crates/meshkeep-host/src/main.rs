@@ -1,16 +1,17 @@
 //! `mkhost`: Meshkeep host tools.
 
-use meshkeep_host::{client_cmd, depot_cmd};
+use meshkeep_host::{client_cmd, depot_cmd, invite_cmd};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("provision") => depot_cmd::cmd_provision(&args[1..]),
+        Some("invite") => invite_cmd::cmd_invite(&args[1..]),
         Some("depot") => depot_cmd::cmd_depot(&args[1..]).await,
         Some("client") => client_cmd::cmd_client(&args[1..]).await.map_err(|e| depot_cmd::CmdError::Usage(e.to_string())),
         _ => Err(depot_cmd::CmdError::Usage(
-            "usage: mkhost provision --invite <MESHKEEP:...> --out <file> [--area <size:hex>]...\n       mkhost depot --config <file> --radio <serial path or host:port> --data <dir>\n       mkhost client [--state <dir>] (--tcp <host:port> | --serial <path>) join|send|watch|status|history"
+            "usage: mkhost provision --invite <MESHKEEP:...> --out <file> [--area <size:hex>]...\n       mkhost invite create --event <name> --from <YYYY-MM-DD> --until <YYYY-MM-DD> [--espnow-channel <1-13>] [--out <file>]\n       mkhost invite reissue --in <file> --add-depot <id> [--out <file>]\n       mkhost depot --config <file> --radio <serial path or host:port> --data <dir>\n       mkhost client [--state <dir>] (--tcp <host:port> | --serial <path>) join|send|watch|status|history"
                 .into(),
         )),
     };
