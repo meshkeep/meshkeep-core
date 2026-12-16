@@ -66,6 +66,12 @@ fn rng() -> Xorshift {
 struct Wire {
     incoming: VecDeque<Vec<u8>>,
     sent: Vec<Vec<u8>>,
+    /// The next this many raw sends are answered `ERR_CODE_TABLE_FULL`.
+    table_full: u32,
+    /// Sends fail with an I/O error while set.
+    io_down: bool,
+    /// An empty queue waits for ever instead of ending the stream.
+    hold: bool,
 }
 
 /// Answers every command with `RESP_CODE_OK` and records it; pushes queued by
@@ -90,6 +96,18 @@ impl FakeCompanion {
             .collect()
     }
 
+    fn table_full(&self, n: u32) {
+        self.0.lock().unwrap().table_full = n;
+    }
+
+    fn hold(&self) {
+        self.0.lock().unwrap().hold = true;
+    }
+
+    fn io_down(&self, down: bool) {
+        self.0.lock().unwrap().io_down = down;
+    }
+
     fn sent_packets(&self) -> Vec<RawPacket> {
         self.sent_raw()
             .iter()
@@ -101,17 +119,28 @@ impl FakeCompanion {
 impl Transport for FakeCompanion {
     async fn send(&mut self, frame: &[u8]) -> std::io::Result<()> {
         let mut w = self.0.lock().unwrap();
+        if w.io_down {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
         w.sent.push(frame.to_vec());
-        w.incoming.push_front(vec![0]);
+        if frame[0] == 65 && w.table_full > 0 {
+            w.table_full -= 1;
+            w.incoming.push_front(vec![1, 3]);
+        } else {
+            w.incoming.push_front(vec![0]);
+        }
         Ok(())
     }
     async fn recv(&mut self) -> std::io::Result<Vec<u8>> {
-        self.0
-            .lock()
-            .unwrap()
-            .incoming
-            .pop_front()
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+        let (frame, hold) = {
+            let mut w = self.0.lock().unwrap();
+            (w.incoming.pop_front(), w.hold)
+        };
+        match frame {
+            Some(f) => Ok(f),
+            None if hold => std::future::pending().await,
+            None => Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        }
     }
 }
 
@@ -606,5 +635,204 @@ async fn a_replay_the_machine_cannot_fit_is_logged_and_not_sent() {
     assert_eq!(limit.len(), 1, "{lines:?}");
     assert!(limit[0].contains("what=replay count=1"), "{}", limit[0]);
     assert!(limit[0].contains("path=32 max_payload=140"), "{}", limit[0]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn tx(priority: Priority, n: u8) -> DepotOutput {
+    DepotOutput::Transmit {
+        priority,
+        raw: raw_direct(4, 20 + usize::from(n)),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_radio_queue_keeps_the_output_and_retries_with_backoff() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.radio.table_full(2);
+    rig.host.apply(vec![tx(Priority::Replay, 0)]).await.unwrap();
+    assert_eq!(rig.host.queued_len(), 1);
+    assert_eq!(rig.radio.sent_raw().len(), 1, "one attempt, refused");
+    let lines = rig.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("limit tx-queue-full") && l.contains("retry_ms=250")),
+        "{lines:?}"
+    );
+    // The retry time is part of the host's deadline.
+    assert!(rig.host.next_deadline().unwrap() <= 250);
+
+    // Too early: no attempt.
+    rig.clock.advance(249);
+    rig.host.tick().await.unwrap();
+    assert_eq!(rig.radio.sent_raw().len(), 1);
+
+    // Due: refused again, the wait doubles.
+    rig.clock.advance(1);
+    rig.host.tick().await.unwrap();
+    assert_eq!(rig.radio.sent_raw().len(), 2);
+    assert_eq!(rig.host.queued_len(), 1);
+    assert!(rig.host.next_deadline().unwrap() <= 250 + 500);
+    assert!(rig.lines().iter().any(|l| l.contains("retry_ms=500")));
+
+    // Accepted on the third attempt; nothing is lost and the wait resets.
+    rig.clock.advance(500);
+    rig.host.tick().await.unwrap();
+    assert_eq!(rig.radio.sent_raw().len(), 3);
+    assert_eq!(rig.host.queued_len(), 0);
+    assert!(rig.lines().iter().any(|l| l.starts_with("tx prio=2")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_radio_queue_holds_back_everything_after_it_in_order() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.radio.table_full(1);
+    rig.host
+        .apply(vec![
+            tx(Priority::Replay, 2),
+            tx(Priority::Status, 1),
+            tx(Priority::Announce, 3),
+        ])
+        .await
+        .unwrap();
+    // The status went first and was refused; the others were not tried.
+    assert_eq!(rig.radio.sent_raw().len(), 1);
+    assert_eq!(rig.host.queued_len(), 3);
+    rig.clock.advance(250);
+    rig.host.tick().await.unwrap();
+    let sent = rig.radio.sent_raw();
+    let lens: Vec<usize> = sent.iter().map(|(_, r)| r.len()).collect();
+    // Refused status again at the front, then status, announce, replay.
+    assert_eq!(lens[1..], [2 + 4 + 21, 2 + 4 + 23, 2 + 4 + 22]);
+    assert_eq!(rig.host.queued_len(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn outputs_stay_queued_when_the_connection_fails_and_go_after_reconnect() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.radio.io_down(true);
+    let r = rig
+        .host
+        .apply(vec![tx(Priority::Status, 1), tx(Priority::Replay, 2)])
+        .await;
+    assert!(r.is_err());
+    assert_eq!(rig.host.queued_len(), 2);
+    assert!(rig.radio.sent_raw().is_empty());
+
+    // A new connection to the same host keeps what was queued.
+    let radio = FakeCompanion::default();
+    let comp = Companion::with_clock(radio.clone(), rig.clock.clone(), Some(5000));
+    rig.host.set_companion(comp);
+    rig.host.tick().await.unwrap();
+    let lens: Vec<usize> = radio.sent_raw().iter().map(|(_, r)| r.len()).collect();
+    assert_eq!(lens, [2 + 4 + 21, 2 + 4 + 22]);
+    assert_eq!(rig.host.queued_len(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_malformed_companion_frame_is_skipped_and_the_run_goes_on() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    // A log push too short to hold its header, then a good one.
+    rig.radio.push(vec![0x88, 1]);
+    let p = grp(5);
+    let mut frame = vec![0x88, 20u8, (-80i8) as u8];
+    frame.extend_from_slice(&p.encode().unwrap());
+    rig.radio.push(frame);
+    let r = rig.host.run().await;
+    assert!(matches!(
+        r,
+        Err(CmdError::Companion(meshkeep_companion::Error::Closed))
+    ));
+    let lines = rig.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("rx skip bad frame"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+    let (list, _) = rig
+        .host
+        .depot_mut()
+        .store_mut()
+        .list_since(0, 0, 32)
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn run_wakes_for_the_retry_of_a_full_radio_queue() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.host.tick().await.unwrap();
+    // The machine itself has nothing due for a long time, so only the retry can wake the loop.
+    assert!(
+        rig.host
+            .depot()
+            .next_deadline()
+            .is_none_or(|d| d > rig.clock.now_ms() + 10_000)
+    );
+    rig.radio.table_full(1);
+    rig.host.apply(vec![tx(Priority::Replay, 0)]).await.unwrap();
+    assert_eq!(rig.radio.sent_raw().len(), 1);
+    rig.radio.hold();
+    let radio = rig.radio.clone();
+    let clock = rig.clock.clone();
+    let mut run = Box::pin(rig.host.run());
+    let mut step = async |ms: u64| {
+        clock.advance(ms);
+        for _ in 0..20 {
+            tokio::select! {
+                biased;
+                r = &mut run => panic!("run ended: {r:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    };
+    step(0).await;
+    step(249).await;
+    assert_eq!(radio.sent_raw().len(), 1, "not before the backoff");
+    step(1).await;
+    assert_eq!(radio.sent_raw().len(), 2, "retried at the backoff time");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_queue_is_capped_and_drops_the_lowest_priority_oldest() {
+    let dir = temp_dir();
+    let mut rig = start(&dir);
+    rig.radio.io_down(true);
+    let mut outs = vec![tx(Priority::Status, 1)];
+    outs.extend((0..64).map(|_| tx(Priority::PushSymbol, 2)));
+    outs.push(tx(Priority::Announce, 3));
+    assert!(rig.host.apply(outs).await.is_err());
+    assert_eq!(rig.host.queued_len(), 64);
+    let lines = rig.lines();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("limit tx-queue-drop"))
+            .count(),
+        2,
+        "{lines:?}"
+    );
+    // The status and announcement survive; push symbols were dropped.
+    let radio = FakeCompanion::default();
+    let comp = Companion::with_clock(radio.clone(), rig.clock.clone(), Some(5000));
+    rig.host.set_companion(comp);
+    rig.host.apply(vec![]).await.unwrap();
+    let sent = radio.sent_raw();
+    assert_eq!(sent.len(), 64);
+    assert_eq!(sent[0].1.len(), 2 + 4 + 21);
+    assert_eq!(sent[1].1.len(), 2 + 4 + 23);
     let _ = fs::remove_dir_all(&dir);
 }

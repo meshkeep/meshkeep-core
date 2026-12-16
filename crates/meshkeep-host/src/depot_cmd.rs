@@ -7,11 +7,17 @@
 //! keyed record. Clock, randomness and transport are parameters.
 //!
 //! Companion limits (bench, Known limits of the host depot): the radio pushes
-//! no packet over 173 raw bytes, so those are never seen and cannot be logged
-//! one by one; a packet of exactly 173 bytes is logged as at the limit. A send is
-//! limited to 174 raw bytes, 172 - P of payload along a path of P bytes; an
-//! output over that is logged and not sent. Each case has its own log line
-//! (`limit rx-cap`, `limit tx-too-long`).
+//! no packet over 173 raw bytes, so longer ones are never seen and cannot be
+//! logged one by one; a push of exactly 173 bytes may have been cut, and is
+//! logged as such. A send is limited to 174 raw bytes, 172 - P of payload along
+//! a path of P bytes; an output over that is logged and not sent. A full radio
+//! transmit queue (`ERR_CODE_TABLE_FULL`) is not a loss: the output stays
+//! queued and is retried with a growing delay. Outputs also stay queued when
+//! the connection fails, and go out after the reconnect; a send that timed out
+//! may already have gone out, so it can be sent twice. At most 64 are kept:
+//! past that the lowest-priority entry, oldest first, is dropped with a
+//! `limit tx-queue-drop` line. Each case has its own
+//! log line (`limit rx-cap`, `limit tx-too-long`, `limit tx-queue-full`).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -19,8 +25,9 @@ use std::io::{self, Write as _};
 use std::path::{Path as FsPath, PathBuf};
 
 use meshkeep_companion::{Companion, Error as CompError, Event, StreamTransport, Transport};
+use meshkeep_core::depot::store::Recovery;
 use meshkeep_core::depot::{
-    Depot, DepotOutput, DepotPersist, DepotState, MAX_AREA_PATHS, Omitted, Provisioning,
+    Depot, DepotOutput, DepotPersist, DepotState, MAX_AREA_PATHS, Omitted, Priority, Provisioning,
 };
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, Invite, MAX_APP_RX_LOG, MAX_APP_TX, MemberKeys, Path,
@@ -35,6 +42,13 @@ use crate::filestore::{Config, FileStore};
 pub const DEFAULT_BLOCKS: u32 = 256;
 const STORE_FILE: &str = "store.img";
 const PERSIST_FILE: &str = "channel.persist";
+/// `ERR_CODE_TABLE_FULL`: the radio's transmit queue has no room.
+const ERR_TABLE_FULL: u8 = 3;
+/// First wait after a full radio queue, doubled up to [`QUEUE_RETRY_MAX_MS`].
+const QUEUE_RETRY_MS: u64 = 250;
+/// Most transmissions kept waiting for the radio.
+const QUEUE_MAX: usize = 64;
+const QUEUE_RETRY_MAX_MS: u64 = 4_000;
 
 #[derive(Debug)]
 pub enum CmdError {
@@ -50,6 +64,7 @@ impl std::fmt::Display for CmdError {
         match self {
             CmdError::Usage(s) | CmdError::Config(s) | CmdError::Store(s) => f.write_str(s),
             CmdError::Io(e) => write!(f, "io: {e}"),
+            CmdError::Companion(e @ CompError::Radio(_)) => write!(f, "{e}"),
             CmdError::Companion(e) => write!(f, "radio: {e}"),
         }
     }
@@ -191,7 +206,8 @@ pub fn provisioning_from_toml(text: &str) -> Result<Provisioning, CmdError> {
         b.push(p.path_len_byte());
         b.extend_from_slice(p.bytes());
     }
-    Provisioning::from_bytes(&b).map_err(|e| CmdError::Config(format!("provisioning: {e:?}")))
+    Provisioning::from_bytes(&b)
+        .map_err(|_| CmdError::Config("provisioning fields are invalid".into()))
 }
 
 /// The provisioning for a new random depot ID on the invite's channel. The
@@ -201,8 +217,8 @@ pub fn provision(
     areas: &[String],
     rng: &mut impl RngCore,
 ) -> Result<Provisioning, CmdError> {
-    let invite =
-        Invite::from_text(invite_text).map_err(|e| CmdError::Config(format!("invite: {e:?}")))?;
+    let invite = Invite::from_text(invite_text)
+        .map_err(|_| CmdError::Config("invite is not valid".into()))?;
     let mut area_paths = Vec::new();
     for a in areas {
         area_paths.push(parse_path(a)?);
@@ -236,6 +252,13 @@ pub struct DepotHost<T: Transport, C: HostClock, R: RngCore> {
     depot: Depot<FileStore>,
     persist_path: PathBuf,
     log: LogFn,
+    /// Transmissions not yet sent, in machine order: the radio queue was full
+    /// or the connection failed. Sent first on the next apply.
+    queued: Vec<(Priority, Vec<u8>)>,
+    /// Local time before which the radio's full queue is not tried again.
+    retry_at: Option<u64>,
+    /// The wait after the next full-queue answer.
+    retry_ms: u64,
 }
 
 impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
@@ -266,15 +289,18 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
         let persisted = match fs::read(&persist_path) {
             Ok(b) => Some(
                 DepotPersist::from_bytes(&b)
-                    .map_err(|e| CmdError::Store(format!("keyed record: {e:?}")))?,
+                    .map_err(|_| CmdError::Store("keyed record is unreadable".into()))?,
             ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
         log(&format!(
-            "start depot={} store={:?} record={}",
+            "start depot={} store={} record={}",
             hex(&prov.keys.depot_id.0),
-            rec,
+            match rec {
+                Recovery::Intact => "intact",
+                Recovery::NewLog(_) => "new-log",
+            },
             if persisted.is_some() { "found" } else { "none" }
         ));
         let depot = Depot::new(prov.keys, prov.area_paths, store, persisted);
@@ -285,6 +311,9 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
             depot,
             persist_path,
             log,
+            queued: Vec::new(),
+            retry_at: None,
+            retry_ms: QUEUE_RETRY_MS,
         })
     }
 
@@ -303,6 +332,23 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
     /// Replace the companion after a reconnect.
     pub fn set_companion(&mut self, comp: Companion<T, C>) {
         self.comp = Some(comp);
+        self.retry_at = None;
+        self.retry_ms = QUEUE_RETRY_MS;
+    }
+
+    /// Keep an output for later, dropping the lowest-priority oldest entry
+    /// when over [`QUEUE_MAX`].
+    fn enqueue(&mut self, priority: Priority, raw: Vec<u8>) {
+        self.queued.push((priority, raw));
+        if self.queued.len() > QUEUE_MAX {
+            let worst = self.queued.iter().map(|(p, _)| *p as u8).max().unwrap_or(0);
+            if let Some(i) = self.queued.iter().position(|(p, _)| *p as u8 == worst) {
+                self.queued.remove(i);
+                self.log(&format!(
+                    "limit tx-queue-drop prio={worst} max={QUEUE_MAX}: oldest of the lowest priority dropped"
+                ));
+            }
+        }
     }
 
     fn log(&mut self, s: &str) {
@@ -311,7 +357,20 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
 
     /// When to call [`Self::tick`] next, in local milliseconds.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.depot.next_deadline()
+        let retry = if self.queued.is_empty() {
+            None
+        } else {
+            self.retry_at
+        };
+        match (self.depot.next_deadline(), retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Transmissions waiting for the radio.
+    pub fn queued_len(&self) -> usize {
+        self.queued.len()
     }
 
     /// Run the machine's timers and send what is due.
@@ -328,14 +387,14 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
         };
         if raw.len() >= MAX_APP_RX_LOG {
             self.log(&format!(
-                "limit rx-cap len={} max={MAX_APP_RX_LOG}: longer packets are never pushed",
+                "limit rx-cap len={} max={MAX_APP_RX_LOG}: may be cut, longer packets are never pushed",
                 raw.len()
             ));
         }
         let pkt = match RawPacket::decode(&raw) {
             Ok(p) => p,
-            Err(e) => {
-                self.log(&format!("rx skip len={} {e:?}", raw.len()));
+            Err(_) => {
+                self.log(&format!("rx skip len={} undecodable", raw.len()));
                 return Ok(());
             }
         };
@@ -365,11 +424,14 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
     }
 
     /// Carry out the machine's outputs: records and state first, then
-    /// transmissions in transmit order.
+    /// transmissions in transmit order, after any still queued. A send that
+    /// fails leaves it and everything after it queued; the records and state
+    /// the machine produced meanwhile are still handled.
     pub async fn apply(&mut self, outputs: Vec<DepotOutput>) -> Result<(), CmdError> {
         let mut work = outputs;
-        while !work.is_empty() {
-            let mut tx = Vec::new();
+        let mut tx = std::mem::take(&mut self.queued);
+        let mut failed: Option<CmdError> = None;
+        loop {
             let mut next = Vec::new();
             for o in std::mem::take(&mut work) {
                 match o {
@@ -389,19 +451,44 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
                         omitted_name(what),
                         172usize.saturating_sub(path_bytes)
                     )),
-                    DepotOutput::Transmit { priority, raw } => tx.push((priority, raw)),
+                    DepotOutput::Transmit { priority, raw } => tx.push((priority, raw.to_vec())),
                 }
             }
-            tx.sort_by_key(|(p, _)| *p);
-            for (priority, raw) in tx {
-                self.transmit(priority as u8, &raw).await?;
+            tx.sort_by_key(|(p, _)| *p as u8);
+            for (priority, raw) in std::mem::take(&mut tx) {
+                if failed.is_some() || !self.may_send() {
+                    self.enqueue(priority, raw);
+                    continue;
+                }
+                match self.transmit(priority, &raw).await {
+                    Ok(true) => {}
+                    Ok(false) => self.enqueue(priority, raw),
+                    Err(e) => {
+                        failed = Some(e);
+                        self.enqueue(priority, raw);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
             }
             work = next;
+            tx = std::mem::take(&mut self.queued);
         }
-        Ok(())
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    async fn transmit(&mut self, priority: u8, raw: &[u8]) -> Result<(), CmdError> {
+    /// False while waiting out a full radio queue.
+    fn may_send(&self) -> bool {
+        self.retry_at.is_none_or(|t| self.clock.now_ms() >= t)
+    }
+
+    /// Sends one output. `Ok(true)` sent or deliberately dropped, `Ok(false)`
+    /// the radio's queue is full and it must be kept.
+    async fn transmit(&mut self, priority: Priority, raw: &[u8]) -> Result<bool, CmdError> {
         if raw.len() > MAX_APP_TX {
             let (payload, p) = RawPacket::decode(raw)
                 .map(|r| (r.payload.len(), r.path.bytes().len()))
@@ -411,19 +498,31 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
                 raw.len(),
                 172usize.saturating_sub(p)
             ));
-            return Ok(());
+            return Ok(true);
         }
         let Some(comp) = self.comp.as_mut() else {
             return Err(CompError::Closed.into());
         };
         match comp.send_raw(raw).await {
             Ok(()) => {
-                self.log(&format!("tx prio={priority} len={}", raw.len()));
-                Ok(())
+                self.retry_at = None;
+                self.retry_ms = QUEUE_RETRY_MS;
+                self.log(&format!("tx prio={} len={}", priority as u8, raw.len()));
+                Ok(true)
+            }
+            Err(CompError::Radio(ERR_TABLE_FULL)) => {
+                let wait = self.retry_ms;
+                self.retry_at = Some(self.clock.now_ms() + wait);
+                self.retry_ms = (wait * 2).min(QUEUE_RETRY_MAX_MS);
+                self.log(&format!(
+                    "limit tx-queue-full len={} retry_ms={wait}: kept",
+                    raw.len()
+                ));
+                Ok(false)
             }
             Err(CompError::Radio(c)) => {
                 self.log(&format!("tx failed radio_error={c} len={}", raw.len()));
-                Ok(())
+                Ok(true)
             }
             Err(e) => Err(e.into()),
         }
@@ -445,7 +544,6 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
         loop {
             let now = self.clock.now_ms();
             let wait = self
-                .depot
                 .next_deadline()
                 .map_or(60_000, |d| d.saturating_sub(now).max(1));
             let clock = self.clock.clone();
@@ -457,8 +555,13 @@ impl<T: Transport, C: HostClock, R: RngCore> DepotHost<T, C, R> {
                         None => Err(CompError::Closed),
                     }
                 } => {
-                    let ev = ev?;
-                    self.handle_event(ev).await?;
+                    match ev {
+                        Ok(ev) => self.handle_event(ev).await?,
+                        Err(e @ (CompError::Malformed(_) | CompError::FrameTooLong(_))) => {
+                            self.log(&format!("rx skip bad frame from companion: {e}"));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 _ = clock.sleep_ms(wait) => self.tick().await?,
             }
@@ -507,8 +610,18 @@ fn write_atomic(path: &FsPath, bytes: &[u8]) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // Command line
 
-/// Random bytes from the operating system.
-pub struct OsRng;
+/// Random bytes from the operating system, read from one open `/dev/urandom`.
+///
+/// Opening can fail, and does so up front; a read from the open device does
+/// not fail in practice, and the infallible `RngCore` methods stop the
+/// process if it ever does rather than fall back to something weaker.
+pub struct OsRng(fs::File);
+
+impl OsRng {
+    pub fn new() -> io::Result<Self> {
+        fs::File::open("/dev/urandom").map(Self)
+    }
+}
 
 impl RngCore for OsRng {
     fn next_u32(&mut self) -> u32 {
@@ -522,19 +635,20 @@ impl RngCore for OsRng {
         u64::from_le_bytes(b)
     }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.try_fill_bytes(dest).expect("/dev/urandom");
+        if self.try_fill_bytes(dest).is_err() {
+            eprintln!("mkhost: cannot read /dev/urandom");
+            std::process::exit(1);
+        }
     }
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
         use std::io::Read;
-        fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(dest))
-            .map_err(rand_core::Error::new)
+        self.0.read_exact(dest).map_err(rand_core::Error::new)
     }
 }
 
 fn flag_values(args: &[String], name: &str) -> Vec<String> {
     args.windows(2)
-        .filter(|w| w[0] == name)
+        .filter(|w| w[0] == name && !w[1].starts_with("--"))
         .map(|w| w[1].clone())
         .collect()
 }
@@ -553,7 +667,7 @@ pub fn cmd_provision(args: &[String]) -> Result<(), CmdError> {
     let invite = one_flag(args, "--invite")?;
     let out = one_flag(args, "--out")?;
     let areas = flag_values(args, "--area");
-    let prov = provision(&invite, &areas, &mut OsRng)?;
+    let prov = provision(&invite, &areas, &mut OsRng::new()?)?;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -634,7 +748,7 @@ pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
                         Config::host(DEFAULT_BLOCKS),
                         comp,
                         clock,
-                        OsRng,
+                        OsRng::new()?,
                         Box::new(|s| println!("{s}")),
                     )?,
                 };
@@ -647,5 +761,21 @@ pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
             Err(e) => println!("radio connect failed: {e}"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flag_is_not_taken_as_a_value() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(flag_values(&a(&["--area", "2:a1a2"]), "--area"), ["2:a1a2"]);
+        assert!(flag_values(&a(&["--area", "--out", "x"]), "--area").is_empty());
+        assert!(matches!(
+            one_flag(&a(&["--out", "--invite", "x"]), "--out"),
+            Err(CmdError::Usage(_))
+        ));
     }
 }

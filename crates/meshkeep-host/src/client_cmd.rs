@@ -35,6 +35,11 @@ use meshkeep_core::{
 use rand_core::RngCore;
 
 use crate::clock::MonotonicClock;
+use crate::depot_cmd::OsRng;
+
+fn new_rng() -> std::result::Result<OsRng, Error> {
+    OsRng::new().map_err(|e| Error::Msg(format!("random source: {e}")))
+}
 
 /// Companion protocol version this client speaks.
 const APP_VER: u8 = 3;
@@ -76,55 +81,6 @@ impl Time for HostTime {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as u32)
-    }
-}
-
-/// A random source seeded from the operating system.
-pub struct OsRng(u64);
-
-impl OsRng {
-    pub fn new() -> Self {
-        use std::io::Read as _;
-        let mut b = [0u8; 8];
-        let ok = fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut b))
-            .is_ok();
-        if !ok {
-            let n = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_nanos() as u64);
-            b = n.to_le_bytes();
-        }
-        Self(u64::from_le_bytes(b) | 1)
-    }
-}
-
-impl Default for OsRng {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RngCore for OsRng {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u64() as u32
-    }
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        for b in dest {
-            *b = self.next_u32() as u8;
-        }
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
-        Ok(())
     }
 }
 
@@ -562,7 +518,7 @@ pub async fn join<T: Transport, C: Clock>(
                     found = Some(slot);
                     break;
                 }
-                if free.is_none() && c.secret == [0u8; 16] {
+                if free.is_none() && c.name.is_empty() {
                     free = Some(slot);
                 }
             }
@@ -1205,7 +1161,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
                 t,
                 MonotonicClock::new(),
                 &HostTime::new(),
-                &mut OsRng::new(),
+                &mut new_rng()?,
                 &invite,
             )
             .await?;
@@ -1213,7 +1169,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
         }
         Cmd::Send { text, wait_s } => {
             let time: Box<dyn Time> = Box::new(HostTime::new());
-            let mut c = Client::start(dir, t, MonotonicClock::new(), time, OsRng::new()).await?;
+            let mut c = Client::start(dir, t, MonotonicClock::new(), time, new_rng()?).await?;
             c.send(&text).await?;
             let until = c.mono_ms() + wait_s * 1000;
             c.run(Some(until), say, &|c| {
@@ -1225,7 +1181,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
         }
         Cmd::Watch => {
             let time: Box<dyn Time> = Box::new(HostTime::new());
-            let mut c = Client::start(dir, t, MonotonicClock::new(), time, OsRng::new()).await?;
+            let mut c = Client::start(dir, t, MonotonicClock::new(), time, new_rng()?).await?;
             for l in c.history_lines() {
                 say(&l);
             }
