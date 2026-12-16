@@ -655,7 +655,7 @@ fn cancelled_send_is_completed_by_resync() {
         // CMD_SET_DEVICE_TIME 0x01020304: [6, 4, 3, 2, 1]
         let payload = [6u8, 4, 3, 2, 1];
         let wire = encode_frame(FRAME_TO_RADIO, &payload);
-        for cut in 0..wire.len() {
+        for cut in 1..wire.len() {
             let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let room = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(cut));
             let mut t = StreamTransport::new_serial(LimitedWriter {
@@ -734,5 +734,21 @@ fn unexpected_code_from_request_code_poisons() {
         let mut c = Companion::new(FakeRadio::with_frames(&[&[1, 2]]));
         assert!(matches!(c.device_query(3).await, Err(Error::Radio(2))));
         assert!(!c.is_poisoned());
+    });
+}
+
+#[test]
+fn resync_drops_a_frame_that_never_started() {
+    run(async {
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let room = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut t = StreamTransport::new_serial(LimitedWriter {
+            sink: sink.clone(),
+            room: room.clone(),
+        });
+        assert!(cancel_after_first_wait!(t.send(&[6, 4, 3, 2, 1])).is_none());
+        room.store(1000, std::sync::atomic::Ordering::SeqCst);
+        t.resync().await.unwrap();
+        assert_eq!(*sink.lock().unwrap(), RESYNC_PAD.to_vec());
     });
 }

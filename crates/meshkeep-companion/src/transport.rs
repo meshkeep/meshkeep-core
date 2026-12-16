@@ -54,6 +54,8 @@ pub struct StreamTransport<S> {
     /// Bytes of the frame being sent that are not yet written. After a cancelled `send`,
     /// `resync` writes them so the command completes as intended.
     unsent: Vec<u8>,
+    /// Length of the frame `unsent` was cut from.
+    frame_len: usize,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
@@ -63,6 +65,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
             buf: Vec::new(),
             is_serial: false,
             unsent: Vec::new(),
+            frame_len: 0,
         }
     }
 
@@ -113,6 +116,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> {
     async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         self.unsent = encode_frame(FRAME_TO_RADIO, frame);
+        self.frame_len = self.unsent.len();
         while !self.unsent.is_empty() {
             // write is cancel-safe: if dropped, nothing was written and `unsent` is exact.
             let n = self.io.write(&self.unsent).await?;
@@ -124,8 +128,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> 
     async fn resync(&mut self) -> io::Result<()> {
         self.buf.clear();
         if self.is_serial {
-            if !self.unsent.is_empty() {
-                let tail = std::mem::take(&mut self.unsent);
+            // Finish a frame only if part of it went out; an unstarted one is abandoned.
+            let tail = std::mem::take(&mut self.unsent);
+            if !tail.is_empty() && tail.len() < self.frame_len {
                 self.io.write_all(&tail).await?;
             }
             self.io.write_all(&RESYNC_PAD).await?;
