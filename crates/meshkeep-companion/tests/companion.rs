@@ -526,3 +526,153 @@ fn set_radio_params_keeps_current_repeat() {
         assert_eq!(sent[2].len(), 12);
     });
 }
+
+/// The firmware's serial frame parser (ArduinoSerialInterface.cpp:44-70, a2921870), written by
+/// hand. Collects every frame it would hand to the command handler.
+#[derive(Default)]
+struct FirmwareParser {
+    state: u8, // 0 idle, 1 header found, 2 length low found, 3 in payload
+    len: usize,
+    buf: Vec<u8>,
+    executed: Vec<Vec<u8>>,
+}
+
+impl FirmwareParser {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &c in bytes {
+            match self.state {
+                0 => {
+                    if c == b'<' {
+                        self.state = 1;
+                    }
+                }
+                1 => {
+                    self.len = c as usize;
+                    self.state = 2;
+                }
+                2 => {
+                    self.len |= (c as usize) << 8;
+                    self.buf.clear();
+                    self.state = if self.len > 0 { 3 } else { 0 };
+                }
+                _ => {
+                    self.buf.push(c);
+                    if self.buf.len() >= self.len {
+                        self.executed.push(std::mem::take(&mut self.buf));
+                        self.state = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resync_pad_bytes() {
+    assert_eq!(RESYNC_PAD.len(), 178);
+    assert_eq!(&RESYNC_PAD[..2], &[0, 0]);
+    assert!(RESYNC_PAD[2..].iter().all(|&b| b == 0xFF));
+}
+
+#[test]
+fn resync_pad_leaves_the_parser_idle_and_runs_nothing_cut_early() {
+    let clean = encode_frame(FRAME_TO_RADIO, &[22, 3]);
+    // Frames of several lengths; every cut point from nothing written to all but the last byte.
+    for payload_len in [1usize, 8, 100, 176] {
+        let payload: Vec<u8> = std::iter::once(65u8)
+            .chain((1..payload_len).map(|i| i as u8))
+            .collect();
+        let wire = encode_frame(FRAME_TO_RADIO, &payload);
+        for cut in 0..wire.len() {
+            let mut fw = FirmwareParser::default();
+            fw.feed(&wire[..cut]);
+            fw.feed(&RESYNC_PAD);
+            assert_eq!(fw.state, 0, "len {payload_len} cut {cut}: parser not idle");
+            // Cut before the first payload byte (cut <= 3): nothing real runs. Code 0 or
+            // 0xFF is all the firmware sees, and it answers with an unsupported error.
+            for e in &fw.executed {
+                if cut <= 3 {
+                    assert!(
+                        e[0] == 0 || e[0] == 0xFF,
+                        "len {payload_len} cut {cut}: ran {:?}",
+                        &e[..e.len().min(4)]
+                    );
+                } else {
+                    // Cut inside the payload: the command code survives, the rest is filler.
+                    assert_eq!(e[0], 65);
+                    assert!(e.iter().skip(cut - 3).all(|&b| b == 0xFF || b == 0));
+                }
+            }
+            // The next real command is parsed whole.
+            fw.executed.clear();
+            fw.feed(&clean);
+            assert_eq!(
+                fw.executed,
+                vec![vec![22, 3]],
+                "len {payload_len} cut {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn serial_resync_writes_the_pad_and_tcp_writes_nothing() {
+    use tokio::io::AsyncReadExt;
+    run(async {
+        let (a, mut b) = tokio::io::duplex(1024);
+        let mut t = StreamTransport::new_serial(a);
+        t.resync().await.unwrap();
+        drop(t);
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, RESYNC_PAD.to_vec());
+
+        let (a, mut b) = tokio::io::duplex(1024);
+        let mut t = StreamTransport::new(a);
+        assert!(!t.resync_recovers_poison());
+        t.resync().await.unwrap();
+        drop(t);
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty());
+    });
+}
+
+#[test]
+fn tcp_resync_does_not_clear_poison() {
+    run(async {
+        let mut radio = FakeRadio::new();
+        radio.tcp_like(true);
+        radio.stall_send(SendStall::AtFlush);
+        let mut c = Companion::new(radio);
+        assert!(cancel_after_first_wait!(c.get_time()).is_none());
+        assert!(c.is_poisoned());
+        assert!(matches!(c.resync(50).await, Err(Error::Poisoned)));
+        assert!(c.is_poisoned());
+        assert_eq!(c.transport_mut().resyncs, 0);
+        // A fresh, unpoisoned TCP connection may still resync.
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new();
+        radio.tcp_like(true);
+        radio.stall_when_empty(true);
+        let mut fresh = Companion::with_clock(radio, clock.clone(), Some(100));
+        let (r, _) = tokio::join!(fresh.resync(50), async { clock.advance(50) });
+        r.unwrap();
+        assert_eq!(fresh.transport_mut().resyncs, 1);
+    });
+}
+
+#[test]
+fn unexpected_code_from_request_code_poisons() {
+    run(async {
+        // device_query expects code 13 and gets OK (0).
+        let mut c = Companion::new(FakeRadio::with_frames(&[&[0]]));
+        assert!(matches!(c.device_query(3).await, Err(Error::Unexpected(0))));
+        assert!(c.is_poisoned());
+        assert!(matches!(c.get_time().await, Err(Error::Poisoned)));
+        // A radio error reply still does not poison.
+        let mut c = Companion::new(FakeRadio::with_frames(&[&[1, 2]]));
+        assert!(matches!(c.device_query(3).await, Err(Error::Radio(2))));
+        assert!(!c.is_poisoned());
+    });
+}
