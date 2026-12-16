@@ -53,37 +53,6 @@ pub trait Time {
     fn unix(&self) -> u32;
 }
 
-/// The real clocks.
-pub struct HostTime {
-    start: std::time::Instant,
-}
-
-impl HostTime {
-    pub fn new() -> Self {
-        Self {
-            start: std::time::Instant::now(),
-        }
-    }
-}
-
-impl Default for HostTime {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Time for HostTime {
-    fn mono_ms(&self) -> Millis {
-        self.start.elapsed().as_millis() as Millis
-    }
-
-    fn unix(&self) -> u32 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as u32)
-    }
-}
-
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
@@ -1160,7 +1129,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
                 &dir,
                 t,
                 MonotonicClock::new(),
-                &HostTime::new(),
+                &MonotonicClock::new(),
                 &mut new_rng()?,
                 &invite,
             )
@@ -1168,7 +1137,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
             lines.iter().for_each(|l| say(l));
         }
         Cmd::Send { text, wait_s } => {
-            let time: Box<dyn Time> = Box::new(HostTime::new());
+            let time: Box<dyn Time> = Box::new(MonotonicClock::new());
             let mut c = Client::start(dir, t, MonotonicClock::new(), time, new_rng()?).await?;
             c.send(&text).await?;
             let until = c.mono_ms() + wait_s * 1000;
@@ -1180,7 +1149,7 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
             .await?;
         }
         Cmd::Watch => {
-            let time: Box<dyn Time> = Box::new(HostTime::new());
+            let time: Box<dyn Time> = Box::new(MonotonicClock::new());
             let mut c = Client::start(dir, t, MonotonicClock::new(), time, new_rng()?).await?;
             for l in c.history_lines() {
                 say(&l);

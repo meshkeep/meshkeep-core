@@ -26,6 +26,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
   workflow_call:
 
 jobs:
@@ -62,9 +63,14 @@ jobs:
         working-directory: conformance/rfc6330
     steps:
       - uses: actions/checkout@v4
+      - name: Cache RFC 6330
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rfc6330.txt
+          key: rfc6330-87f6da89cc325987cb2910d1c124f74eaeac5c86a83f962cf347c0cc66321ace
       - name: Committed vectors against the RFC 6330 reference
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/rfc6330.txt" https://www.rfc-editor.org/rfc/rfc6330.txt
+          ../../tools/fetch-rfc6330.sh "$RUNNER_TEMP/rfc6330.txt"
           python3 -I reference/rfc6330.py "$RUNNER_TEMP/rfc6330.txt" vectors/*.json
 
   openrq:
