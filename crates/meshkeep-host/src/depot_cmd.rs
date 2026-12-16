@@ -88,7 +88,7 @@ impl From<CompError> for CmdError {
 // ---------------------------------------------------------------------------
 // Provisioning file
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     for x in b {
         let _ = write!(s, "{x:02x}");
@@ -96,7 +96,7 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
-fn unhex(s: &str) -> Result<Vec<u8>, CmdError> {
+pub(crate) fn unhex(s: &str) -> Result<Vec<u8>, CmdError> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return Err(CmdError::Config(format!("bad hex: {s}")));
     }
@@ -654,14 +654,14 @@ impl RngCore for OsRng {
     }
 }
 
-fn flag_values(args: &[String], name: &str) -> Vec<String> {
+pub(crate) fn flag_values(args: &[String], name: &str) -> Vec<String> {
     args.windows(2)
         .filter(|w| w[0] == name && !w[1].starts_with("--"))
         .map(|w| w[1].clone())
         .collect()
 }
 
-fn one_flag(args: &[String], name: &str) -> Result<String, CmdError> {
+pub(crate) fn one_flag(args: &[String], name: &str) -> Result<String, CmdError> {
     let mut v = flag_values(args, name);
     match v.len() {
         1 => Ok(v.remove(0)),

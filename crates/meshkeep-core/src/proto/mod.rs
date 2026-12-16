@@ -20,6 +20,7 @@
 //! A reply that reports something persisted is returned only once that
 //! write is answered `ok`.
 
+pub mod client;
 pub mod pbkdf2;
 mod writer;
 
