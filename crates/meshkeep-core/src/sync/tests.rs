@@ -1337,6 +1337,97 @@ mod push {
     }
 
     #[test]
+    fn a_forged_push_symbol_does_not_cost_the_batch() {
+        let (mut h, mut d) = lacking(10);
+        h.next_request(&d);
+        let (_, _, mut pkts) = batch_packets(&mut d, 16, 26, 12);
+        // An outsider flips a bit in the first repair's ciphertext and is
+        // heard before the depot: AES-CTR passes the flip to the symbol.
+        let mut forged = pkts[1].clone();
+        forged.payload[12 + 2 + 40] ^= 0x80;
+        pkts.insert(1, forged);
+        let out = h.heard_all(&pkts);
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+
+    #[test]
+    fn forged_first_symbols_do_not_pin_the_batch_without_its_packet() {
+        let (mut h, mut d) = lacking(10);
+        h.next_request(&d);
+        let (_, _, pkts) = batch_packets(&mut d, 16, 26, 12);
+        // The batch packet is missed. Before the depot's symbols, one with
+        // another batch ID, one with another K and one with bits flipped are
+        // heard.
+        let (_, genuine) = crate::link::open_push_symbol(&d.keys(), &pkts[1].payload).unwrap();
+        let reseal = |sym: &crate::link::PushSymbol| {
+            let p = seal_push_symbol(&d.keys(), d.id, d.epoch, sym, 0).unwrap();
+            link_raw(&p, &empty_path())
+        };
+        let mut other_batch = genuine.clone();
+        other_batch.batch_id ^= 0x55;
+        let mut other_k = genuine.clone();
+        other_k.k += 1;
+        let mut flipped = genuine.clone();
+        flipped.symbol[40] ^= 0x80;
+        let mut heard = vec![reseal(&other_batch), reseal(&other_k), reseal(&flipped)];
+        heard.extend_from_slice(&pkts[1..]);
+        let mut out = h.heard_all(&heard);
+        out.extend(h.advance(0));
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+
+    #[test]
+    fn a_batch_packet_after_symbols_takes_them_over() {
+        let (mut h, mut d) = lacking(10);
+        h.next_request(&d);
+        let (_, _, pkts) = batch_packets(&mut d, 16, 26, 12);
+        let (_, genuine) = crate::link::open_push_symbol(&d.keys(), &pkts[1].payload).unwrap();
+        let mut other_k = genuine.clone();
+        other_k.k += 1;
+        let p = seal_push_symbol(&d.keys(), d.id, d.epoch, &other_k, 0).unwrap();
+        let mut heard = vec![link_raw(&p, &empty_path())];
+        heard.extend_from_slice(&pkts[1..6]);
+        heard.push(pkts[0].clone());
+        heard.extend_from_slice(&pkts[6..]);
+        let mut out = h.heard_all(&heard);
+        out.extend(h.advance(0));
+        assert_eq!(delivered(&out).len(), 10);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+
+    #[test]
+    fn decodes_are_bounded_per_round_across_guesses() {
+        use crate::fec::push::MAX_DECODES;
+        let (mut h, d) = lacking(10);
+        h.next_request(&d);
+        // The batch packet is missed and forgeries arrive under five batch
+        // IDs with K = 1, so guesses keep being dropped and made afresh.
+        for i in 0..400u32 {
+            let mut symbol = heapless::Vec::new();
+            symbol.resize(41, (i % 251) as u8 + 1).unwrap();
+            let sym = crate::link::PushSymbol {
+                batch_id: 0x9000 + (i % 5) as u16,
+                esi: 1 + (i / 5) as u16,
+                k: 1,
+                t: 41,
+                symbol,
+            };
+            let p = seal_push_symbol(&d.keys(), d.id, d.epoch, &sym, 0).unwrap();
+            h.heard(&link_raw(&p, &empty_path()));
+            h.advance(0);
+            let Some(round) = &h.ms.push else {
+                break;
+            };
+            assert!(round.decodes <= MAX_DECODES);
+        }
+        // The round ran out of decodes and fell back to gets.
+        assert!(h.ms.push.is_none());
+        assert_ne!(h.ms.state(), SyncState::Pushing);
+    }
+
+    #[test]
     fn eight_lacking_use_gets() {
         let (mut h, d) = lacking(8);
         let (out, _) = h.next_request(&d);

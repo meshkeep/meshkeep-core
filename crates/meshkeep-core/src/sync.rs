@@ -84,6 +84,16 @@ const MAX_GET_TRIES: u8 = 3;
 /// Rounds of an area push before falling back to gets.
 #[cfg(feature = "raptorq")]
 const MAX_ROUNDS: u8 = 3;
+/// Push decodes per call into the sync; more wait for the next tick, so no
+/// call blocks for long on a slow listener.
+#[cfg(feature = "raptorq")]
+const DECODES_PER_CALL: usize = 2;
+/// Decoders kept without the batch packet, one per batch ID, K and T heard,
+/// so a forged first symbol cannot pin them.
+#[cfg(feature = "raptorq")]
+const MAX_GUESSES: usize = 4;
+#[cfg(feature = "raptorq")]
+use crate::fec::push::MAX_DECODES;
 /// Recent payloads kept to pre-fill a push batch's source symbols.
 #[cfg(feature = "raptorq")]
 const PAYLOAD_CACHE: usize = 32;
@@ -312,7 +322,14 @@ struct Lack {
 
 #[cfg(feature = "raptorq")]
 struct PushRound {
-    decoder: Option<crate::fec::push::BatchDecoder>,
+    /// With the batch packet, its decoder alone. Without it, one per batch
+    /// ID, K and T heard, at most [`MAX_GUESSES`].
+    decoders: Vec<crate::fec::push::BatchDecoder>,
+    /// Decoding is left over: tick again at this time.
+    busy_at: Option<Millis>,
+    /// Decodes run this round, by every decoder it has had: at most
+    /// [`MAX_DECODES`](crate::fec::push::MAX_DECODES).
+    decodes: u16,
     /// Needs sent or suppressed.
     rounds: u8,
     /// When to decide on the next need.
@@ -321,6 +338,18 @@ struct PushRound {
     suppressed: bool,
     /// Give up waiting for symbols after a need.
     wait_until: Option<Millis>,
+}
+
+#[cfg(feature = "raptorq")]
+impl PushRound {
+    /// The decoder a need speaks for: the batch packet's, or else the guess
+    /// with the most symbols.
+    fn lead(&self) -> Option<&crate::fec::push::BatchDecoder> {
+        self.decoders
+            .iter()
+            .find(|d| d.has_batch())
+            .or_else(|| self.decoders.iter().max_by_key(|d| d.heard()))
+    }
 }
 
 /// One member's sync with one pinned depot.
@@ -371,6 +400,23 @@ pub struct MemberSync {
     push: Option<PushRound>,
     #[cfg(feature = "raptorq")]
     cache: VecDeque<heapless::Vec<u8, 184>>,
+}
+
+/// See [`MemberSync::verify_payload`].
+fn verify_payload(keys: &MemberKeys, payload: &[u8]) -> Option<(Prefix, [Prefix; 16])> {
+    let rec = channel::open(keys, payload).ok()?;
+    record::open(keys, &rec).ok()?;
+    let attempts = attempt_prefixes(keys, &rec).ok()?;
+    Some((content_hash(payload).prefix(), attempts))
+}
+
+/// The trailer and inner tag of a payload check out: [`verify_payload`]
+/// without the attempt prefixes.
+#[cfg(feature = "raptorq")]
+fn opens(keys: &MemberKeys, payload: &[u8]) -> bool {
+    channel::open(keys, payload)
+        .ok()
+        .is_some_and(|rec| record::open(keys, &rec).is_ok())
 }
 
 /// Adds `p` to a bounded FIFO set, forgetting the oldest when full.
@@ -624,6 +670,9 @@ impl MemberSync {
             #[cfg(feature = "raptorq")]
             Phase::Pushing => {
                 if let Some(p) = &self.push {
+                    if let Some(t) = p.busy_at {
+                        take(t);
+                    }
                     if let Some(t) = p.need_at {
                         take(t);
                     }
@@ -959,7 +1008,9 @@ impl MemberSync {
                 if self.send(now, epoch, op, Purpose::Push, stamp, false, paths, rng, out) {
                     self.phase = Phase::Pushing;
                     self.push = Some(PushRound {
-                        decoder: None,
+                        decoders: Vec::new(),
+                        busy_at: None,
+                        decodes: 0,
                         rounds: 0,
                         need_at: None,
                         suppressed: false,
@@ -1151,10 +1202,7 @@ impl MemberSync {
     /// trailer). The outer MAC is not a test: any copy is the same packet. Returns its content hash prefix and the content hash
     /// prefixes of all 16 attempts, or `None` if it is not ours.
     fn verify_payload(&self, payload: &[u8]) -> Option<(Prefix, [Prefix; 16])> {
-        let rec = channel::open(&self.keys, payload).ok()?;
-        record::open(&self.keys, &rec).ok()?;
-        let attempts = attempt_prefixes(&self.keys, &rec).ok()?;
-        Some((content_hash(payload).prefix(), attempts))
+        verify_payload(&self.keys, payload)
     }
 
     /// A verified payload is held: note it and every attempt of it.
@@ -1674,10 +1722,37 @@ impl MemberSync {
             return;
         }
         if let Some(p) = &self.push
-            && p.decoder
-                .as_ref()
-                .is_some_and(|d| d.batch_id() == batch.batch_id)
+            && p.decoders
+                .iter()
+                .any(|d| d.has_batch() && d.batch_id() == batch.batch_id)
         {
+            return;
+        }
+        let cache = &self.cache;
+        let held = |pre: &Prefix| {
+            cache
+                .iter()
+                .find(|c| content_hash(c).prefix() == *pre)
+                .map(|c| c.to_vec())
+        };
+        if let Some(round) = &mut self.push
+            && round
+                .decoders
+                .iter()
+                .any(|d| d.batch_id() == batch.batch_id)
+        {
+            // Symbols came first: the batch packet replaces every guess, and
+            // takes the symbols of the one that matches it.
+            let mut dec = BatchDecoder::with_batch(batch, held);
+            for g in &round.decoders {
+                if g.batch_id() == batch.batch_id && g.k_t() == (batch.k, batch.t) {
+                    for (esi, sym) in g.heard_symbols() {
+                        dec.add_symbol(esi, sym);
+                    }
+                }
+            }
+            round.decoders = alloc::vec![dec];
+            self.try_decode(now, paths, rng, out);
             return;
         }
         if self
@@ -1693,16 +1768,12 @@ impl MemberSync {
             // A get or list is in flight; carry on with it.
             return;
         }
-        let cache = &self.cache;
-        let decoder = BatchDecoder::with_batch(batch, |pre| {
-            cache
-                .iter()
-                .find(|c| content_hash(c).prefix() == *pre)
-                .map(|c| c.to_vec())
-        });
+        let decoder = BatchDecoder::with_batch(batch, held);
         self.phase = Phase::Pushing;
         self.push = Some(PushRound {
-            decoder: Some(decoder),
+            decoders: alloc::vec![decoder],
+            busy_at: None,
+            decodes: 0,
             rounds: 0,
             need_at: Some(now.saturating_add(between(
                 rng,
@@ -1732,13 +1803,36 @@ impl MemberSync {
         let Some(round) = &mut self.push else {
             return;
         };
-        let dec = round
-            .decoder
-            .get_or_insert_with(|| BatchDecoder::from_symbol(sym.batch_id, sym.k, sym.t));
-        if dec.batch_id() != sym.batch_id {
-            return;
+        let key = (sym.batch_id, (sym.k, sym.t));
+        let found = round
+            .decoders
+            .iter()
+            .position(|d| (d.batch_id(), d.k_t()) == key);
+        let batched = round.decoders.iter().any(|d| d.has_batch());
+        let heard: usize = round.decoders.iter().map(|d| d.heard()).sum();
+        match found {
+            Some(i) => round.decoders[i].add_symbol(sym.esi, &sym.symbol),
+            // With the batch packet, a symbol of another batch, K or T is
+            // not ours.
+            None if batched => return,
+            None if heard >= crate::fec::push::MAX_HEARD => return,
+            None => {
+                if round.decoders.len() >= MAX_GUESSES {
+                    // Forget the guess with the fewest symbols, oldest first.
+                    let fewest = round.decoders.iter().map(|d| d.heard()).min();
+                    if let Some(i) = round
+                        .decoders
+                        .iter()
+                        .position(|d| Some(d.heard()) == fewest)
+                    {
+                        round.decoders.remove(i);
+                    }
+                }
+                let mut dec = BatchDecoder::from_symbol(sym.batch_id, sym.k, sym.t);
+                dec.add_symbol(sym.esi, &sym.symbol);
+                round.decoders.push(dec);
+            }
         }
-        dec.add_symbol(sym.esi, &sym.symbol);
         if round.need_at.is_none() {
             round.need_at =
                 Some(now.saturating_add(between(rng, self.timers.need_min, self.timers.need_max)));
@@ -1769,7 +1863,7 @@ impl MemberSync {
             return;
         }
         if let Some(round) = &mut self.push
-            && let Some(dec) = &round.decoder
+            && let Some(dec) = round.lead()
             && dec.batch_id() == batch_id
             && round.need_at.is_some()
             && count >= dec.needed()
@@ -1786,11 +1880,33 @@ impl MemberSync {
         rng: &mut impl RngCore,
         out: &mut Vec<SyncOutput>,
     ) {
-        let decoded = self
-            .push
-            .as_mut()
-            .and_then(|r| r.decoder.as_mut())
-            .and_then(|d| d.decode());
+        let keys = &self.keys;
+        let Some(round) = &mut self.push else {
+            return;
+        };
+        // Without the batch packet, opening each payload is what tells a
+        // decode spoiled by a forged push symbol from the batch.
+        let left = usize::from(MAX_DECODES.saturating_sub(round.decodes));
+        let mut decoded = None;
+        if let Some(d) = round.decoders.iter_mut().find(|d| d.busy())
+            && left > 0
+        {
+            let before = d.decodes();
+            decoded = d.decode_with(|p| opens(keys, p), DECODES_PER_CALL.min(left));
+            round.decodes = round
+                .decodes
+                .saturating_add(d.decodes().saturating_sub(before));
+        }
+        if decoded.is_none() {
+            let spent = round.decodes >= MAX_DECODES;
+            let busy = !spent && round.decoders.iter().any(|d| d.busy());
+            round.busy_at = busy.then_some(now);
+            if spent || (!busy && round.lead().is_some_and(|d| d.spent())) {
+                // Too many decodes failed: get what is lacking instead.
+                self.push_fallback(now, paths, rng, out);
+                return;
+            }
+        }
         let Some(payloads) = decoded else {
             return;
         };
@@ -1798,8 +1914,8 @@ impl MemberSync {
             self.recovered(&payload, out);
         }
         self.push = None;
-        // Anything the batch did not recover (a payload failing its checks,
-        // or never in the batch) is got, not pushed again.
+        // Anything the batch did not recover (never in it, or failing the
+        // listener's checks) is got, not pushed again.
         if !self.lacking.is_empty() {
             self.push_failed = true;
         }
@@ -1814,6 +1930,12 @@ impl MemberSync {
         rng: &mut impl RngCore,
         out: &mut Vec<SyncOutput>,
     ) {
+        if self.push.as_ref().is_some_and(|r| r.busy_at.is_some()) {
+            self.try_decode(now, paths, rng, out);
+            if self.phase != Phase::Pushing {
+                return;
+            }
+        }
         let Some(round) = &mut self.push else {
             if self.pending.is_none() {
                 self.settle(now, paths, rng, out);
@@ -1839,7 +1961,7 @@ impl MemberSync {
         round.need_at = None;
         round.wait_until = Some(now.saturating_add(self.timers.req_wait));
         let suppressed = core::mem::take(&mut round.suppressed);
-        let need = round.decoder.as_ref().map(|d| Op::Need {
+        let need = round.lead().map(|d| Op::Need {
             batch_id: d.batch_id(),
             count: d.needed().max(1),
             missing: d.missing_bitmap(),
