@@ -1408,3 +1408,29 @@ fn usable_blocks_below_reserve_plus_two_after_an_erase_failure_is_stuck_at_once(
     assert_eq!(s.fault(), Some(Fault::Write));
     assert_eq!(s.device().erases.iter().sum::<u32>(), 1, "no retry");
 }
+
+#[test]
+fn the_index_bound_counts_minimum_records_at_the_program_unit() {
+    let g = Geometry {
+        block_size: 4096,
+        block_count: 16,
+        prog_size: 4,
+    };
+    // A flat 1 byte in 256 of the log plus 64 per block is far below it.
+    let flat = u64::from(g.block_size) * u64::from(g.block_count) / 256 + 16 * 64;
+    let bound = index_bound(g);
+    assert!(bound > flat * 4, "{bound} vs {flat}");
+    // At least one record is 28 bytes padded at prog 4, 2 bytes each, x2.
+    assert!(bound >= 16 * (4000 / 28) * 4);
+    // A coarser program unit pads the minimum record up: fewer records.
+    let coarse = Geometry { prog_size: 64, ..g };
+    assert!(index_bound(coarse) < bound);
+    // A geometry the store refuses has no bound.
+    assert_eq!(
+        index_bound(Geometry {
+            block_size: 100,
+            ..g
+        }),
+        0
+    );
+}

@@ -279,15 +279,13 @@ impl<R: RngCore> Node<R> {
     /// in RAM, which must fit a quarter of the heap budget. Called once, from
     /// `mk_init`, so a log that cannot work is an error there.
     pub fn open_log(&mut self, dev: Option<CStorage>) -> Result<(), i32> {
-        // The RAM index: about a byte per 256 of log, and a little per block.
-        // Half the budget at most; the rest is the machines'.
-        if let (Some(d), Some(cap)) = (&dev, self.log_cap) {
-            let g = d.geo;
-            let bytes = u64::from(g.block_size) * u64::from(g.block_count);
-            let index = bytes / 256 + u64::from(g.block_count) * 64;
-            if cap != 0 && index > (cap as u64) * 2 {
-                return Err(MK_ERR_ARG);
-            }
+        // The RAM index at its worst, an estimate. Half the budget at most;
+        // the rest is the machines'.
+        if let (Some(d), Some(cap)) = (&dev, self.log_cap)
+            && cap != 0
+            && meshkeep_core::depot::blockstore::index_bound(d.geo) > (cap as u64) * 2
+        {
+            return Err(MK_ERR_ARG);
         }
         let Some(dev) = dev else {
             // Checked now, built again at the first channel.

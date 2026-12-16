@@ -227,7 +227,8 @@ impl From<mk_now> for Now {
 /// clamped to a quarter of `heap_budget` (when that is not 0), `mk_init`
 /// returns `MK_ERR_ARG` if that is below the smallest log (five 4 KB
 /// blocks), and packets are lost at every reboot. Some but not all callbacks
-/// set is `MK_ERR_ARG`, as is a device whose index cannot fit `heap_budget`.
+/// set is `MK_ERR_ARG`, as is a device whose worst-case index estimate exceeds half of
+/// `heap_budget`.
 /// Callbacks return 0, or a negative value on failure.
 #[repr(C)]
 pub struct mk_storage_ops {

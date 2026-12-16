@@ -1473,6 +1473,15 @@ fn the_log_device_is_checked_at_init() {
         let ops = small.ops(true);
         let p = depot_platform(&mut seed, &ops);
         assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        // An index that could outgrow the budget: a flat 1 byte in 256 of the
+        // log would pass this, the minimum-record worst case does not.
+        let mut big = FakeDev::new(16, 4096);
+        let ops = big.ops(true);
+        let mut p = depot_platform(&mut seed, &ops);
+        p.heap_budget = 16 * 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        p.heap_budget = 64 * 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
         // A RAM log (no callbacks) whose quarter of the budget is below the
         // smallest log.
         let mut ram = FakeDev::new(64, 4096);
