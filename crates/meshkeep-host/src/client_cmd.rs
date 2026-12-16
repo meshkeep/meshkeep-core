@@ -710,7 +710,9 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
             e => Error::Msg(format!("refused: state unusable ({e:?})")),
         })?;
         c.member.companion_connected(now, &mut c.rng);
-        c.flush().await?;
+        // A stock companion keeps channel data for a host that is away (16 frames) and only
+        // announces new arrivals, so a host that has just connected asks for what is waiting.
+        c.on_event(Event::MessagesWaiting).await?;
         Ok(c)
     }
 

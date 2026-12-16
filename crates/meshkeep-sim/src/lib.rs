@@ -21,7 +21,7 @@ pub mod radio;
 pub mod repeater;
 pub mod rng;
 
-pub use companion::{SentRaw, SimCompanion};
+pub use companion::{OFFLINE_QUEUE, RAW_SEND_BATCH, SentRaw, SimCompanion};
 pub use endpoint::Endpoint;
 pub use engine::{
     EventLimit, NodeId, NodeOpts, NodeStats, Rx, RxFail, Sim, SimConfig, SimNode, TraceEvent, Tx,

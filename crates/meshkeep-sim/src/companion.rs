@@ -6,24 +6,50 @@
 //! the spec's `docs/firmware-facts.md`), keeps channel slots, and pushes each
 //! packet its radio decodes as `PUSH_CODE_LOG_RX_DATA`.
 //!
-//! It does not build channel messages from group packets (no
-//! `RESP_CODE_CHANNEL_DATA_RECV`, so no `MSG_WAITING` pushes and an always
-//! empty offline queue) and has no transmit queue limit: the simulator's
-//! node pool models that. A host that wants a raw send on the air reads
-//! [`SimCompanion::take_sent`] and hands the packets to the simulator.
+//! Like the firmware it decodes `GRP_DATA` packets on a channel slot it holds
+//! (hash, MAC, then the plain data type and length; `onChannelDataRecv`,
+//! MyMesh.cpp L588-623), whether or not a host is connected. A packet is
+//! decoded once however many copies it hears (the mesh's seen table). It goes
+//! into the 16-entry offline queue as `RESP_CODE_CHANNEL_DATA_RECV` (the
+//! oldest is dropped when full, L225-246) and, with a host connected, a
+//! `PUSH_CODE_MSG_WAITING` is pushed. The host drains the queue with
+//! `CMD_SYNC_NEXT_MESSAGE`. Every packet heard is also pushed as a log record
+//! while a host is connected, so a connected host sees each record twice.
+//!
+//! Three states: connected (cable in), unplugged (cable out, radio on, queue
+//! filling) and powered off (radio off, nothing heard, queue lost; channel
+//! slots are kept, as the firmware saves them).
+//!
+//! Raw sends are limited to [`RAW_SEND_BATCH`] packets between two calls of
+//! [`SimCompanion::take_sent`] (`ERR_CODE_TABLE_FULL` beyond), and a packet
+//! that does not parse is `ERR_CODE_ILLEGAL_ARG`. The simulator's own node pool
+//! models the rest of the transmit queue. A host that wants a raw send on the
+//! air reads [`SimCompanion::take_sent`] and hands the packets to the
+//! simulator.
 //!
 //! One value is one companion. Clones share it, so a scenario keeps a handle
-//! while the host owns the transport. An empty receive queue reads as end of
-//! stream (as the scripted radios of the host tests do), so a host's pump
-//! loop returns instead of waiting. While disconnected the radio drops what it
-//! hears and every command and read fails.
+//! while the host owns the transport. With a host connected, an empty receive
+//! queue makes `recv` wait (pending), so a host's run loop can be polled and
+//! left; after the cable is pulled every read and write fails.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 
 use meshkeep_companion::{MAX_FRAME_SIZE, Transport, codes};
+use meshkeep_core::{
+    ChannelSecret, MemberKeys, PT_GRP_DATA, RawPacket, channel, channel_hash, packet_hash,
+};
 
+/// Entries in the offline message queue (`OFFLINE_QUEUE_SIZE`).
+pub const OFFLINE_QUEUE: usize = 16;
+/// Raw sends accepted between two calls of [`SimCompanion::take_sent`].
+pub const RAW_SEND_BATCH: usize = 32;
+/// Packets the mesh's seen table remembers.
+const SEEN: usize = 128;
+/// `ERR_CODE_TABLE_FULL`.
+const ERR_TABLE_FULL: u8 = 3;
 /// `ERR_CODE_NOT_FOUND`.
 const ERR_NOT_FOUND: u8 = 2;
 /// `ERR_CODE_ILLEGAL_ARG`.
@@ -42,7 +68,12 @@ struct State {
     public_key: [u8; 32],
     name: String,
     connected: bool,
+    powered: bool,
     incoming: Vec<Vec<u8>>,
+    /// The offline queue: frames for `CMD_SYNC_NEXT_MESSAGE`, oldest first.
+    queue: VecDeque<Vec<u8>>,
+    seen: VecDeque<[u8; 8]>,
+    queue_dropped: u64,
     sent: Vec<SentRaw>,
     slots: Vec<(String, [u8; 16])>,
     /// The companion's clock, Unix seconds.
@@ -64,7 +95,11 @@ impl SimCompanion {
             public_key,
             name: name.to_string(),
             connected: true,
+            powered: true,
             incoming: Vec::new(),
+            queue: VecDeque::new(),
+            seen: VecDeque::new(),
+            queue_dropped: 0,
             sent: Vec::new(),
             slots: vec![(String::new(), [0; 16]); usize::from(max_channels)],
             unix,
@@ -83,12 +118,40 @@ impl SimCompanion {
         [k[0], k[1], k[2], k[3]]
     }
 
-    /// Plugs the host cable in or out. Either way what was queued for the
-    /// host is gone.
+    /// Plugs the host cable in or out. Either way what was pushed to the
+    /// host and not yet read is gone. Unplugged, the radio stays on: it keeps
+    /// filling the offline queue.
     pub fn set_connected(&self, on: bool) {
         let mut s = self.st();
         s.connected = on;
         s.incoming.clear();
+    }
+
+    /// Switches the radio on or off. Off, it hears nothing, the host is cut
+    /// off and the offline queue is lost; channel slots stay.
+    pub fn set_powered(&self, on: bool) {
+        let mut s = self.st();
+        s.powered = on;
+        s.incoming.clear();
+        if !on {
+            s.connected = false;
+            s.queue.clear();
+        }
+    }
+
+    /// Frames pushed to the host and not yet read.
+    pub fn pending(&self) -> usize {
+        self.st().incoming.len()
+    }
+
+    /// Frames waiting in the offline queue.
+    pub fn queued(&self) -> usize {
+        self.st().queue.len()
+    }
+
+    /// Records dropped from a full offline queue.
+    pub fn queue_dropped(&self) -> u64 {
+        self.st().queue_dropped
     }
 
     pub fn is_connected(&self) -> bool {
@@ -102,11 +165,18 @@ impl SimCompanion {
         s.unix = s.unix.max(unix);
     }
 
-    /// The radio decoded a packet: push it to the host as a log record. The
-    /// firmware pushes only packets up to 173 bytes (`len + 3 <= MAX_FRAME_SIZE`)
-    /// and only while a host is connected. Returns whether it was pushed.
+    /// The radio decoded a packet. With a host connected it is pushed as a log
+    /// record (the firmware pushes only packets up to 173 bytes,
+    /// `len + 3 <= MAX_FRAME_SIZE`). A Meshkeep record on a held channel slot
+    /// also goes to the offline queue, with a `MSG_WAITING` push if a host is
+    /// connected. Returns whether a log record was pushed.
     pub fn push_rx(&self, snr_x4: i8, rssi: i8, raw: &[u8]) -> bool {
         let mut s = self.st();
+        if !s.powered {
+            s.rx_dropped += 1;
+            return false;
+        }
+        s.channel_data(snr_x4, raw);
         if !s.connected || raw.len() + 3 > MAX_FRAME_SIZE {
             s.rx_dropped += 1;
             return false;
@@ -150,6 +220,71 @@ fn padded<const N: usize>(text: &str) -> [u8; N] {
 }
 
 impl State {
+    /// `onChannelDataRecv`: a group data packet on a held slot, once per packet.
+    fn channel_data(&mut self, snr_x4: i8, raw: &[u8]) {
+        let Ok(pkt) = RawPacket::decode(raw) else {
+            return;
+        };
+        if pkt.payload_type != PT_GRP_DATA {
+            return;
+        }
+        let Some(&hash) = pkt.payload.first() else {
+            return;
+        };
+        let found = self.slots.iter().enumerate().find_map(|(i, (_, secret))| {
+            let k = ChannelSecret(*secret);
+            (*secret != [0; 16] && channel_hash(&k) == hash).then(|| (i, MemberKeys::derive(&k)))
+        });
+        let Some((idx, keys)) = found else {
+            return;
+        };
+        // The MAC the firmware checks is over the ciphertext and trailer.
+        let Ok(good) = channel::restore_mac(&keys, &pkt.payload) else {
+            return;
+        };
+        if good[1..3] != pkt.payload[1..3] {
+            return;
+        }
+        let Ok(data) = channel::open(&keys, &pkt.payload) else {
+            return;
+        };
+        if data.len() > MAX_FRAME_SIZE - 9 {
+            return;
+        }
+        let id = packet_hash(pkt.payload_type, &pkt.payload).0;
+        if self.seen.contains(&id) {
+            return;
+        }
+        if self.seen.len() == SEEN {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(id);
+        let hops = if pkt.route == meshkeep_core::Route::Flood {
+            pkt.path.hops() as u8
+        } else {
+            0xff
+        };
+        let mut f = vec![
+            codes::resp::CHANNEL_DATA_RECV,
+            snr_x4 as u8,
+            0,
+            0,
+            idx as u8,
+            hops,
+        ];
+        f.extend_from_slice(&channel::DATA_TYPE.to_le_bytes());
+        f.push(data.len() as u8);
+        f.extend_from_slice(&data);
+        if self.queue.len() == OFFLINE_QUEUE {
+            self.queue.pop_front();
+            self.queue_dropped += 1;
+        }
+        self.queue.push_back(f);
+        if self.connected {
+            self.incoming.push(vec![codes::push::MSG_WAITING]);
+        }
+    }
+
     /// The firmware's answer to one command frame.
     fn answer(&mut self, frame: &[u8]) -> Vec<u8> {
         let code = frame[0];
@@ -158,7 +293,7 @@ impl State {
             codes::cmd::DEVICE_QUERY => {
                 let mut f = vec![0u8; 82];
                 f[0] = codes::resp::DEVICE_INFO;
-                f[1] = 9;
+                f[1] = 14;
                 f[2] = 50;
                 f[3] = self.slots.len() as u8;
                 f[8..20].copy_from_slice(&padded::<12>("1 Jan 2027"));
@@ -208,6 +343,10 @@ impl State {
                 f
             }
             codes::cmd::SET_CHANNEL => {
+                // A 32-byte secret (len >= 66) is not supported by this firmware.
+                if frame.len() >= 66 {
+                    return err(ERR_UNSUPPORTED);
+                }
                 if frame.len() < 50 {
                     return err(ERR_ILLEGAL_ARG);
                 }
@@ -224,8 +363,11 @@ impl State {
                 vec![codes::resp::OK]
             }
             codes::cmd::SEND_RAW_PACKET => {
-                if frame.len() < 4 {
+                if frame.len() < 4 || RawPacket::decode(&frame[2..]).is_err() {
                     return err(ERR_ILLEGAL_ARG);
+                }
+                if self.sent.len() >= RAW_SEND_BATCH {
+                    return err(ERR_TABLE_FULL);
                 }
                 self.sent.push(SentRaw {
                     priority: frame[1],
@@ -233,7 +375,10 @@ impl State {
                 });
                 vec![codes::resp::OK]
             }
-            codes::cmd::SYNC_NEXT_MESSAGE => vec![codes::resp::NO_MORE_MESSAGES],
+            codes::cmd::SYNC_NEXT_MESSAGE => self
+                .queue
+                .pop_front()
+                .unwrap_or_else(|| vec![codes::resp::NO_MORE_MESSAGES]),
             codes::cmd::SET_RADIO_PARAMS
             | codes::cmd::SET_RADIO_TX_POWER
             | codes::cmd::SET_TUNING_PARAMS => vec![codes::resp::OK],
@@ -257,10 +402,17 @@ impl Transport for SimCompanion {
     }
 
     async fn recv(&mut self) -> io::Result<Vec<u8>> {
-        let mut s = self.st();
-        if s.incoming.is_empty() {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        Ok(s.incoming.remove(0))
+        let me = self.clone();
+        std::future::poll_fn(move |_| {
+            let mut s = me.st();
+            if !s.connected {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::UnexpectedEof)));
+            }
+            if s.incoming.is_empty() {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(s.incoming.remove(0)))
+        })
+        .await
     }
 }

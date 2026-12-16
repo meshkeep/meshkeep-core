@@ -5,9 +5,15 @@
 //! simulated stock companion ([`SimCompanion`]) whose radio is a node in the simulator, in a line
 //! of two stock repeaters. Time is the simulator's: the hosts' clocks read it, nothing sleeps.
 //!
-//! The hosts' own `run` loops wait on a real timer, so these tests drive the same calls the loops
-//! make: feed each radio event to `Client::pump` or `DepotHost::handle_event`, then run the timers
-//! that are due. Everything a host does goes through the companion protocol and its files.
+//! The real `Client::run` and `DepotHost::run` futures are driven, on simulated time: after each
+//! simulator event the loop is polled once and left waiting, and the simulated companion's
+//! `recv` is pending when it has nothing, as a serial port is. Both loops are cancel-safe and
+//! make their sleep afresh each time round, so `SimClock` keeps the deadline of the sleep that
+//! was left waiting (what a suspended loop would have kept). Differences from a loop that stays
+//! suspended: `DepotHost::run` starts with a tick, which here runs at every poll, so a depot is
+//! ticked after every event and timer starvation under a busy channel would not show; and the
+//! client's loop chooses at random between an event and a due timer, so the test holds a due
+//! timer back while an event is handled (and runs due timers first) to stay repeatable.
 //!
 //! The seeds are fixed here, chosen before the first run, and never changed to make a test pass.
 //! The simulator's node settings are the optimistic ones of the simulator's own tests; the
@@ -23,10 +29,10 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use meshkeep_companion::{Clock, Companion, Error as CompError};
+use meshkeep_companion::{Clock, Companion};
 use meshkeep_core::depot::Provisioning;
 use meshkeep_core::depot::store::Store;
 use meshkeep_core::message::MessageId;
@@ -76,6 +82,18 @@ const REALISTIC: NodeOpts = NodeOpts {
 
 /// The longest a member who was away waits to hear of the depot's store: two idle announcements.
 const CATCH_UP_MS: Millis = 3_600_000;
+/// Where the stations stand.
+#[derive(Clone, Copy)]
+enum Topology {
+    /// What the passing tests use.
+    Near,
+    /// Alice and the depot near r1, bob and carol near r2: the recovering member is a repeater
+    /// away from the depot.
+    Far,
+    /// The depot and bob near r1, alice and carol near r2: the sender is a repeater away.
+    Behind,
+}
+
 type Scenario = fn(u64, NodeOpts) -> u64;
 const STORE_CFG: Config = Config {
     block_size: 4096,
@@ -131,18 +149,115 @@ impl RngCore for Xorshift {
     }
 }
 
+/// Value of `SimClock::armed` when no timer is armed.
+const NO_TIMER: u64 = u64::MAX;
+/// Most timers one poll of a run loop may create before it is called spinning.
+const SPIN_LIMIT: u64 = 100_000;
+
 /// One host process's clocks, all read from the simulator. The monotonic clock restarts at
 /// zero when the process does (`base` is the simulated time it started); the wall clock does not.
+///
+/// A run loop is polled once per simulator event and left. The loop is cancel-safe and builds
+/// its timer afresh each time round, so left and polled again it would restart its sleep and
+/// never reach a deadline. `armed` keeps the deadline of the sleep that was left waiting, which
+/// is what a loop that stayed suspended would have kept; the test clears it when something
+/// other than a timer completes the wait.
 #[derive(Clone)]
 struct SimClock {
     sim: Arc<AtomicU64>,
+    armed: Arc<AtomicU64>,
+    /// False while an event is being handled: a timer then waits for its own turn.
+    timers: Arc<AtomicBool>,
+    /// True while a run loop that is being left is dropped.
+    leaving: Arc<AtomicBool>,
+    sleeps: Arc<AtomicU64>,
     base: Millis,
     wall0: u32,
 }
 
+impl SimClock {
+    fn new(sim: Arc<AtomicU64>, base: Millis, wall0: u32) -> Self {
+        Self {
+            sim,
+            timers: Arc::new(AtomicBool::new(true)),
+            leaving: Arc::new(AtomicBool::new(false)),
+            armed: Arc::new(AtomicU64::new(NO_TIMER)),
+            sleeps: Arc::new(AtomicU64::new(0)),
+            base,
+            wall0,
+        }
+    }
+
+    /// Something other than the timer ended the wait: the next sleep is a new one.
+    fn disarm(&self) {
+        self.armed.store(NO_TIMER, Ordering::Relaxed);
+    }
+
+    fn allow_timers(&self, on: bool) {
+        self.timers.store(on, Ordering::Relaxed);
+    }
+
+    fn start_poll(&self) {
+        self.sleeps.store(0, Ordering::Relaxed);
+    }
+}
+
+/// A sleep on the simulator's time. It arms the clock's deadline when first polled, not when
+/// made: a command timeout is made and never polled.
+struct SimSleep {
+    clock: SimClock,
+    polled: bool,
+    made_at: Millis,
+    ms: u64,
+}
+
+impl Future for SimSleep {
+    type Output = ();
+    fn poll(mut self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        self.polled = true;
+        let c = &self.clock;
+        let armed = c.armed.load(Ordering::Relaxed);
+        let deadline = if armed == NO_TIMER {
+            let d = self.made_at.saturating_add(self.ms);
+            c.armed.store(d, Ordering::Relaxed);
+            d
+        } else {
+            armed
+        };
+        // The client's run loop picks at random when an event and its timer are both ready (the
+        // depot's prefers the event). The timer is held back while an event is handled, and
+        // due timers are run first, so the order is the same every time.
+        if c.sim.load(Ordering::Relaxed) >= deadline && c.timers.load(Ordering::Relaxed) {
+            c.armed.store(NO_TIMER, Ordering::Relaxed);
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for SimSleep {
+    /// A sleep dropped because the loop moved on (an event ended the wait) disarms the timer; one
+    /// dropped because the loop is being left keeps it for the next poll.
+    fn drop(&mut self) {
+        if self.polled && !self.clock.leaving.load(Ordering::Relaxed) {
+            self.clock.disarm();
+        }
+    }
+}
+
 impl Clock for SimClock {
-    fn sleep_ms(&self, _ms: u64) -> impl Future<Output = ()> + Send {
-        std::future::pending()
+    fn sleep_ms(&self, ms: u64) -> impl Future<Output = ()> + Send {
+        assert!(
+            self.sleeps.fetch_add(1, Ordering::Relaxed) < SPIN_LIMIT,
+            "a run loop is spinning on timers that are already due"
+        );
+        SimSleep {
+            clock: self.clone(),
+            polled: false,
+            made_at: self.sim.load(Ordering::Relaxed),
+            ms,
+        }
     }
 }
 
@@ -212,6 +327,7 @@ struct ClientNode {
     seed: u64,
     starts: u64,
     base: Millis,
+    clock: Option<SimClock>,
     host: Option<Client<SimCompanion, SimClock, Xorshift>>,
     /// Every line the client printed.
     log: Vec<String>,
@@ -228,6 +344,7 @@ impl ClientNode {
             seed,
             starts: 0,
             base: 0,
+            clock: None,
             host: None,
             log: Vec::new(),
             sent: Vec::new(),
@@ -235,11 +352,9 @@ impl ClientNode {
     }
 
     fn clock(&self) -> SimClock {
-        SimClock {
-            sim: self.sim.clone(),
-            base: self.base,
-            wall0: self.wall0,
-        }
+        self.clock
+            .clone()
+            .unwrap_or_else(|| SimClock::new(self.sim.clone(), self.base, self.wall0))
     }
 
     fn set_now(&self, now: Millis) {
@@ -249,11 +364,14 @@ impl ClientNode {
 
     /// The process starts: `mkhost client` connects and reads its state directory.
     fn start(&mut self, now: Millis) -> Vec<Tx> {
+        self.comp.set_powered(true);
         self.comp.set_connected(true);
         self.set_now(now);
         self.base = now;
         self.starts += 1;
+        self.clock = None;
         let clock = self.clock();
+        self.clock = Some(clock.clone());
         let rng = Xorshift::new(self.seed ^ self.starts.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let c = ready(Client::start(
             StateDir::new(&self.dir),
@@ -264,29 +382,46 @@ impl ClientNode {
         ))
         .expect("client starts");
         self.host = Some(c);
-        self.drive()
+        self.run_loop()
     }
 
-    /// The companion's cable comes out and the process ends.
-    fn disconnect(&mut self) {
+    /// The cable comes out and the process ends. The radio stays on and keeps queueing.
+    fn unplug(&mut self) {
         self.host = None;
         self.comp.set_connected(false);
     }
 
+    /// The companion loses power: nothing is heard and its queue is lost.
+    fn power_off(&mut self) {
+        self.host = None;
+        self.comp.set_powered(false);
+    }
+
     fn send(&mut self, now: Millis, text: &str) -> Vec<Tx> {
         self.set_now(now);
+        let clock = self.clock();
+        clock.disarm();
         let c = self.host.as_mut().expect("client is running");
         ready(c.send(text)).expect("send accepted");
         self.sent.push(c.last_sent().expect("send queued"));
-        self.drive()
+        self.run_loop()
     }
 
-    /// Handle what the companion has pushed, run due timers, and hand over what it was asked
-    /// to send.
-    fn drive(&mut self) -> Vec<Tx> {
+    /// Polls the real `Client::run` once: it handles what the companion has pushed and the
+    /// timers that are due, then waits. Anything it asked the radio to send is handed on.
+    fn run_loop(&mut self) -> Vec<Tx> {
         if let Some(c) = self.host.as_mut() {
-            ready(c.pump()).expect("client pump");
-            self.log.extend(c.take_lines());
+            let clock = self.clock.clone().expect("started");
+            clock.start_poll();
+            let log = &mut self.log;
+            let mut out = |l: &str| log.push(l.to_string());
+            let mut run = Box::pin(c.run(None, &mut out, &|_| false));
+            if let Poll::Ready(r) = run.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                panic!("client run ended: {r:?}");
+            }
+            clock.leaving.store(true, Ordering::Relaxed);
+            drop(run);
+            clock.leaving.store(false, Ordering::Relaxed);
         }
         self.comp
             .take_sent()
@@ -309,13 +444,23 @@ impl ClientNode {
 impl SimNode for ClientNode {
     fn on_receive(&mut self, now: Millis, rx: &Rx<'_>, _rng: &mut SimRng) -> Vec<Tx> {
         self.set_now(now);
+        // A timer that is due goes first, so the loop's wait never has two things ready.
+        let mut out = self.run_loop();
         self.comp.push_rx(rx.snr_x4, rx.rssi, rx.raw);
-        self.drive()
+        if let Some(c) = &self.clock {
+            c.disarm();
+            c.allow_timers(false);
+        }
+        out.extend(self.run_loop());
+        if let Some(c) = &self.clock {
+            c.allow_timers(true);
+        }
+        out
     }
 
     fn on_timer(&mut self, now: Millis, _rng: &mut SimRng) -> Vec<Tx> {
         self.set_now(now);
-        self.drive()
+        self.run_loop()
     }
 
     fn next_deadline(&self) -> Option<Millis> {
@@ -335,19 +480,12 @@ struct DepotNode {
     seed: u64,
     starts: u64,
     base: Millis,
+    clock: Option<SimClock>,
     host: Option<DepotHost<SimCompanion, SimClock, Xorshift>>,
     logs: Rc<RefCell<Vec<String>>>,
 }
 
 impl DepotNode {
-    fn clock(&self) -> SimClock {
-        SimClock {
-            sim: self.sim.clone(),
-            base: self.base,
-            wall0: self.wall0,
-        }
-    }
-
     fn set_now(&self, now: Millis) {
         self.sim.store(now, Ordering::Relaxed);
         self.comp.set_unix(self.wall0 + (now / 1000) as u32);
@@ -355,17 +493,19 @@ impl DepotNode {
 
     /// The process starts: connect as `mkhost depot` does, open the data directory.
     fn start(&mut self, now: Millis) -> Vec<Tx> {
+        self.comp.set_powered(true);
         self.comp.set_connected(true);
         self.set_now(now);
         self.base = now;
         self.starts += 1;
-        let clock = self.clock();
+        let clock = SimClock::new(self.sim.clone(), self.base, self.wall0);
+        self.clock = Some(clock.clone());
         let mut comp = Companion::with_clock(self.comp.clone(), clock.clone(), Some(5000));
         ready(comp.device_query(3)).expect("device query");
         ready(comp.app_start("mkhost")).expect("app start");
         let logs = self.logs.clone();
         let rng = Xorshift::new(self.seed ^ self.starts.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let mut host = DepotHost::open(
+        let host = DepotHost::open(
             self.prov.clone(),
             &self.data,
             STORE_CFG,
@@ -375,9 +515,8 @@ impl DepotNode {
             Box::new(move |s| logs.borrow_mut().push(s.to_string())),
         )
         .expect("depot opens");
-        ready(host.tick()).expect("first tick");
         self.host = Some(host);
-        self.drive()
+        self.run_loop()
     }
 
     /// The process dies: nothing is flushed that was not already written.
@@ -386,17 +525,19 @@ impl DepotNode {
         self.comp.set_connected(false);
     }
 
-    fn drive(&mut self) -> Vec<Tx> {
+    /// Polls the real `DepotHost::run` once. It is made afresh for each poll, so its first
+    /// tick runs every time; its select is biased to events over the timer as in the field.
+    fn run_loop(&mut self) -> Vec<Tx> {
         if let Some(h) = self.host.as_mut() {
-            loop {
-                let ev = ready(h.companion_mut().expect("connected").next_event());
-                match ev {
-                    Ok(ev) => ready(h.handle_event(ev)).expect("depot event"),
-                    Err(CompError::Closed) => break,
-                    Err(e) => panic!("depot companion: {e}"),
-                }
+            let clock = self.clock.clone().expect("started");
+            clock.start_poll();
+            let mut run = Box::pin(h.run());
+            if let Poll::Ready(r) = run.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                panic!("depot run ended: {r:?}");
             }
-            ready(h.tick()).expect("depot tick");
+            clock.leaving.store(true, Ordering::Relaxed);
+            drop(run);
+            clock.leaving.store(false, Ordering::Relaxed);
         }
         self.comp
             .take_sent()
@@ -415,12 +556,15 @@ impl SimNode for DepotNode {
     fn on_receive(&mut self, now: Millis, rx: &Rx<'_>, _rng: &mut SimRng) -> Vec<Tx> {
         self.set_now(now);
         self.comp.push_rx(rx.snr_x4, rx.rssi, rx.raw);
-        self.drive()
+        if let Some(c) = &self.clock {
+            c.disarm();
+        }
+        self.run_loop()
     }
 
     fn on_timer(&mut self, now: Millis, _rng: &mut SimRng) -> Vec<Tx> {
         self.set_now(now);
-        self.drive()
+        self.run_loop()
     }
 
     fn next_deadline(&self) -> Option<Millis> {
@@ -454,6 +598,10 @@ fn prefix_key(prefix: [u8; 4]) -> [u8; 32] {
 
 impl Field {
     fn new(seed: u64, opts: NodeOpts) -> Self {
+        Self::with(seed, opts, Topology::Near)
+    }
+
+    fn with(seed: u64, opts: NodeOpts, topology: Topology) -> Self {
         let tmp = TempDir::new("field");
         let mut rng = Xorshift::new(seed);
         let day = parse_date("2027-03-06").unwrap();
@@ -503,6 +651,7 @@ impl Field {
                 seed: seed ^ 0xde90,
                 starts: 0,
                 base: 0,
+                clock: None,
                 host: None,
                 logs: Rc::default(),
             },
@@ -539,27 +688,60 @@ impl Field {
             // Hosts differ in how long a command takes to reach the radio, so two that hear
             // the same packet do not answer in the same millisecond.
             let own = NodeOpts {
-                latency_ms: opts.latency_ms + 7 * i as u64,
+                latency_ms: match topology {
+                    Topology::Near => opts.latency_ms + 7 * i as u64,
+                    Topology::Far | Topology::Behind => opts.latency_ms,
+                },
                 ..opts
             };
             clients[i] = sim.add_node_with(NAMES[i], node, own);
         }
         let organiser = sim.add_node("organiser", Endpoint::new());
 
-        // Alice, bob and the depot are near r1; carol is near r2, the next repeater in the line.
-        // The organiser is in range of both.
-        for n in [clients[0], clients[1], depot, organiser] {
-            sim.link_both(n, r1, LinkCfg::perfect());
-        }
-        for n in [clients[2], organiser] {
-            sim.link_both(n, r2, LinkCfg::perfect());
-        }
+        // The repeaters are a line, r1 to r2. The organiser is in range of both.
         sim.link_both(r1, r2, LinkCfg::perfect());
-        // The stations at r1 are within reach of each other, so they sense each other's
-        // transmissions.
-        sim.link_both(clients[0], clients[1], LinkCfg::perfect());
-        sim.link_both(clients[0], depot, LinkCfg::perfect());
-        sim.link_both(clients[1], depot, LinkCfg::perfect());
+        sim.link_both(organiser, r1, LinkCfg::perfect());
+        sim.link_both(organiser, r2, LinkCfg::perfect());
+        match topology {
+            // CONCESSIONS. Every scenario here fails without them, as tried:
+            // - A member that needs the depot's replies (alice for Stored, bob to catch up) near
+            //   r2 while the depot is near r1: alice's message never got past Sent, and bob did
+            //   not catch up within an hour (see the ignored `far` tests, meshkeep-spec#218).
+            //   So alice, bob and the depot are all near r1; only carol, who needs no replies
+            //   because she hears the flood, is near r2.
+            // - Co-located stations without direct links to each other are hidden from each
+            //   other: alice and bob answered the same announcement together and collided at r1,
+            //   and basic never reached Stored. So the stations at r1 hear each other.
+            // - Hosts with the same latency answer in the same millisecond even with carrier
+            //   sense, so each member's latency differs by 7 ms (see below).
+            Topology::Near => {
+                for n in [clients[0], clients[1], depot] {
+                    sim.link_both(n, r1, LinkCfg::perfect());
+                }
+                sim.link_both(clients[2], r2, LinkCfg::perfect());
+                sim.link_both(clients[0], clients[1], LinkCfg::perfect());
+                sim.link_both(clients[0], depot, LinkCfg::perfect());
+                sim.link_both(clients[1], depot, LinkCfg::perfect());
+            }
+            // The topologies the issue asks for, with none of the concessions above. Used by the
+            // ignored tests only.
+            Topology::Far => {
+                for n in [clients[0], depot] {
+                    sim.link_both(n, r1, LinkCfg::perfect());
+                }
+                for n in [clients[1], clients[2]] {
+                    sim.link_both(n, r2, LinkCfg::perfect());
+                }
+            }
+            Topology::Behind => {
+                for n in [clients[1], depot] {
+                    sim.link_both(n, r1, LinkCfg::perfect());
+                }
+                for n in [clients[0], clients[2]] {
+                    sim.link_both(n, r2, LinkCfg::perfect());
+                }
+            }
+        }
 
         let mut f = Field {
             sim,
@@ -626,6 +808,10 @@ impl Field {
         }
     }
 
+    fn comp(&self, i: usize) -> &SimCompanion {
+        &self.client(i).comp
+    }
+
     fn client(&self, i: usize) -> &ClientNode {
         self.sim.node::<ClientNode>(self.clients[i])
     }
@@ -640,31 +826,46 @@ impl Field {
         c.state_of(&c.sent[n])
     }
 
-    fn disconnect(&mut self, i: usize) {
+    /// The cable comes out of member `i`'s companion; its radio stays on.
+    fn unplug(&mut self, i: usize) {
         self.sim
             .with_node::<ClientNode, _>(self.clients[i], |c, _, _| {
                 ((), {
-                    c.disconnect();
+                    c.unplug();
                     Vec::new()
                 })
             });
     }
 
+    /// Member `i`'s companion loses power.
+    fn power_off(&mut self, i: usize) {
+        self.sim
+            .with_node::<ClientNode, _>(self.clients[i], |c, _, _| {
+                ((), {
+                    c.power_off();
+                    Vec::new()
+                })
+            });
+    }
+
+    /// Every member's channel history, live and on disk, shows the text exactly once: a
+    /// record a stock companion hands over twice (log push and offline queue), or again from
+    /// the depot, must not show twice.
     fn assert_everyone_has(&self, seed: u64, text: &str) {
         for i in 0..3 {
-            let c = self.client(i);
-            let lines = c.host.as_ref().unwrap().history_lines();
-            let shown = lines.iter().any(|l| l.contains(text));
-            assert!(
-                shown || c.heard(text) || i == 0 && !c.sent.is_empty(),
-                "seed {seed:#x}: {} does not show {text:?}: {lines:?}",
+            let lines = self.client(i).host.as_ref().unwrap().history_lines();
+            let n = lines.iter().filter(|l| l.contains(text)).count();
+            assert_eq!(
+                n, 1,
+                "seed {seed:#x}: {} shows {text:?} {n} times: {lines:?}",
                 NAMES[i]
             );
             // On disk too: `mkhost client history` reads only the state directory.
             let on_disk = history(&StateDir::new(&self.dirs[i])).unwrap();
-            assert!(
-                on_disk.iter().any(|l| l.contains(text)),
-                "seed {seed:#x}: {} history file lacks {text:?}: {on_disk:?}",
+            let n = on_disk.iter().filter(|l| l.contains(text)).count();
+            assert_eq!(
+                n, 1,
+                "seed {seed:#x}: {} history file has {text:?} {n} times: {on_disk:?}",
                 NAMES[i]
             );
         }
@@ -686,7 +887,11 @@ impl Field {
 
 /// Message sent by alice reaches the depot and everyone: the field-test flow.
 fn basic(seed: u64, opts: NodeOpts) -> u64 {
-    let mut f = Field::new(seed, opts);
+    basic_in(seed, opts, Topology::Near)
+}
+
+fn basic_in(seed: u64, opts: NodeOpts, topology: Topology) -> u64 {
+    let mut f = Field::with(seed, opts, topology);
     f.say(0, "checkpoint 3 clear");
     f.run_for(120_000);
     assert_eq!(
@@ -710,9 +915,13 @@ fn basic(seed: u64, opts: NodeOpts) -> u64 {
 /// Bob's companion is unplugged while alice sends; when he reconnects he catches up from the
 /// depot (and the other members already have it).
 fn recovery(seed: u64, opts: NodeOpts) -> u64 {
-    let mut f = Field::new(seed, opts);
+    recovery_in(seed, opts, Topology::Near)
+}
+
+fn recovery_in(seed: u64, opts: NodeOpts, topology: Topology) -> u64 {
+    let mut f = Field::with(seed, opts, topology);
     f.radio_check(seed);
-    f.disconnect(1);
+    f.power_off(1);
     f.say(0, "route closed at the bridge");
     f.run_for(90_000);
     assert_eq!(
@@ -740,13 +949,67 @@ fn recovery(seed: u64, opts: NodeOpts) -> u64 {
     f.digest()
 }
 
+/// Bob's companion is unplugged with its radio on while alice sends: it queues the record, and
+/// when bob's client starts again he has it at once, from the queue, once.
+fn unplugged_queue(seed: u64, opts: NodeOpts) -> u64 {
+    let mut f = Field::new(seed, opts);
+    f.radio_check(seed);
+    f.unplug(1);
+    f.say(0, "route closed at the bridge");
+    f.run_for(90_000);
+    assert_eq!(f.comp(1).queued(), 1, "seed {seed:#x}");
+    assert!(!f.client(1).heard("route closed at the bridge"));
+    f.start_client(1);
+    f.run_for(60_000);
+    assert!(
+        f.client(1).heard("route closed at the bridge"),
+        "seed {seed:#x}: bob was not handed the queued record: {:?}",
+        f.client(1).log
+    );
+    f.assert_everyone_has(seed, "route closed at the bridge");
+    f.digest()
+}
+
+/// Bob is unplugged while alice sends 20 messages: his companion keeps the newest 16 and drops
+/// the 4 oldest. On return he has the 16 from the queue and fetches the 4 from the depot, and
+/// nothing shows twice.
+fn queue_overflow(seed: u64, opts: NodeOpts) -> u64 {
+    let mut f = Field::new(seed, opts);
+    f.radio_check(seed);
+    f.unplug(1);
+    let texts: Vec<String> = (1..=20).map(|n| format!("note {n:02}")).collect();
+    for t in &texts {
+        f.say(0, t);
+        f.run_for(20_000);
+    }
+    f.run_for(60_000);
+    assert_eq!(
+        f.comp(1).queued(),
+        meshkeep_sim::OFFLINE_QUEUE,
+        "seed {seed:#x}"
+    );
+    assert_eq!(f.comp(1).queue_dropped(), 4, "seed {seed:#x}");
+    f.start_client(1);
+    f.run_for(120_000);
+    for t in &texts[4..] {
+        assert!(f.client(1).heard(t), "seed {seed:#x}: queued {t:?} missing");
+    }
+    // The four the companion dropped come from the depot.
+    f.run_until_heard(1, &texts[0], CATCH_UP_MS);
+    f.run_for(CATCH_UP_MS);
+    for t in &texts {
+        f.assert_everyone_has(seed, t);
+    }
+    f.digest()
+}
+
 /// The depot process dies and restarts on the same data directory between two messages, with
 /// bob away throughout; nothing stored is lost, both messages reach Stored, bob then recovers
 /// both from the restarted depot.
 fn depot_restart(seed: u64, opts: NodeOpts) -> u64 {
     let mut f = Field::new(seed, opts);
     f.radio_check(seed);
-    f.disconnect(1);
+    f.power_off(1);
     f.say(0, "first");
     f.run_for(90_000);
     assert_eq!(
@@ -881,6 +1144,11 @@ fn reissued_invite(seed: u64, opts: NodeOpts) -> u64 {
     // Messages still flow after the update.
     f.say(1, "after the update");
     f.run_for(120_000);
+    assert_eq!(
+        f.outbox(1, 0),
+        Some(OutboxState::Stored(1)),
+        "seed {seed:#x}: bob's message"
+    );
     f.assert_everyone_has(seed, "after the update");
     f.digest()
 }
@@ -900,6 +1168,20 @@ fn a_member_who_was_unplugged_catches_up_from_the_depot() {
 }
 
 #[test]
+fn a_companion_that_was_unplugged_hands_over_its_queue() {
+    for seed in SEEDS {
+        unplugged_queue(seed, OPTIMISTIC);
+    }
+}
+
+#[test]
+fn a_full_offline_queue_is_made_up_from_the_depot() {
+    for seed in SEEDS {
+        queue_overflow(seed, OPTIMISTIC);
+    }
+}
+
+#[test]
 fn the_depot_restarts_on_its_file_store_and_loses_nothing() {
     for seed in SEEDS {
         depot_restart(seed, OPTIMISTIC);
@@ -915,20 +1197,45 @@ fn a_reissued_invite_is_accepted_by_every_member() {
 
 #[test]
 fn same_seed_same_trace() {
-    let all: [(&str, Scenario); 4] = [
+    let all: [(&str, Scenario); 6] = [
+        ("unplugged_queue", unplugged_queue),
+        ("queue_overflow", queue_overflow),
         ("basic", basic),
         ("recovery", recovery),
         ("depot_restart", depot_restart),
         ("reissued_invite", reissued_invite),
     ];
+    // Two seeds: each run writes real files, and the test runs every scenario twice.
     for (name, run) in all {
-        for seed in SEEDS {
+        for seed in &SEEDS[..2] {
+            let seed = *seed;
             assert_eq!(
                 run(seed, OPTIMISTIC),
                 run(seed, OPTIMISTIC),
                 "{name} seed {seed:#x}"
             );
         }
+    }
+}
+
+/// Members a repeater away from the depot. With the optimistic settings and nothing else
+/// changed from the passing tests, the recovering member (bob near r2) does not catch up within
+/// an hour. meshkeep-spec#218.
+#[test]
+#[ignore = "meshkeep-spec#218"]
+fn a_member_a_repeater_away_catches_up_from_the_depot() {
+    for seed in SEEDS {
+        recovery_in(seed, OPTIMISTIC, Topology::Far);
+    }
+}
+
+/// A sender a repeater away from the depot (alice near r2): her message never gets past Sent.
+/// meshkeep-spec#218.
+#[test]
+#[ignore = "meshkeep-spec#218"]
+fn a_sender_a_repeater_away_reaches_stored() {
+    for seed in SEEDS {
+        basic_in(seed, OPTIMISTIC, Topology::Behind);
     }
 }
 
