@@ -16,6 +16,11 @@
 //!   its limits, which an attacker with many reply paths could exploit, but
 //!   the hourly cap across all paths still holds.
 //!
+//! - code 2 statuses are one per path per 10 minutes and at most
+//!   `OVER_LIMIT_PER_HOUR` an hour across all paths, so many fresh reply paths
+//!   cannot draw an unbounded number of them. The spec fixes no hourly figure;
+//!   6 matches the stale allowance.
+//!
 //! Counts use rolling windows of 10 second buckets, one bucket wider than the
 //! window, so a packet is never released early: the limit applies for at
 //! least the stated time and at most 10 seconds longer.
@@ -48,6 +53,8 @@ pub const MAX_PER_PATH: u16 = 32;
 pub const MAX_PER_HOUR: u16 = 120;
 /// Stale statuses per hour across all paths.
 pub const STALE_PER_HOUR: u16 = 6;
+/// Code 2 (over limit) statuses per hour across all paths.
+pub const OVER_LIMIT_PER_HOUR: u16 = 6;
 /// Most reply paths tracked at once.
 pub const MAX_TRACKED_PATHS: usize = 64;
 
@@ -94,6 +101,16 @@ impl Freshness {
 
     pub fn restart_point(&self) -> u32 {
         self.restart
+    }
+
+    /// Forgets every cached tag. Called when the depot takes a new store
+    /// epoch: a request names its epoch and an old-epoch request is never
+    /// answered, so the cache holds nothing a new-epoch request could repeat,
+    /// and old entries (their stamps may be ahead of a restarted running
+    /// time) must not fill it or match a new request. The restart point
+    /// stays.
+    pub fn reset_epoch(&mut self) {
+        self.tags.clear();
     }
 
     /// Rate a request that has passed its MAC. `now` is the depot's running
@@ -229,7 +246,8 @@ pub enum Grant {
     Send(u8),
     /// Over a limit: send one status with code 2.
     OverLimitStatus,
-    /// Over a limit and already told: send nothing.
+    /// Over a limit and already told, or the hourly cap on code 2 statuses is
+    /// spent: send nothing.
     Silent,
 }
 
@@ -239,6 +257,7 @@ pub struct ReplyLimits {
     paths: Vec<PathState>,
     hourly: Rolling<HOUR_BUCKETS>,
     stale_hourly: Rolling<HOUR_BUCKETS>,
+    over_hourly: Rolling<HOUR_BUCKETS>,
 }
 
 impl Default for ReplyLimits {
@@ -253,6 +272,7 @@ impl ReplyLimits {
             paths: Vec::new(),
             hourly: Rolling::new(0),
             stale_hourly: Rolling::new(0),
+            over_hourly: Rolling::new(0),
         }
     }
 
@@ -260,6 +280,7 @@ impl ReplyLimits {
     /// smallest of `wanted`, 17, the path's room and the hour's room.
     pub fn grant(&mut self, now: Millis, reply_path: &Path, wanted: u8) -> Grant {
         self.hourly.advance(now);
+        self.over_hourly.advance(now);
         let idx = self.path_index(now, reply_path);
         let state = &mut self.paths[idx];
         state.sent.advance(now);
@@ -282,8 +303,9 @@ impl ReplyLimits {
         let due = state
             .last_status
             .is_none_or(|t| now.saturating_sub(t) >= TEN_MIN_MS);
-        if due {
+        if due && self.over_hourly.total() < OVER_LIMIT_PER_HOUR {
             state.last_status = Some(now);
+            self.over_hourly.add(1);
             Grant::OverLimitStatus
         } else {
             Grant::Silent
@@ -361,6 +383,27 @@ mod tests {
             assert!(f.answered(now, t, stamp));
         }
         r
+    }
+
+    #[test]
+    fn epoch_reset_forgets_old_epoch_tags_and_frees_the_cache() {
+        let mut f = Freshness::new(R);
+        let now = R + 5 * H;
+        for n in 0..REPLAY_CACHE_TAGS as u32 {
+            assert_eq!(serve(&mut f, now, tag(n), true, now), Fresh::Answer);
+        }
+        // Full: a new request is dropped; a repeat of a cached tag too.
+        assert_eq!(f.classify(now, tag(9000), true, now), Fresh::Drop);
+        assert_eq!(f.classify(now, tag(3), true, now), Fresh::Drop);
+        f.reset_epoch();
+        assert_eq!(f.cached(), 0);
+        assert_eq!(f.restart_point(), R);
+        // New-epoch requests are judged on new-epoch history only.
+        assert_eq!(serve(&mut f, now, tag(9000), true, now), Fresh::Answer);
+        assert_eq!(serve(&mut f, now, tag(3), true, now), Fresh::Answer);
+        assert_eq!(f.classify(now, tag(3), true, now), Fresh::Drop);
+        // The restart point still holds.
+        assert_eq!(f.classify(now, tag(5), true, R - 1), Fresh::Stale);
     }
 
     #[test]
@@ -626,6 +669,26 @@ mod tests {
         assert_eq!(l.grant(HOUR - 1, &path(10), 1), Grant::OverLimitStatus);
         // The first minute's packets age out after an hour.
         assert_eq!(l.grant(HOUR + 20_000, &path(11), 17), Grant::Send(17));
+    }
+
+    #[test]
+    fn over_limit_statuses_are_capped_per_hour_across_paths() {
+        let mut l = ReplyLimits::new();
+        // Spend the hour's reply room on one path.
+        for n in 0..8u8 {
+            assert_eq!(l.grant(0, &path(n), 15), Grant::Send(15));
+        }
+        let mut told = 0;
+        for n in 10..40u8 {
+            if l.grant(MIN, &path(n), 1) == Grant::OverLimitStatus {
+                told += 1;
+            }
+        }
+        assert_eq!(told, OVER_LIMIT_PER_HOUR);
+        // A path not yet told stays silent while the cap holds.
+        assert_eq!(l.grant(30 * MIN, &path(50), 1), Grant::Silent);
+        // The statuses age out after an hour, and the reply room with them.
+        assert_eq!(l.grant(HOUR + 20_000, &path(51), 1), Grant::Send(1));
     }
 
     #[test]

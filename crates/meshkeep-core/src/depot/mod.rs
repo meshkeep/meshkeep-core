@@ -580,6 +580,7 @@ impl<S: Store> Depot<S> {
             remember(&mut self.earlier, old);
         }
         self.restored = None;
+        self.fresh.reset_epoch();
         let e = self.draw_epoch(rng);
         self.pending = Some(e);
         self.pending_saved = false;

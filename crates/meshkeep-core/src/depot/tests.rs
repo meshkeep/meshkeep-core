@@ -958,6 +958,30 @@ fn store_loss_starts_a_new_epoch() {
 }
 
 #[test]
+fn replay_cache_does_not_carry_across_an_epoch_change() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let old = d.epoch().unwrap();
+    let list = Op::List { since: 0, max: 4 };
+    let r = request(7, stamp(MIN), old, list.clone(), &path(&[1, 2]));
+    let t = txs(&d.on_raw(MIN, &r, &mut rng));
+    assert_eq!(kind(&t[0].1), LinkKind::List);
+    // The tag is cached: a repeat is ignored.
+    assert!(d.on_raw(MIN, &r, &mut rng).is_empty());
+
+    let (mut store, persisted) = d.into_parts();
+    store.lose_log();
+    let mut d = new_epoch_after(store, persisted.unwrap(), old, &mut rng);
+    let epoch = d.epoch().unwrap();
+    d.on_raw(MIN, &grp(1, &Path::empty(2)), &mut rng);
+
+    // The same tag in the new epoch is a new request, not a replay.
+    let r = request(7, stamp(2 * MIN), epoch, list, &path(&[1, 2]));
+    let t = txs(&d.on_raw(2 * MIN, &r, &mut rng));
+    assert_eq!(kind(&t[0].1), LinkKind::List);
+}
+
+#[test]
 fn lost_head_segment_starts_a_new_epoch() {
     let mut rng = rng();
     let (mut d, _) = with_three(&mut rng);
