@@ -19,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 6
+#define MK_ABI_MINOR 7
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -371,6 +371,31 @@ typedef struct {
 } mk_storage_ops;
 
 /*
+ The keyed copies of the depot's ceilings, for a log on a microSD card
+ (depot-store.md, Writing): a card may lose a run of trailing synced
+ records, so each ceiling raise is first saved here, in a keyed record in
+ internal flash, and read back at boot. Added in ABI 0.7. Not needed on
+ NOR flash. Used only with a block device in `mk_storage_ops`.
+ `save` returns 0 once the values are durable, a negative value on failure.
+ */
+typedef struct {
+  void *ctx;
+  /*
+   The highest time ceiling saved, in seconds; 0 if none.
+   */
+  uint32_t (*time)(void*);
+  /*
+   The highest send ceiling saved for a channel slot and store epoch; 0 if none.
+   */
+  uint32_t (*send)(void*, uint8_t, uint16_t);
+  /*
+   Saves a raise durably: the time ceiling and, when `has_send` is not 0,
+   the send ceiling for the slot and epoch.
+   */
+  int32_t (*save)(void*, uint32_t, uint8_t, uint8_t, uint16_t, uint32_t);
+} mk_ceiling_ops;
+
+/*
  What the platform gives the core. Fields only ever append; `size` tells
  the library which exist.
  */
@@ -430,6 +455,12 @@ typedef struct {
    under the index limit.
    */
   uint32_t max_channels;
+  /*
+   Optional, added in ABI 0.7. The keyed ceiling copies a microSD depot
+   needs; NULL on NOR flash and without a depot role. All three
+   callbacks or none.
+   */
+  const mk_ceiling_ops *ceiling;
 } mk_platform;
 
 /*
