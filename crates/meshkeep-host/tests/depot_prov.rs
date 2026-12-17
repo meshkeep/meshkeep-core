@@ -225,6 +225,8 @@ struct State {
     /// starts normally at its reboot).
     stopped: bool,
     stopped_reset_status: u8,
+    /// The stopped depot fails to start again after its reset.
+    stays_stopped: bool,
 }
 
 #[derive(Clone)]
@@ -255,6 +257,7 @@ impl Pipe {
             late: None,
             stopped: false,
             stopped_reset_status: 0,
+            stays_stopped: false,
         })))
     }
 
@@ -316,7 +319,7 @@ impl State {
                 status = self.stopped_reset_status;
                 if status == 0 {
                     self.node.held.clear();
-                    self.stopped = false;
+                    self.stopped = self.stays_stopped;
                     self.server = started();
                 }
             }
@@ -1129,22 +1132,24 @@ async fn a_stopped_depot_takes_a_reset_without_a_session() {
         .unwrap()
         .to_string();
     assert!(e.contains("UNKNOWN_OP"), "{e}");
+    // Confirmed after the reboot, like a reset in progress.
     assert_eq!(
         reset_on(&pipe, &clock).await.unwrap(),
-        ["stopped depot wiped, rebooting"]
+        ["depot wiped and back"]
     );
-    // DEPOT_RESET went straight after HELLO, with no other Meshkeep op.
+    // DEPOT_RESET went straight after HELLO, with no other Meshkeep op; then the reconnect's
+    // HELLO, DEPOT_INFO and HELLO.
     let ops: Vec<u8> = pipe
         .0
         .lock()
         .unwrap()
         .log
         .iter()
-        .rev()
-        .take(2)
+        .filter(|p| p.len() > 1 && p[0] == 0xD0)
         .map(|p| p[1])
         .collect();
-    assert_eq!(ops, [0x0B, 0x01]);
+    let at = ops.iter().position(|&o| o == 0x0B).unwrap();
+    assert_eq!(ops[at - 1..], [0x01, 0x0B, 0x01, 0x07, 0x01]);
     assert!(
         blank(&pipe, &clock)
             .await
@@ -1174,4 +1179,48 @@ async fn a_companion_build_answering_unknown_op_is_not_a_stopped_depot() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("HELLO refused"), "{e}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_depot_that_still_does_not_start_is_reported() {
+    let pipe = Pipe::new(Kind::Repeater);
+    let clock = TickClock::default();
+    {
+        let mut st = pipe.0.lock().unwrap();
+        st.stopped = true;
+        st.stays_stopped = true;
+    }
+    let e = reset_on(&pipe, &clock).await.unwrap_err().to_string();
+    assert!(e.contains("still does not start"), "{e}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_depot_info_while_reconnecting_is_retried() {
+    let pipe = Pipe::new(Kind::Companion);
+    let clock = TickClock::default();
+    claimed_with_a_channel(&pipe, &clock).await;
+    // HELLO answered, the OK lost, the resend's NO_SESSION answered; then on the first
+    // reconnect HELLO is answered and every DEPOT_INFO answer is lost.
+    pipe.script(&[
+        Fault::Pass,
+        Fault::Drop,
+        Fault::Pass,
+        Fault::Pass,
+        Fault::Drop,
+        Fault::Drop,
+        Fault::Drop,
+        Fault::Drop,
+    ]);
+    assert_eq!(
+        reset_on(&pipe, &clock).await.unwrap(),
+        ["depot wiped and back"]
+    );
+    let waits = clock
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&m| m == RESET_RECONNECT_INTERVAL_MS)
+        .count();
+    assert_eq!(waits, 2);
 }
