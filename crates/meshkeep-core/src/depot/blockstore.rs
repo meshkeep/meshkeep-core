@@ -970,7 +970,9 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
                 cands.push((b, id, seq, decode_cp(&rec)));
             }
         }
-        cands.sort_by_key(|c| core::cmp::Reverse(c.2));
+        // Newest first; blocks were pushed in order, so the block breaks ties
+        // as a stable sort would.
+        crate::sort::heap_by_key(&mut cands, |c| (core::cmp::Reverse(c.2), c.0));
         let hint: Vec<Slot> = cands
             .first()
             .map(|c| c.3.chans.iter().map(|x| x.slot).collect())
@@ -1325,7 +1327,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
                 },
             })
             .collect();
-        chans.sort_by_key(|c| c.slot);
+        crate::sort::insertion_by_key(&mut chans, |c| c.slot);
         Cp {
             running: self.last_now_s.min(time),
             time_ceiling: time,
