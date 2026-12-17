@@ -46,8 +46,9 @@ use meshkeep_core::{
 pub const OFFLINE_QUEUE: usize = 16;
 /// Raw sends accepted between two calls of [`SimCompanion::take_sent`].
 pub const RAW_SEND_BATCH: usize = 32;
-/// Packets the mesh's seen table remembers.
-const SEEN: usize = 128;
+/// Packets the seen table remembers: `SimpleMeshTables`, which the companion
+/// and the repeater both use (`MAX_PACKET_HASHES`, 128 + 32).
+const SEEN: usize = crate::repeater::SEEN_CAPACITY;
 /// `ERR_CODE_TABLE_FULL`.
 const ERR_TABLE_FULL: u8 = 3;
 /// `ERR_CODE_NOT_FOUND`.
@@ -259,7 +260,8 @@ impl State {
             self.seen.pop_front();
         }
         self.seen.push_back(id);
-        let hops = if pkt.route == meshkeep_core::Route::Flood {
+        // `isRouteFlood()`: plain and region-scoped floods both report their hops.
+        let hops = if !matches!(pkt.route, meshkeep_core::Route::Direct) {
             pkt.path.hops() as u8
         } else {
             0xff
@@ -414,5 +416,62 @@ impl Transport for SimCompanion {
             Poll::Ready(Ok(s.incoming.remove(0)))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshkeep_core::{Path, Route};
+
+    const SECRET: [u8; 16] = [7; 16];
+
+    fn companion() -> SimCompanion {
+        let c = SimCompanion::new([1; 32], "t", 4, 1_800_000_000);
+        c.st().slots[0] = ("x".into(), SECRET);
+        c
+    }
+
+    fn grp(route: Route, n: u32) -> Vec<u8> {
+        let keys = MemberKeys::derive(&ChannelSecret(SECRET));
+        let payload = channel::seal(&keys, &n.to_le_bytes()).unwrap();
+        RawPacket {
+            route,
+            payload_type: PT_GRP_DATA,
+            path: Path::from_wire(0x42, &[0x11, 0x22, 0x33, 0x44]).unwrap(),
+            payload,
+        }
+        .encode()
+        .unwrap()
+        .to_vec()
+    }
+
+    #[test]
+    fn a_scoped_flood_reports_its_hops_like_a_plain_one() {
+        let c = companion();
+        c.push_rx(0, 0, &grp(Route::Flood, 1));
+        c.push_rx(0, 0, &grp(Route::ScopedFlood { codes: [5, 0] }, 2));
+        c.push_rx(0, 0, &grp(Route::Direct, 3));
+        let hops: Vec<u8> = c.st().queue.iter().map(|f| f[5]).collect();
+        assert_eq!(hops, [2, 2, 0xff]);
+    }
+
+    #[test]
+    fn the_seen_table_holds_what_the_repeaters_does() {
+        let c = companion();
+        let first = grp(Route::Flood, 0);
+        c.push_rx(0, 0, &first);
+        for n in 1..crate::repeater::SEEN_CAPACITY as u32 {
+            c.push_rx(0, 0, &grp(Route::Flood, n));
+        }
+        // The offline queue is full; a packet reported again would drop one more.
+        let dropped = c.queue_dropped();
+        assert_eq!(
+            dropped,
+            (crate::repeater::SEEN_CAPACITY - OFFLINE_QUEUE) as u64
+        );
+        // Still remembered after 160 packets: not reported again.
+        c.push_rx(0, 0, &first);
+        assert_eq!(c.queue_dropped(), dropped);
     }
 }
