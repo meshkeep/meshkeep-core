@@ -1,0 +1,214 @@
+//! The sender's side at realistic radio settings (meshkeep-spec#218, #231,
+//! #234): a member one or two repeaters from the depot sends, and every
+//! message ends Stored. Seeds 0 to 200, fixed before the first run.
+
+use meshkeep_core::depot::store::{MemStore, Store};
+use meshkeep_core::message::MessageId;
+use meshkeep_core::outbox::OutboxState;
+use meshkeep_core::{
+    ChannelSecret, DepotChannelKeys, DepotId, MemberConfig, MemberEvent, MemberKeys, MemberTerms,
+    Millis, Path,
+};
+use meshkeep_sim::{
+    DepotNode, LinkCfg, MemberNode, NodeId, NodeOpts, RadioParams, RepeaterConfig, Sim, SimConfig,
+    StockRepeater,
+};
+
+const DEPOT: DepotId = DepotId([0xd1, 0x22, 0x33, 0x44]);
+const WALL0: u32 = 1_800_000_000;
+const SECRET: [u8; 16] = [7; 16];
+const SEEDS: std::ops::RangeInclusive<u64> = 0..=200;
+
+/// Carrier sense that hears a signal after 20 ms and a 10 ms host round
+/// trip. Estimates, not measurements.
+const REALISTIC: NodeOpts = NodeOpts {
+    airtime_factor: 1.0,
+    pool: 32,
+    latency_ms: 10,
+    sense_delay_ms: 20,
+};
+
+fn member(prefix: [u8; 4]) -> MemberNode {
+    let keys = MemberKeys::derive(&ChannelSecret(SECRET));
+    let cfg = MemberConfig::new(keys, prefix, MemberTerms::open(&[DEPOT]));
+    MemberNode::new(cfg, WALL0)
+}
+
+fn rep(n: u8) -> StockRepeater {
+    StockRepeater::new(RepeaterConfig::new(
+        [n, n + 1, n + 2],
+        RadioParams::UK_NARROW,
+    ))
+}
+
+struct World {
+    sim: Sim,
+    alice: NodeId,
+    depot: NodeId,
+}
+
+/// The chain depot, rep1, then rep2 with two hops; Alice and Bob at its far
+/// end, hidden from each other. Every link loses `loss` each way.
+fn world(seed: u64, hops: usize, loss: f64) -> World {
+    let mut sim = Sim::new(SimConfig::new(seed));
+    let alice = sim.add_node_with("alice", member([0xa1, 1, 1, 1]), REALISTIC);
+    let bob = sim.add_node_with("bob", member([0xb2, 2, 2, 2]), REALISTIC);
+    let keys = DepotChannelKeys::for_depot(&MemberKeys::derive(&ChannelSecret(SECRET)), DEPOT);
+    let store = MemStore::new(40, 4096).unwrap();
+    // The depot is provisioned with the path to the members' area, as an
+    // event's depot is, so its idle announcements reach them: a member that
+    // has never heard its depot can do nothing else (meshkeep-spec#235).
+    let area = if hops >= 2 {
+        Path::from_wire(0x42, &[0x51, 0x52, 0x61, 0x62])
+    } else {
+        Path::from_wire(0x41, &[0x51, 0x52])
+    }
+    .unwrap();
+    let depot = sim.add_node_with(
+        "depot",
+        DepotNode::new(keys, vec![area], store, None),
+        REALISTIC,
+    );
+    let r1 = sim.add_node("rep1", rep(0x51));
+    sim.link_both(depot, r1, LinkCfg::lossy(loss));
+    let far = if hops >= 2 {
+        let r2 = sim.add_node("rep2", rep(0x61));
+        sim.link_both(r1, r2, LinkCfg::lossy(loss));
+        r2
+    } else {
+        r1
+    };
+    for n in [alice, bob] {
+        sim.link_both(n, far, LinkCfg::lossy(loss));
+        sim.with_node::<MemberNode, _>(n, |m, now, rng| ((), m.start(now, rng)));
+    }
+    sim.run_until(5_000).unwrap();
+    World { sim, alice, depot }
+}
+
+fn say(w: &mut World, text: &str) -> Option<MessageId> {
+    w.sim
+        .with_node::<MemberNode, _>(w.alice, |m, now, rng| m.send_text(now, text, rng))
+}
+
+/// The last state reported for each of Alice's messages, with its time.
+fn last_states(w: &World) -> Vec<(MessageId, Millis, OutboxState)> {
+    let mut v: Vec<(MessageId, Millis, OutboxState)> = Vec::new();
+    for (t, e) in &w.sim.node::<MemberNode>(w.alice).events {
+        if let MemberEvent::State { message, state } = e {
+            match v.iter_mut().find(|(id, _, _)| id == message) {
+                Some(x) => (x.1, x.2) = (*t, *state),
+                None => v.push((*message, *t, *state)),
+            }
+        }
+    }
+    v
+}
+
+fn stored(s: &OutboxState) -> bool {
+    matches!(s, OutboxState::Stored(_) | OutboxState::Retired { .. })
+}
+
+/// Alice sends `n` messages a minute apart and the run goes on for
+/// `horizon`. Returns the time from each send to its Stored, if all were.
+fn send_and_wait(seed: u64, hops: usize, loss: f64, n: usize, horizon: Millis) -> Option<Millis> {
+    let mut w = world(seed, hops, loss);
+    let mut sent = Vec::new();
+    for i in 0..n {
+        let id = say(&mut w, &format!("report {i}")).expect("the outbox takes it");
+        sent.push((id, w.sim.now()));
+        w.sim.run_for(60_000).unwrap();
+    }
+    w.sim.run_for(horizon).unwrap();
+    let states = last_states(&w);
+    let mut worst = 0;
+    for (id, at) in sent {
+        let (_, t, s) = states.iter().find(|(m, _, _)| *m == id)?;
+        if !stored(s) {
+            return None;
+        }
+        worst = worst.max(t - at);
+    }
+    let d = w.sim.node::<DepotNode<MemStore>>(w.depot);
+    // Two attempts of one message may both land (distinct packets, same
+    // message), so the depot can hold more records than messages.
+    assert!(d.depot.store().held(d.depot.slot()) as usize >= n);
+    Some(worst)
+}
+
+/// Every seed given ends with all messages Stored; returns the worst time
+/// from a send to its Stored, in seconds.
+fn all_stored(
+    seeds: impl Iterator<Item = u64>,
+    hops: usize,
+    loss: f64,
+    n: usize,
+    horizon: Millis,
+) -> u64 {
+    let mut worst = 0;
+    for seed in seeds {
+        let t = send_and_wait(seed, hops, loss, n, horizon).unwrap_or_else(|| {
+            panic!("seed {seed}, {hops} hops, loss {loss}: a message is not Stored")
+        });
+        worst = worst.max(t);
+    }
+    worst.div_ceil(1000)
+}
+
+/// meshkeep-spec#218: clean links, the sender one or two repeaters out, and
+/// this her first contact with the depot. Stored comes from the depot's
+/// announcement once she has confirmed its epoch, or from her first check at
+/// `CHECK0` (3 min); if collisions with the other member's traffic at the
+/// far repeater strike her only path, her sync lists at once to restore it.
+/// Worst of 201 seeds: 438 s through one repeater, 252 s through two (p99
+/// 277 s and 212 s). Not a bound: 1202 other seeds reached 496 s and 459 s.
+/// 10 minutes is asserted as a ceiling.
+#[test]
+fn a_sender_one_or_two_repeaters_out_reaches_stored_on_clean_links() {
+    for hops in [1, 2] {
+        let worst = all_stored(SEEDS, hops, 0.0, 3, 1_800_000);
+        println!("{hops} hops, clean: worst {worst} s");
+        assert!(worst <= 600, "{hops} hops: {worst} s");
+    }
+}
+
+/// meshkeep-spec#234: one packet in five lost on every link. A resend along
+/// the path counts as sent once the first repeater passes it on, and beyond
+/// that it is lost often enough that two in a row fail. That used to mark
+/// the depot "not storing" until its next epoch and hold the message for
+/// good. Now the mark is withdrawn when the depot announces again or after
+/// `CHECK_MAX`, and a path that member sync restores takes a message out of
+/// Held, so every message ends Stored. It can take long (meshkeep-spec#242): the outbox's checks
+/// back off to an hour (worst of 201 seeds: 33096 s through one repeater,
+/// 108141 s through two), so the run is 48 hours and no time is asserted.
+/// Every tenth seed here; all 201 in the ignored test below.
+#[test]
+fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good() {
+    for hops in [1, 2] {
+        all_stored(SEEDS.step_by(10), hops, 0.2, 3, 48 * 3_600_000);
+    }
+}
+
+/// The same over all 201 seeds: about 4 minutes.
+#[test]
+#[ignore = "4 minutes; every tenth seed runs unignored"]
+fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good_all_seeds() {
+    for hops in [1, 2] {
+        let worst = all_stored(SEEDS, hops, 0.2, 3, 48 * 3_600_000);
+        println!("{hops} hops, 1 in 5 lost: worst {worst} s");
+    }
+}
+
+/// meshkeep-spec#231: 40 reports, one a minute, through one repeater on
+/// clean links. The outbox holds 32, and a Stored copy used to hold its
+/// place for 30 days, so the 33rd send was refused. Now the oldest Stored
+/// copy gives way: none is refused and the depot ends with all 40.
+#[test]
+fn forty_reports_in_a_row_are_all_taken_and_all_stored() {
+    for seed in SEEDS.step_by(10) {
+        assert!(
+            send_and_wait(seed, 1, 0.0, 40, 1_800_000).is_some(),
+            "seed {seed}"
+        );
+    }
+}

@@ -904,6 +904,9 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
                 self.lines
                     .push(format!("depot {} not storing", hex(&depot.0)));
             }
+            MemberEvent::DepotStoring { depot } => {
+                self.lines.push(format!("depot {} storing", hex(&depot.0)));
+            }
             MemberEvent::Heard { payload, received } => {
                 self.log_line(&format!("h {received} {}", hex(&payload)));
             }

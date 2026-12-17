@@ -17,10 +17,11 @@ use crate::{
     MK_CMD_DISCARD as CMD_DISCARD, MK_CMD_FETCH_OLDER as CMD_FETCH_OLDER,
     MK_CMD_RETRY as CMD_RETRY, MK_CMD_SEND as CMD_SEND, MK_CMD_TRANSMITTED as CMD_TRANSMITTED,
     MK_EV_CHECKED_AT as EV_CHECKED_AT, MK_EV_DEPOT_NOT_STORING as EV_DEPOT_NOT_STORING,
-    MK_EV_DEPOT_STATE as EV_DEPOT_STATE, MK_EV_GAP as EV_GAP, MK_EV_HEARD as EV_HEARD,
-    MK_EV_INVITE_UPDATE as EV_INVITE_UPDATE, MK_EV_MESSAGE as EV_MESSAGE,
-    MK_EV_QUEUED as EV_QUEUED, MK_EV_REFUSED as EV_REFUSED, MK_EV_STATE as EV_STATE,
-    MK_EV_STORAGE_FAULT as EV_STORAGE_FAULT, MK_EV_STORAGE_RECOVERED as EV_STORAGE_RECOVERED,
+    MK_EV_DEPOT_STATE as EV_DEPOT_STATE, MK_EV_DEPOT_STORING as EV_DEPOT_STORING,
+    MK_EV_GAP as EV_GAP, MK_EV_HEARD as EV_HEARD, MK_EV_INVITE_UPDATE as EV_INVITE_UPDATE,
+    MK_EV_MESSAGE as EV_MESSAGE, MK_EV_QUEUED as EV_QUEUED, MK_EV_REFUSED as EV_REFUSED,
+    MK_EV_STATE as EV_STATE, MK_EV_STORAGE_FAULT as EV_STORAGE_FAULT,
+    MK_EV_STORAGE_RECOVERED as EV_STORAGE_RECOVERED,
 };
 
 /// A command from the user interface.
@@ -156,6 +157,11 @@ pub fn member_event(e: &MemberEvent) -> Vec<u8> {
         }
         MemberEvent::DepotNotStoring { depot } => {
             let mut v = start(EV_DEPOT_NOT_STORING);
+            v.extend_from_slice(&depot.0);
+            v
+        }
+        MemberEvent::DepotStoring { depot } => {
+            let mut v = start(EV_DEPOT_STORING);
             v.extend_from_slice(&depot.0);
             v
         }

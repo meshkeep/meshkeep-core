@@ -276,6 +276,8 @@ pub enum MemberEvent {
     Refused { reason: Refusal },
     /// Show "Depot D is not storing".
     DepotNotStoring { depot: DepotId },
+    /// Withdraw "Depot D is not storing".
+    DepotStoring { depot: DepotId },
     /// A channel packet of this channel, heard for the first time. The host
     /// may keep it for history and give it back with
     /// [`Member::replay_heard`].
@@ -709,12 +711,26 @@ impl Member {
             self.on_channel_payload(now, &raw.payload, ReceiveSource::Live, meta, rng);
         }
         self.feed_outbox(now, OutboxInput::RawHeard { raw: &raw }, rng);
+        let reachable = |m: &Self| {
+            m.syncs
+                .iter()
+                .filter(|s| m.paths.has_any(s.depot()))
+                .count()
+        };
+        let before = reachable(self);
         for i in 0..self.syncs.len() {
             self.feed_sync(now, i, SyncInput::RawHeard { raw: &raw }, rng);
         }
-        // A reply to a sync request may have confirmed a path the outbox
-        // is waiting for.
-        self.feed_outbox(now, OutboxInput::Tick, rng);
+        // A reply to a sync request may have confirmed a path the outbox is
+        // waiting for, or restored one to a depot that had none left: the
+        // outbox takes that as a path learned, and leaves Held for it.
+        let input = if reachable(self) > before {
+            OutboxInput::PathLearned
+        } else {
+            OutboxInput::Tick
+        };
+        self.feed_outbox(now, input, rng);
+        self.ask_for_paths(now, rng);
         true
     }
 
@@ -808,6 +824,7 @@ impl Member {
         for i in 0..self.syncs.len() {
             self.feed_sync(now, i, SyncInput::Tick, rng);
         }
+        self.ask_for_paths(now, rng);
     }
 
     /// The earliest monotonic time a call is needed.
@@ -930,6 +947,24 @@ impl Member {
             raw: t.raw,
             handle: t.handle,
         })
+    }
+
+    /// A message waits for a depot and every path to one has gone stale: its
+    /// sync lists now, along the last path dropped, and keeps at it on its
+    /// retry timer. An answer restores the path for the outbox. Without
+    /// this the outbox would wait for an announcement or for the sync's
+    /// next quiet list, up to 30 minutes.
+    fn ask_for_paths(&mut self, now: Now, rng: &mut impl RngCore) {
+        if !self.outbox.wants_path() {
+            return;
+        }
+        for i in 0..self.syncs.len() {
+            if self.paths.all_stale(self.syncs[i].depot())
+                && self.syncs[i].state() == SyncState::Idle
+            {
+                self.feed_sync(now, i, SyncInput::PathWanted, rng);
+            }
+        }
     }
 
     /// Is a reply to the request last handed over still due or arriving?
@@ -1128,6 +1163,9 @@ impl Member {
                 }
                 OutboxOutput::DepotNotStoring { depot } => {
                     self.emit(MemberEvent::DepotNotStoring { depot });
+                }
+                OutboxOutput::DepotStoring { depot } => {
+                    self.emit(MemberEvent::DepotStoring { depot });
                 }
                 OutboxOutput::Persist { message, value } => {
                     self.persist(RecordKey::message(&message), value, Group::Outbox);

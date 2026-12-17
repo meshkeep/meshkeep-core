@@ -161,6 +161,9 @@ pub enum OutboxInput<'a> {
     Discard { message: MessageId },
     /// Member sync confirmed an epoch for a depot.
     EpochConfirmed { depot: DepotId, epoch: StoreEpoch },
+    /// A reply to member sync restored a path to a pinned depot that had
+    /// none: as good as one learned from an announcement.
+    PathLearned,
     /// A timer may be due.
     Tick,
 }
@@ -217,6 +220,10 @@ pub enum OutboxOutput {
     },
     /// Show "Depot D is not storing".
     DepotNotStoring { depot: DepotId },
+    /// Withdraw "Depot D is not storing": it showed that it stores (an
+    /// announcement or a held piece in its confirmed epoch), or it confirmed
+    /// a new epoch.
+    DepotStoring { depot: DepotId },
     /// Store this message record durably before the transmits after it; an
     /// empty value deletes the record.
     Persist { message: MessageId, value: Vec<u8> },
@@ -435,6 +442,17 @@ struct DepotState {
     /// rule member sync keeps. RAM only.
     time: DepotTime,
     faulty: bool,
+    /// When the mark was set, or first seen after a restart. RAM only.
+    faulty_at: Option<Millis>,
+    /// "Depot D is not storing" has been shown and not withdrawn. It outlives
+    /// a mark that lapses, so trying the depot again neither withdraws the
+    /// notice nor shows it twice.
+    noticed: bool,
+    /// The newest announcement heard in an epoch not yet confirmed, with its
+    /// send counter. If that epoch is confirmed it is taken then, so a
+    /// sender's first message does not wait for the depot's next
+    /// announcement. RAM only.
+    unconfirmed: Option<(StoreEpoch, u32, Announce)>,
     release_at: Option<Millis>,
 }
 
@@ -446,6 +464,9 @@ impl DepotState {
             seen: None,
             time: DepotTime::default(),
             faulty: false,
+            faulty_at: None,
+            noticed: false,
+            unconfirmed: None,
             release_at: None,
         }
     }
@@ -617,6 +638,13 @@ impl Outbox {
         }
     }
 
+    /// True while a message waits for a path to a depot.
+    pub fn wants_path(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|m| !m.retired && m.phase == Phase::Waiting)
+    }
+
     /// True while a check handed to the radio is unanswered.
     pub fn reply_due(&self) -> bool {
         self.checks.iter().any(|c| c.on_air)
@@ -677,11 +705,14 @@ impl Outbox {
             OutboxInput::EpochConfirmed { depot, epoch } => {
                 if self.depot_index(depot).is_some() {
                     self.apply_epoch(now, depot, epoch, &mut out);
+                    self.take_unconfirmed(now, wall, depot, paths, rng, &mut out);
                     learned = true;
                 }
             }
+            OutboxInput::PathLearned => learned = true,
             OutboxInput::Tick => {}
         }
+        learned |= self.lapse_faulty(now, &mut out);
         self.run(now, wall, learned, paths, rng, &mut out);
         out
     }
@@ -696,6 +727,16 @@ impl Outbox {
         };
         for c in &self.checks {
             take(Some(c.deadline));
+        }
+        for d in &self.depots {
+            if d.faulty {
+                // The mark lapses; one restored without its time is given
+                // one at the next call.
+                take(Some(
+                    d.faulty_at
+                        .map_or(0, |t| t.saturating_add(self.timers.check_max)),
+                ));
+            }
         }
         for m in &self.messages {
             if !m.armed {
@@ -724,17 +765,33 @@ impl Outbox {
             });
             return;
         }
-        if self.messages.len() >= MAX_MESSAGES {
-            out.push(OutboxOutput::Refused {
-                reason: Refusal::Full,
-            });
-            return;
-        }
         if self.stream.next_sequence == u32::MAX {
             out.push(OutboxOutput::Refused {
                 reason: Refusal::StreamSpent,
             });
             return;
+        }
+        let live = self.messages.iter().filter(|m| !m.retired).count();
+        if live >= MAX_MESSAGES {
+            // A Stored copy is kept only to supply a depot again if it loses
+            // its store, so it gives way to a new message, oldest first. A
+            // message not yet Stored is never dropped for room.
+            let oldest = self
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.retired && m.phase == Phase::Stored)
+                .min_by_key(|(_, m)| (m.timestamp, m.id.sender_epoch, m.id.sequence))
+                .map(|(i, _)| i);
+            match oldest {
+                Some(i) => self.retire(i, false, out),
+                None => {
+                    out.push(OutboxOutput::Refused {
+                        reason: Refusal::Full,
+                    });
+                    return;
+                }
+            }
         }
         let sequence = self.stream.next();
         let hdr = RecordHeader {
@@ -1040,6 +1097,15 @@ impl Outbox {
         };
         let ds = &mut self.depots[di];
         if ds.current() != Some(epoch) {
+            if !ds.epochs.contains(&epoch)
+                && ds
+                    .unconfirmed
+                    .as_ref()
+                    .is_none_or(|(e, c, _)| *e != epoch || counter > *c)
+            {
+                // Its MAC verified, but an announcement confirms no epoch.
+                ds.unconfirmed = Some((epoch, counter, ann.clone()));
+            }
             return;
         }
         // Depot time counts from any announcement in the current confirmed
@@ -1050,6 +1116,9 @@ impl Outbox {
             return;
         }
         ds.seen = Some(counter);
+        // A depot that cannot store announces nothing, so a fresh
+        // announcement in its confirmed epoch is evidence that it stores.
+        self.clear_faulty(di, true, out);
 
         for i in 0..self.messages.len() {
             let m = &mut self.messages[i];
@@ -1196,6 +1265,7 @@ impl Outbox {
                     }
                     // A MACed answer to a fresh tag names a new epoch.
                     self.apply_epoch(now, depot, hdr.epoch, out);
+                    self.take_unconfirmed(now, wall, depot, paths, rng, out);
                     // A new log may restart lower: take the reply's time.
                     self.depots[di].time.replace(now, status.depot_time);
                     // One record of confirmed epochs: member sync keeps it.
@@ -1236,7 +1306,7 @@ impl Outbox {
             }
             StatusCode::OverLimit => self.custody_backoff(now, &check, rng),
             StatusCode::NotStoring => {
-                self.mark_faulty(depot, out);
+                self.mark_faulty(now, depot, out);
                 if let Purpose::Custody(id) = check.purpose
                     && let Some(i) = self.index(&id)
                     && self.messages[i].phase == Phase::Checking
@@ -1280,6 +1350,12 @@ impl Outbox {
         }
         let backoff_before = self.messages[i].backoff;
         let was = self.messages[i].transmitted();
+        let holds = (0..check.entries.len())
+            .any(|k| k < usize::from(status.n) && status.bitmap & (1 << k) != 0);
+        if holds && let Some(di) = self.depot_index(depot) {
+            // It holds a piece: it stores.
+            self.clear_faulty(di, true, out);
+        }
         {
             let m = &mut self.messages[i];
             m.backoff = self.timers.check0;
@@ -1317,7 +1393,7 @@ impl Outbox {
             .iter()
             .any(|p| p.unheld() && p.confirmed_to(depot) >= 2);
         if faulty {
-            self.mark_faulty(depot, out);
+            self.mark_faulty(now, depot, out);
             self.carry_on(i, now, wall, paths, out);
             return;
         }
@@ -1884,12 +1960,87 @@ impl Outbox {
         }
     }
 
-    fn mark_faulty(&mut self, depot: DepotId, out: &mut Vec<OutboxOutput>) {
+    fn mark_faulty(&mut self, now: Millis, depot: DepotId, out: &mut Vec<OutboxOutput>) {
         if let Some(di) = self.depot_index(depot)
             && !self.depots[di].faulty
         {
-            self.depots[di].faulty = true;
-            out.push(OutboxOutput::DepotNotStoring { depot });
+            let ds = &mut self.depots[di];
+            ds.faulty = true;
+            ds.faulty_at = Some(now);
+            if !ds.noticed {
+                ds.noticed = true;
+                out.push(OutboxOutput::DepotNotStoring { depot });
+            }
+        }
+    }
+
+    /// Lifts the mark, so the depot is checked and resent to again, with
+    /// resends to it counted afresh. With `evidence` (the depot announced,
+    /// or holds a piece, in its confirmed epoch) the notice is withdrawn
+    /// too; when the mark only lapsed the notice stays until there is some.
+    /// True if the depot was marked.
+    fn clear_faulty(&mut self, di: usize, evidence: bool, out: &mut Vec<OutboxOutput>) -> bool {
+        let ds = &mut self.depots[di];
+        let depot = ds.id;
+        if evidence && ds.noticed {
+            ds.noticed = false;
+            out.push(OutboxOutput::DepotStoring { depot });
+        }
+        if !ds.faulty {
+            return false;
+        }
+        ds.faulty = false;
+        ds.faulty_at = None;
+        for m in &mut self.messages {
+            let mut changed = false;
+            for p in &mut m.pieces {
+                let before = p.confirmed.len();
+                p.confirmed.retain(|(d, _)| *d != depot);
+                changed |= p.confirmed.len() != before;
+            }
+            if changed && !m.retired {
+                persist(m, out);
+            }
+        }
+        true
+    }
+
+    /// Marks older than `CHECK_MAX` lapse. A mark restored without its time
+    /// counts from now. True if any lapsed.
+    fn lapse_faulty(&mut self, now: Millis, out: &mut Vec<OutboxOutput>) -> bool {
+        let mut any = false;
+        for di in 0..self.depots.len() {
+            let ds = &mut self.depots[di];
+            if !ds.faulty {
+                continue;
+            }
+            let at = *ds.faulty_at.get_or_insert(now);
+            if now >= at.saturating_add(self.timers.check_max) {
+                any |= self.clear_faulty(di, false, out);
+            }
+        }
+        any
+    }
+
+    /// The epoch of an announcement heard earlier has just been confirmed:
+    /// take what it listed.
+    fn take_unconfirmed(
+        &mut self,
+        now: Millis,
+        wall: u32,
+        depot: DepotId,
+        paths: &mut PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<OutboxOutput>,
+    ) {
+        let Some(di) = self.depot_index(depot) else {
+            return;
+        };
+        let current = self.depots[di].current();
+        if let Some((epoch, counter, ann)) = self.depots[di].unconfirmed.take()
+            && current == Some(epoch)
+        {
+            self.on_announce(now, wall, depot, epoch, counter, &ann, paths, rng, out);
         }
     }
 
@@ -1915,6 +2066,11 @@ impl Outbox {
         ds.seen = None;
         ds.time.clear();
         ds.faulty = false;
+        ds.faulty_at = None;
+        if core::mem::take(&mut ds.noticed) {
+            // A new store: whatever the old one did, the notice is void.
+            out.push(OutboxOutput::DepotStoring { depot });
+        }
         ds.release_at = None;
         self.drop_checks_to(now, depot);
         self.drop_custody(now, depot, Some(epoch), true, out);
@@ -2280,6 +2436,7 @@ impl Outbox {
             let at = r.opt_u64()?;
             d.time = DepotTime::from_parts(value.zip(at));
             d.faulty = r.u8()? != 0;
+            d.noticed = d.faulty;
             d.release_at = r.opt_u64()?;
             ob.depots.push(d).map_err(|_| Error::Invalid("depots"))?;
         }
