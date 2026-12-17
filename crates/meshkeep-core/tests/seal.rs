@@ -185,7 +185,9 @@ fn passphrase_bound_is_in_bytes_after_normalisation() {
     assert!(seal(b"x", "\u{e9}\u{e9}\u{e9}\u{e9}", FAST, &mut rng()).is_ok());
     // NFD form is 12 bytes but normalises to 8: accepted, and equal to the NFC seal.
     let nfd = "e\u{301}e\u{301}e\u{301}e\u{301}";
-    assert!(seal(b"x", nfd, FAST, &mut rng()).is_ok());
+    let a = seal(b"x", nfd, FAST, &mut rng()).unwrap();
+    let b = seal(b"x", "\u{e9}\u{e9}\u{e9}\u{e9}", FAST, &mut rng()).unwrap();
+    assert_eq!(a, b);
     // 3 two-byte letters: 6 bytes, refused.
     assert_eq!(
         seal(b"x", "\u{e9}\u{e9}\u{e9}", FAST, &mut rng()),

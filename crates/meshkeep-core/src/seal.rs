@@ -71,7 +71,9 @@ fn check_iterations(iterations: u32) -> Result<(), SealError> {
 
 /// PBKDF2-HMAC-SHA256 of the NFC form of the passphrase, 32 bytes.
 fn derive(passphrase: &str, salt: &[u8], iterations: u32) -> Result<[u8; 32], SealError> {
-    let mut norm: String = passphrase.nfc().collect();
+    // Reserve the worst case up front so growing never leaves a stray copy.
+    let mut norm = String::with_capacity(3 * passphrase.len());
+    norm.extend(passphrase.nfc());
     if !(MIN_PASSPHRASE..=MAX_PASSPHRASE).contains(&norm.len()) {
         norm.zeroize();
         return Err(SealError::BadPassphraseLength);
