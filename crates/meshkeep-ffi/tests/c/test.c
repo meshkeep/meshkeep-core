@@ -543,6 +543,70 @@ static void test_block_depot_blank_callback(void) {
     CHECK(mk_depot_channel_read(c, 0, &ch) == 1 && ch.held_packets == 1);
 }
 
+/* What the keyed ceiling copies were asked. */
+typedef struct {
+    unsigned time_reads;
+    unsigned saves;
+    uint32_t last_time;
+} ceil_log;
+
+static uint32_t ceil_time(void *ctx) {
+    ((ceil_log *)ctx)->time_reads++;
+    return 0;
+}
+
+static uint32_t ceil_send(void *ctx, uint8_t slot, uint16_t epoch) {
+    (void)ctx; (void)slot; (void)epoch;
+    return 0;
+}
+
+static int32_t ceil_save(void *ctx, uint32_t t, uint8_t has_send, uint8_t slot, uint16_t epoch,
+                         uint32_t send) {
+    (void)has_send; (void)slot; (void)epoch; (void)send;
+    ceil_log *l = ctx;
+    l->saves++;
+    l->last_time = t;
+    return 0;
+}
+
+/* A card depot reads the saved ceilings at open and saves each raise to the
+ * platform's copies; a partial set of callbacks is refused at init. */
+static void test_card_depot_ceiling_callbacks(void) {
+    static fake_dev dev;
+    memset(dev.cur, 0x5a, sizeof dev.cur);
+    memset(dev.dur, 0x5a, sizeof dev.dur);
+    mk_storage_ops ops = dev_ops(&dev);
+    ops.blank = dev_blank;
+    ops.erase = dev_erase_noop;
+    ceil_log log;
+    memset(&log, 0, sizeof log);
+    mk_ceiling_ops ceil;
+    memset(&ceil, 0, sizeof ceil);
+    ceil.ctx = &log;
+    ceil.time = ceil_time;
+    ceil.send = ceil_send;
+    ceil.save = ceil_save;
+    mk_platform p = platform(&ops);
+    p.ceiling = &ceil;
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(log.time_reads > 0);
+    CHECK(mk_configure(c, at(0), MK_CFG_DEPOT_CHANNEL, FIX_DEPOT_PROVISIONING,
+                       sizeof FIX_DEPOT_PROVISIONING) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    drain(c, 0, NULL);
+    CHECK(mk_rx(c, at(1000), FIX_SEALED_GRP_DATA, sizeof FIX_SEALED_GRP_DATA, 20, -90) ==
+          MK_RX_TAKEN);
+    CHECK(log.saves > 0);
+    CHECK(log.last_time > 0);
+    mk_depot_channel ch;
+    memset(&ch, 0, sizeof ch);
+    CHECK(mk_depot_channel_read(c, 0, &ch) == 1 && ch.held_packets == 1);
+
+    ceil.save = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_ERR_ARG);
+}
+
 /* A device with some callbacks missing, or a RAM log that cannot fit a
  * quarter of the budget, is refused at init. */
 static void test_log_refused_at_init(void) {
@@ -572,6 +636,7 @@ int main(void) {
     test_proto();
     test_block_depot();
     test_block_depot_blank_callback();
+    test_card_depot_ceiling_callbacks();
     test_log_refused_at_init();
     printf("ok\n");
     return 0;
