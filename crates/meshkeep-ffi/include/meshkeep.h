@@ -205,9 +205,13 @@ typedef struct mk_core mk_core;
 #define MK_PROTO_FRAME_MAX 173
 
 /*
- `mk_proto_poll` flag: before sending the frame, delete every record of
- classes 4 to 7, erase the store and make both durable; after it, reboot.
- Take no further output from the library in between.
+ `mk_proto_poll` flag: DEPOT_RESET (wire format section 8). Before
+ sending the frame, durably record that a wipe is pending and delete every
+ record of classes 4 to 7. Send the frame, then erase the whole store
+ device, clear the pending mark and reboot. At start, finish a pending wipe
+ before `mk_init`, so a power cut during the erase still completes it. If
+ the mark cannot be recorded, erase first and send after. Take no further
+ output from the library in between.
  */
 #define MK_PROTO_WIPE 1
 
@@ -655,7 +659,7 @@ int32_t mk_proto_rx(mk_core *c,
  the frame and `flags`, 0 if none is ready, or an error. A reply that reports a
  write waits until `mk_persist_done` says it is durable. On
  `MK_ERR_BUFFER` the frame stays queued and `*len` is its size. With
- `MK_PROTO_WIPE` in `flags`: wipe, then send, then reboot. A frame for a
+ `MK_PROTO_WIPE` in `flags`: reset as that flag says. A frame for a
  client that has gone is dropped, but its flags still apply.
  */
 int32_t mk_proto_poll(mk_core *c,
