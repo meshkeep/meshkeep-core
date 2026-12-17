@@ -45,6 +45,10 @@ pub struct MemberNode {
     /// Every event, with the time it was taken.
     pub events: Vec<(Millis, MemberEvent)>,
     pub limits: CompanionLimits,
+    /// Whether the member is told when a packet it sent is on air. The
+    /// firmware's own sends report it; a stock companion does not, so a node
+    /// that models the host tools turns it off (see [`Self::host_style`]).
+    report_transmitted: bool,
 }
 
 impl MemberNode {
@@ -56,7 +60,15 @@ impl MemberNode {
             records: BTreeMap::new(),
             events: Vec::new(),
             limits: CompanionLimits::default(),
+            report_transmitted: true,
         }
+    }
+
+    /// Behaves as under `mkhost client`: the stock companion never reports a
+    /// packet sent, so the member is not told.
+    pub fn host_style(mut self) -> Self {
+        self.report_transmitted = false;
+        self
     }
 
     fn now(&self, mono: Millis) -> Now {
@@ -157,7 +169,7 @@ impl SimNode for MemberNode {
     }
 
     fn on_transmitted(&mut self, now: Millis, token: u64, rng: &mut SimRng) -> Vec<Tx> {
-        if token != 0 {
+        if token != 0 && self.report_transmitted {
             let n = self.now(now);
             self.member.transmitted(n, (token - 1) as u32, rng);
         }
@@ -193,8 +205,11 @@ impl<S: Store + 'static> DepotNode<S> {
     /// first, then transmissions lowest machine priority first.
     fn apply(&mut self, mono: Millis, rng: &mut SimRng, outputs: Vec<DepotOutput>) -> Vec<Tx> {
         let mut work = outputs;
-        let mut sends: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut all: Vec<Tx> = Vec::new();
         while !work.is_empty() {
+            // As `mkhost depot` does, each round of outputs is sent in transmit
+            // order before the next round's.
+            let mut sends: Vec<(u8, Vec<u8>)> = Vec::new();
             let mut next = Vec::new();
             for o in work {
                 match o {
@@ -203,7 +218,9 @@ impl<S: Store + 'static> DepotNode<S> {
                         next.extend(self.depot.persist_done(mono, true, rng));
                     }
                     DepotOutput::StateChanged(s) => self.states.push((mono, s)),
-                    DepotOutput::Omitted { .. } => self.limits.tx_too_long += 1,
+                    DepotOutput::Omitted { count, .. } => {
+                        self.limits.tx_too_long += u64::from(count)
+                    }
                     DepotOutput::Transmit { priority, raw } => {
                         if raw.len() > MAX_APP_TX {
                             self.limits.tx_too_long += 1;
@@ -213,10 +230,11 @@ impl<S: Store + 'static> DepotNode<S> {
                     }
                 }
             }
+            sends.sort_by_key(|(p, _)| *p);
+            all.extend(sends.into_iter().map(|(_, r)| Tx::new(r, 0)));
             work = next;
         }
-        sends.sort_by_key(|(p, _)| *p);
-        sends.into_iter().map(|(_, r)| Tx::new(r, 0)).collect()
+        all
     }
 }
 

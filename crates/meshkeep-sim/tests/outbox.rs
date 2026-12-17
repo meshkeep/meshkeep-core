@@ -28,10 +28,29 @@ const REALISTIC: NodeOpts = NodeOpts {
     sense_delay_ms: 20,
 };
 
+thread_local! {
+    /// Whether this test's members behave as under `mkhost client`.
+    static HOST_STYLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` twice: members told when a packet is on air (the firmware's own
+/// sends), then not told (a stock companion behind the host tools).
+fn both_ways(f: impl Fn()) {
+    for host in [false, true] {
+        HOST_STYLE.with(|h| h.set(host));
+        f();
+    }
+}
+
 fn member(prefix: [u8; 4]) -> MemberNode {
     let keys = MemberKeys::derive(&ChannelSecret(SECRET));
     let cfg = MemberConfig::new(keys, prefix, MemberTerms::open(&[DEPOT]));
-    MemberNode::new(cfg, WALL0)
+    let m = MemberNode::new(cfg, WALL0);
+    if HOST_STYLE.with(|h| h.get()) {
+        m.host_style()
+    } else {
+        m
+    }
 }
 
 fn rep(n: u8) -> StockRepeater {
@@ -165,11 +184,13 @@ fn all_stored(
 /// 10 minutes is asserted as a ceiling.
 #[test]
 fn a_sender_one_or_two_repeaters_out_reaches_stored_on_clean_links() {
-    for hops in [1, 2] {
-        let worst = all_stored(SEEDS, hops, 0.0, 3, 1_800_000);
-        println!("{hops} hops, clean: worst {worst} s");
-        assert!(worst <= 600, "{hops} hops: {worst} s");
-    }
+    both_ways(|| {
+        for hops in [1, 2] {
+            let worst = all_stored(SEEDS, hops, 0.0, 3, 1_800_000);
+            println!("{hops} hops, clean: worst {worst} s");
+            assert!(worst <= 600, "{hops} hops: {worst} s");
+        }
+    });
 }
 
 /// meshkeep-spec#234: one packet in five lost on every link. A resend along
@@ -184,19 +205,23 @@ fn a_sender_one_or_two_repeaters_out_reaches_stored_on_clean_links() {
 /// Every tenth seed here; all 201 in the ignored test below.
 #[test]
 fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good() {
-    for hops in [1, 2] {
-        all_stored(SEEDS.step_by(10), hops, 0.2, 3, 48 * 3_600_000);
-    }
+    both_ways(|| {
+        for hops in [1, 2] {
+            all_stored(SEEDS.step_by(10), hops, 0.2, 3, 48 * 3_600_000);
+        }
+    });
 }
 
 /// The same over all 201 seeds: about 4 minutes.
 #[test]
 #[ignore = "4 minutes; every tenth seed runs unignored"]
 fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good_all_seeds() {
-    for hops in [1, 2] {
-        let worst = all_stored(SEEDS, hops, 0.2, 3, 48 * 3_600_000);
-        println!("{hops} hops, 1 in 5 lost: worst {worst} s");
-    }
+    both_ways(|| {
+        for hops in [1, 2] {
+            let worst = all_stored(SEEDS, hops, 0.2, 3, 48 * 3_600_000);
+            println!("{hops} hops, 1 in 5 lost: worst {worst} s");
+        }
+    });
 }
 
 /// meshkeep-spec#231: 40 reports, one a minute, through one repeater on
@@ -205,10 +230,12 @@ fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good_all_seeds() {
 /// copy gives way: none is refused and the depot ends with all 40.
 #[test]
 fn forty_reports_in_a_row_are_all_taken_and_all_stored() {
-    for seed in SEEDS.step_by(10) {
-        assert!(
-            send_and_wait(seed, 1, 0.0, 40, 1_800_000).is_some(),
-            "seed {seed}"
-        );
-    }
+    both_ways(|| {
+        for seed in SEEDS.step_by(10) {
+            assert!(
+                send_and_wait(seed, 1, 0.0, 40, 1_800_000).is_some(),
+                "seed {seed}"
+            );
+        }
+    });
 }
