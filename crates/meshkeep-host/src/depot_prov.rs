@@ -588,8 +588,9 @@ where
 /// `DEPOT_RESET`: wipes every channel, the password and the store (wire format section 8). USB
 /// only; no password. A depot that failed to start answers `HELLO` with `UNKNOWN_OP` and is
 /// sent the reset without a session. After `OK` the depot erases and reboots. No reply,
-/// `NO_SESSION` or a dropped link means the reset may be under way: the port is closed, and
-/// `reopen` is tried for about 90 s until `DEPOT_INFO` shows a blank depot.
+/// `NO_SESSION` or a dropped link means the reset may be under way, and a stopped depot may
+/// fail to start again: then the port is closed, and `reopen` is tried for about 90 s until
+/// `DEPOT_INFO` shows a blank depot.
 pub async fn reset<S, C, F, Fut>(io: S, clock: C, mut reopen: F) -> Result<Vec<String>, CmdError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -602,15 +603,10 @@ where
     let stopped = reset_hello(&mut port, &mut client).await?;
     let reply = port.run_or_silence(client.depot_reset()).await;
     match ResetOutcome::from_reply(reply.as_ref()) {
-        ResetOutcome::Wiped => {
-            return Ok(vec![if stopped {
-                "stopped depot wiped, rebooting".into()
-            } else {
-                "depot wiped, rebooting".into()
-            }]);
-        }
+        // A stopped depot is confirmed too: it may fail to start again.
+        ResetOutcome::Wiped if !stopped => return Ok(vec!["depot wiped, rebooting".into()]),
+        ResetOutcome::Wiped | ResetOutcome::InProgress => {}
         ResetOutcome::Refused(st) => return Err(refused(OP_DEPOT_RESET, st)),
-        ResetOutcome::InProgress => {}
     }
     drop(port);
     for _ in 0..RESET_RECONNECT_TRIES {
@@ -627,9 +623,17 @@ where
                 "depot reset, but it still does not start: check its store",
             ));
         }
-        let r = ok(port.run(client.depot_info()).await?)?;
-        let info = DepotInfoReply::parse(&r.body).ok_or_else(|| parse_err(r.op))?;
-        ok(port.run(client.hello(EVENT_VERSION)).await?)?;
+        // A lost or refused answer is retried within the window, as a failed handshake is.
+        let Some(info) = port
+            .run_or_silence(client.depot_info())
+            .await
+            .filter(Response::ok)
+            .and_then(|r| DepotInfoReply::parse(&r.body))
+        else {
+            continue;
+        };
+        // The closing HELLO drops nothing on a blank depot; its answer does not decide.
+        let _ = port.run_or_silence(client.hello(EVENT_VERSION)).await;
         if !reset_confirmed(&info) {
             return Err(err(
                 "the depot came back with a password or channels: reset not done",
