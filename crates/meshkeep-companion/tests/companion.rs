@@ -23,6 +23,18 @@ fn self_info_frame() -> Vec<u8> {
 }
 
 #[test]
+fn self_info_powers_are_signed() {
+    run(async {
+        let mut frame = self_info_frame();
+        frame[2] = 0xF7; // tx -9 dBm
+        frame[3] = 0xF7; // max -9 dBm, as a bench build sends it
+        let mut c = Companion::new(FakeRadio::with_frames(&[&frame]));
+        let s = c.app_start("t").await.unwrap();
+        assert_eq!((s.tx_power_dbm, s.max_tx_power_dbm), (-9, -9));
+    });
+}
+
+#[test]
 fn encode_frame_header() {
     assert_eq!(encode_frame(b'<', &[1, 2, 3]), vec![b'<', 3, 0, 1, 2, 3]);
     let big = vec![0u8; 300];
