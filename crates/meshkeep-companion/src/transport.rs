@@ -41,7 +41,7 @@ pub const RESYNC_PAD: [u8; 3 + 176] = [0u8; 3 + 176];
 /// returned whole so the client can reject them; longer is line noise and is skipped.
 const WIRE_CAP: usize = 4096;
 /// The companion firmware's serial speed (USB CDC ignores it).
-const SERIAL_BAUD: u32 = 115_200;
+pub const SERIAL_BAUD: u32 = 115_200;
 
 /// `<`/`>` + u16le length framing over any byte stream (serial or TCP).
 /// Bytes read are kept in a buffer, so a cancelled `recv` loses nothing.

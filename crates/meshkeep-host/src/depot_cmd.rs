@@ -597,7 +597,7 @@ fn state_name(s: DepotState) -> &'static str {
 
 /// Write `bytes` to `path` so a crash leaves the old or the new file: temp
 /// file, sync, rename, sync the directory.
-fn write_atomic(path: &FsPath, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &FsPath, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut f = fs::File::create(&tmp)?;
