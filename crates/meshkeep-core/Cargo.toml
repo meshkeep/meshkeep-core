@@ -12,6 +12,8 @@ alloc = []
 std = ["alloc"]
 raptorq = ["alloc", "dep:raptorq"]
 serde = ["dep:serde"]
+# Sealed files for organiser plans (not for firmware builds).
+seal = ["alloc", "dep:pbkdf2", "dep:chacha20poly1305", "dep:unicode-normalization"]
 
 [dependencies]
 aes = { version = "0.8", default-features = false }
@@ -26,3 +28,6 @@ rand_core = { version = "0.6", default-features = false }
 # Published crate only: no [patch], fork or git source (ADR 0028; checked by CI).
 raptorq = { version = "=2.0.2", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["derive"], optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }
+unicode-normalization = { version = "0.1", default-features = false, optional = true }

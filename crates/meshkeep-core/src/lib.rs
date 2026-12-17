@@ -29,6 +29,8 @@ pub mod paths;
 pub mod proto;
 pub mod raw;
 pub mod record;
+#[cfg(feature = "seal")]
+pub mod seal;
 #[cfg(feature = "alloc")]
 pub mod sync;
 pub mod time;
@@ -65,5 +67,7 @@ pub use message::{
 pub use paths::PathBook;
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 pub use record::{Content, Opened, RecordHeader};
+#[cfg(feature = "seal")]
+pub use seal::{SEAL_ITERATIONS, SealError, open, open_with_key, seal, seal_with_key};
 pub use time::{FakeWallClock, Millis, Now, WallClock};
 pub use types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
