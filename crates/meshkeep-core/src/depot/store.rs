@@ -205,7 +205,9 @@ pub trait Store {
     /// Space used by the log, 0 to 1000.
     fn usage_permille(&self) -> u16;
     /// Packets dropped by eviction since the last call, oldest first. Also
-    /// reports evictions that happened before a failed append.
+    /// reports evictions that happened before a failed append. After a
+    /// damaged record in an evicted segment, later records in that segment
+    /// are not reported.
     fn drain_evictions(&mut self) -> Vec<Dropped>;
 
     /// The channel's send counter ceiling: no value above it is transmitted.

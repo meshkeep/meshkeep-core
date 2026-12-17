@@ -236,7 +236,8 @@ impl From<mk_now> for Now {
 /// returns `MK_ERR_ARG` if that is below the smallest log (five 4 KB
 /// blocks), and packets are lost at every reboot. Some but not all callbacks
 /// set is `MK_ERR_ARG`, as is a device whose worst-case index (for `max_channels`) exceeds half of
-/// `heap_budget`.
+/// `heap_budget`. After a damaged record in an evicted segment, later
+/// records in that segment are not reported by `drain_evictions`.
 /// Callbacks return 0, or a negative value on failure.
 #[repr(C)]
 pub struct mk_storage_ops {
