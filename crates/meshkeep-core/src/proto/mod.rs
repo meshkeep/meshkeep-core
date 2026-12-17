@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 
 use rand_core::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::error::Error;
 use crate::member::RecordKey;
@@ -295,7 +296,8 @@ struct Transfer {
     tag: u8,
     parts: u8,
     next: u8,
-    data: Vec<u8>,
+    /// Wiped on drop: UNLOCK and SET_PASSWORD carry the plaintext.
+    data: Zeroizing<Vec<u8>>,
 }
 
 struct Session {
@@ -803,7 +805,12 @@ impl Server {
     /// One part of a chunked op, after its checks at part 0. `Ok(Some)` with
     /// the whole data at the last part; `Ok(None)` once `CONTINUE` is queued;
     /// `Err` with the status to answer.
-    fn chunk(&mut self, client: Peer, frame: &[u8], f: usize) -> Result<Option<Vec<u8>>, u8> {
+    fn chunk(
+        &mut self,
+        client: Peer,
+        frame: &[u8],
+        f: usize,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, u8> {
         let (op, tag) = (frame[1], frame[2]);
         let s = self
             .sessions
@@ -823,7 +830,7 @@ impl Server {
                     tag,
                     parts,
                     next: 0,
-                    data: Vec::new(),
+                    data: Zeroizing::new(Vec::new()),
                 });
             }
             Some(t) if t.op != op || t.tag != tag || t.parts != parts || t.next != part => {
