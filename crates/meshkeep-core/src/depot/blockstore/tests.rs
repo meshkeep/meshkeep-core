@@ -1575,3 +1575,144 @@ fn the_index_never_exceeds_its_bound_on_a_512_block_depot() {
     };
     fill_with_minimum_records(g, Medium::Nor, 9, None, |n| n as u8);
 }
+
+// A failed sync leaves the program pending; the next sync makes it durable.
+// The record is repeated in a fresh segment, and the abandoned copy past the
+// retired head's recorded end must not cost the log (spec #266, #208).
+
+#[test]
+fn a_failed_sync_on_an_append_keeps_the_log() {
+    let mut s = nor();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    put(&mut s, A, 1).unwrap();
+    s.device_mut().fail_syncs = 1;
+    assert_eq!(put(&mut s, A, 2), Ok(2));
+    let (mut s, r) = reopen(s, 5);
+    assert_eq!(r, Recovery::Intact);
+    assert_eq!((s.held(A), s.newest_index(A)), (2, 2));
+    assert_eq!(s.contains(A, &h(2)), Ok(true));
+    assert_eq!(put(&mut s, A, 3), Ok(3));
+}
+
+#[test]
+fn a_failed_sync_on_a_checkpoint_keeps_the_log() {
+    let mut s = nor();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    put(&mut s, A, 1).unwrap();
+    s.device_mut().fail_syncs = 1;
+    let r = s.raise_ceilings(false, Some(A)).unwrap();
+    let send = r.send.unwrap();
+    let (s, r) = reopen(s, 5);
+    assert_eq!(r, Recovery::Intact);
+    assert_eq!(s.held(A), 1);
+    assert!(s.send_ceiling(A) >= send);
+}
+
+/// `fails` failed syncs before each append in turn, on every kind of write
+/// the append can cause (record, checkpoint, new segment, mark): the log
+/// stays, every acknowledged packet is held once and the indices run on. Two
+/// failures fault the store; a retry clears it and the append is repeated.
+fn failed_sync_at_each_append(geo: Geometry, medium: Medium, fails: u32) {
+    let per = geo.block_size / (180u32.div_ceil(geo.prog_size) * geo.prog_size);
+    let total = per * 3;
+    for j in 1..=total {
+        let mut s = fresh(geo, medium);
+        s.add_channel(A, StoreEpoch(1)).unwrap();
+        for n in 1..=total {
+            if n == j {
+                s.device_mut().fail_syncs = fails;
+            }
+            if put(&mut s, A, n) != Ok(n) {
+                assert_eq!(s.fault(), Some(Fault::Write), "j {j} n {n}");
+                assert_eq!(s.recover(), Ok(Recovery::Intact), "j {j} n {n}");
+                assert_eq!(put(&mut s, A, n), Ok(n), "j {j} n {n}");
+            }
+        }
+        let (mut s, r) = reopen(s, 5);
+        assert_eq!(r, Recovery::Intact, "j {j}");
+        assert_eq!((s.held(A), s.newest_index(A)), (total, total), "j {j}");
+        for n in 1..=total {
+            assert_eq!(s.contains(A, &h(n)), Ok(true), "j {j} n {n}");
+        }
+        assert_eq!(put(&mut s, A, total + 1), Ok(total + 1), "j {j}");
+        let (_, r) = reopen(s, 6);
+        assert_eq!(r, Recovery::Intact, "j {j}");
+    }
+}
+
+#[test]
+fn a_failed_sync_at_any_append_keeps_the_log_on_nor_flash() {
+    failed_sync_at_each_append(NOR, Medium::Nor, 1);
+    failed_sync_at_each_append(NOR, Medium::Nor, 2);
+}
+
+#[test]
+fn a_failed_sync_at_any_append_keeps_the_log_on_a_card() {
+    failed_sync_at_each_append(CARD, Medium::Card, 1);
+    failed_sync_at_each_append(CARD, Medium::Card, 2);
+}
+
+/// FULL means the channel lost a record to eviction, in every store: an
+/// eviction that takes only another channel's records leaves it unset.
+fn full_is_per_channel<S: Store>(s: &mut S) {
+    let put = |s: &mut S, slot: Slot, n: u32| {
+        s.append(slot, h(n), &payload(n, PAY), &p(), Millis::from(n) * 1000)
+            .unwrap()
+    };
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.add_channel(B, StoreEpoch(2)).unwrap();
+    // More than a segment of A, so the tail segment holds only A.
+    let mut n = 1;
+    while n <= 40 {
+        put(s, A, n);
+        n += 1;
+    }
+    put(s, B, n);
+    n += 1;
+    assert!(s.drain_evictions().is_empty());
+    let mut dropped = Vec::new();
+    while dropped.is_empty() {
+        put(s, A, n);
+        n += 1;
+        dropped = s.drain_evictions();
+    }
+    assert!(dropped.iter().all(|d| d.slot == A));
+    assert!(s.is_full(A));
+    assert!(!s.is_full(B));
+    assert_eq!(s.held(B), 1);
+    // Once B's record goes too, B is FULL.
+    while s.held(B) == 1 {
+        put(s, A, n);
+        n += 1;
+    }
+    assert!(s.is_full(B));
+}
+
+#[test]
+fn full_is_per_channel_in_the_block_store_and_the_model_store() {
+    let mut s = nor();
+    full_is_per_channel(&mut s);
+    let (s, r) = reopen(s, 5);
+    assert_eq!(r, Recovery::Intact);
+    assert!(s.is_full(A) && s.is_full(B));
+    let mut m = super::super::store::MemStore::new(NOR.block_count, NOR.block_size).unwrap();
+    full_is_per_channel(&mut m);
+}
+
+#[test]
+fn index_u32_max_is_held_listed_and_then_exhausted() {
+    let mut s = nor();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.chans[0].newest = u32::MAX - 1;
+    assert_eq!(put(&mut s, A, 1), Ok(u32::MAX));
+    assert_eq!(put(&mut s, A, 2), Err(StoreError::IndexExhausted));
+    let (mut s, r) = reopen(s, 5);
+    assert_eq!(r, Recovery::Intact);
+    assert_eq!((s.held(A), s.newest_index(A)), (1, u32::MAX));
+    assert_eq!(s.contains(A, &h(1)), Ok(true));
+    let (v, more) = s.list_since(A, 0, 8).unwrap();
+    assert_eq!((v.len(), v[0].0, more), (1, u32::MAX, false));
+    assert_eq!(s.list_since(A, u32::MAX, 8).unwrap(), (Vec::new(), false));
+    assert_eq!(put(&mut s, A, 2), Err(StoreError::IndexExhausted));
+    assert_eq!(s.held(A), 1);
+}

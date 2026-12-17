@@ -885,6 +885,44 @@ fn a_failed_write_never_repeats_a_sequence_number() {
     }
 }
 
+/// The firmware store does not blank a record whose sync failed: it stays
+/// valid past the retired segment's end, repeated in the next segment. Such
+/// a log, copied off a card, must read intact here too.
+#[test]
+fn a_record_left_past_a_retired_segments_end_is_ignored() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    for k in 1..=3 {
+        put(&mut s, A, k, 100).unwrap();
+    }
+    s.fail_syncs_after(0, 1);
+    put(&mut s, A, 4, 100).unwrap();
+    put(&mut s, A, 5, 100).unwrap();
+    let mut dev = s.into_device();
+    // Undo the blanking: the last write of zeros goes back to the record
+    // written there before it.
+    let (zi, zpos) = dev
+        .writes
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (_, b))| b.len() == 256 && b.iter().all(|&x| x == 0))
+        .map(|(i, (pos, _))| (i, *pos))
+        .unwrap();
+    let rec = dev.writes[..zi]
+        .iter()
+        .rev()
+        .find(|(pos, _)| *pos == zpos)
+        .map(|(_, b)| b.clone())
+        .unwrap();
+    let at = zpos as usize;
+    dev.data[at..at + rec.len()].copy_from_slice(&rec);
+    let (mut r, rec) = FileStore::open_device(MemDevice::from_image(dev.data), CFG, ids()).unwrap();
+    assert_eq!(rec, Recovery::Intact);
+    let held: Vec<Prefix> = listed(&mut r, A).into_iter().map(|(_, p)| p).collect();
+    assert_eq!(held, (1..=5).map(pref).collect::<Vec<_>>());
+}
+
 fn headers_of(img: &[u8]) -> Vec<u32> {
     (0..CFG.block_count as usize)
         .filter(|b| &img[b * 4096..b * 4096 + 4] == b"MKST")
