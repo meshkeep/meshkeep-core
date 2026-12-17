@@ -643,11 +643,18 @@ fn scan_seg<S: Storage>(
     id: u32,
     seq: u32,
     block: u32,
+    stop: Option<u32>,
     f: &mut dyn FnMut(u32, &[u8]),
 ) -> Result<Scan, Walk> {
     let mut off = lay.hdr;
     let mut skips = Vec::new();
     loop {
+        if stop == Some(off) {
+            // A retired segment ends where the next one's gap from says.
+            // Anything past it is a write whose sync failed: it was repeated
+            // in the next segment and never relied on here.
+            return Ok(Scan { end: off, skips });
+        }
         match parse_at(dev, lay, id, seq, block, off).map_err(|_| Walk::Io)? {
             Some(rec) => {
                 f(off, &rec);
@@ -680,6 +687,15 @@ fn scan_seg<S: Storage>(
             }
         }
     }
+}
+
+/// How writing a segment's first records failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wf {
+    /// The erase or program failed: the block is retired.
+    Block,
+    /// The sync failed: the program may still reach the medium.
+    Sync,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -732,6 +748,12 @@ impl Chan {
 
     fn held(&self) -> u32 {
         self.frags.len() as u32
+    }
+
+    /// Arrival index of the oldest held record. Safe at index `u32::MAX`;
+    /// with nothing held it is one past the newest, saturating.
+    fn oldest(&self) -> u32 {
+        (self.newest - self.held()).saturating_add(1)
     }
 
     fn push(&mut self, seq: u32, hash: &[u8; 8], arrival: u32, index: u32) {
@@ -804,6 +826,10 @@ pub struct BlockStore<S: Storage, R: RngCore> {
     /// is a resume checkpoint.
     resume: Option<u32>,
     pred: Pred,
+    /// An open's sync failed: its header may still reach the medium and
+    /// supersede the head, so nothing more goes in the head until an open
+    /// succeeds.
+    open_due: bool,
 }
 
 enum Found {
@@ -838,6 +864,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             last_now_s: 0,
             resume: None,
             pred: Pred::Marked,
+            open_due: false,
         };
         let r = s.run_recovery(true)?;
         Ok((s, r))
@@ -999,7 +1026,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         }
         // The head's records, for the newest checkpoint and the end.
         let mut last_cp = head.3.clone();
-        let hscan = scan_seg(&mut self.dev, &lay, id, hseq, hb, &mut |_, rec| {
+        let hscan = scan_seg(&mut self.dev, &lay, id, hseq, hb, None, &mut |_, rec| {
             if rec[2] == KIND_CHECKPOINT {
                 last_cp = decode_cp(rec);
             }
@@ -1034,8 +1061,9 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         let mut segs: VecDeque<Seg> = VecDeque::new();
         let mut prev_end: Option<u32> = None;
         let mut bad_index = false;
-        for c in &run {
+        for (i, c) in run.iter().enumerate() {
             let (b, seq, first_gap) = (c.0, c.2, c.3.gap);
+            let stop = run.get(i + 1).map(|n| n.3.gap);
             let mut seg = Seg {
                 block: b,
                 seq,
@@ -1046,7 +1074,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             };
             let mut cps: Vec<Cp> = Vec::new();
             let mut pkts: Vec<(Slot, StoreEpoch, u32, [u8; 8], u32)> = Vec::new();
-            let scan = scan_seg(&mut self.dev, &lay, id, seq, b, &mut |_, rec| {
+            let scan = scan_seg(&mut self.dev, &lay, id, seq, b, stop, &mut |_, rec| {
                 if rec[2] == KIND_CHECKPOINT {
                     cps.push(decode_cp(rec));
                 } else {
@@ -1136,6 +1164,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         }
         self.resume = Some(hscan.end);
         self.pred = pred;
+        self.open_due = false;
         Ok(())
     }
 
@@ -1152,9 +1181,12 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         let id = self.rng.next_u32();
         let seq = max_seq.saturating_add(1);
         let mut last = Err(StoreError::Write);
-        for k in 0..lay.block_count {
+        let mut k = 0;
+        let mut again = false;
+        while k < lay.block_count {
             let b = (after + k) % lay.block_count;
             if self.bad.contains(&b) {
+                k += 1;
                 continue;
             }
             let cp = Cp {
@@ -1181,16 +1213,21 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
                     });
                     break;
                 }
-                Err(e) => {
+                Err(Wf::Block) => {
                     self.bad.push(b);
-                    last = Err(e);
+                    k += 1;
                 }
+                // The header may still become durable: this sequence goes
+                // in this block or nowhere, never in two.
+                Err(Wf::Sync) if !again => again = true,
+                Err(Wf::Sync) => break,
             }
         }
         last?;
         self.chans.clear();
         self.resume = None;
         self.pred = Pred::Marked;
+        self.open_due = false;
         if start {
             self.time_ceiling = floor;
             self.restart = floor.saturating_add(START_SKIP_S);
@@ -1203,19 +1240,17 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
 
     /// Erases a block and writes a segment header and its first checkpoint,
     /// then syncs.
-    fn write_first(&mut self, block: u32, id: u32, seq: u32, cp: &Cp) -> Result<(), StoreError> {
+    fn write_first(&mut self, block: u32, id: u32, seq: u32, cp: &Cp) -> Result<(), Wf> {
         let lay = self.lay;
-        self.dev.erase(block).map_err(|_| StoreError::Write)?;
+        self.dev.erase(block).map_err(|_| Wf::Block)?;
         let mut buf = header_bytes(&lay, id, seq);
         buf.resize(lay.hdr as usize, 0xff);
         let rec = encode_cp(id, seq, cp);
         let padded = lay.pad(rec.len() as u32) as usize;
         buf.extend_from_slice(&rec);
         buf.resize(lay.hdr as usize + padded, 0xff);
-        self.dev
-            .prog(block, 0, &buf)
-            .map_err(|_| StoreError::Write)?;
-        self.dev.sync().map_err(|_| StoreError::Write)?;
+        self.dev.prog(block, 0, &buf).map_err(|_| Wf::Block)?;
+        self.dev.sync().map_err(|_| Wf::Sync)?;
         Ok(())
     }
 
@@ -1390,10 +1425,21 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         };
         let time = self.time_ceiling;
         let cp = self.make_cp(time, None, gap);
-        if let Err(e) = self.write_first(block, self.store_id, seq, &cp) {
-            self.bad.push(block);
-            return Err(e);
+        match self.write_first(block, self.store_id, seq, &cp) {
+            Ok(()) => {}
+            Err(Wf::Block) => {
+                self.bad.push(block);
+                return Err(StoreError::Write);
+            }
+            // The header may still become durable, so the block stays free
+            // and the next try at this sequence picks it again: one sequence
+            // is never written to two blocks.
+            Err(Wf::Sync) => {
+                self.open_due = true;
+                return Err(StoreError::Write);
+            }
         }
+        self.open_due = false;
         let lay = self.lay;
         self.segs.push_back(Seg {
             block,
@@ -1482,7 +1528,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             let mut at = self.head().used;
             let mut gap = 0;
             let mut resumed = false;
-            let mut fresh = self.head().retired;
+            let mut fresh = self.head().retired || self.open_due;
             if let (Some(e), Wr::Checkpoint { .. }, false) = (self.resume, w, fresh) {
                 let len = lay.pad(checkpoint_bytes(self.chans.len() as u32));
                 match self.resume_offset(e, len) {
@@ -1592,7 +1638,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         let id = self.store_id;
         let (slot, epoch, oldest) = {
             let c = &self.chans[ci];
-            (c.slot, c.epoch, c.newest + 1 - c.held())
+            (c.slot, c.epoch, c.oldest())
         };
         // The segment holding position j0, and records to skip inside it.
         let mut acc = 0u32;
@@ -1840,8 +1886,11 @@ impl<S: Storage, R: RngCore> Store for BlockStore<S, R> {
         let max = u32::from(max.min(MAX_LIST));
         let c = &self.chans[ci];
         let held = c.held();
-        let oldest = c.newest + 1 - held;
-        let j0 = since.saturating_add(1).saturating_sub(oldest);
+        let oldest = c.oldest();
+        let Some(first) = since.checked_add(1) else {
+            return Ok((Vec::new(), false));
+        };
+        let j0 = first.saturating_sub(oldest);
         if j0 >= held {
             return Ok((Vec::new(), false));
         }

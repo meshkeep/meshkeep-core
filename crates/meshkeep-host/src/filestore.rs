@@ -409,9 +409,6 @@ struct Chan {
     fp: u32,
 }
 
-/// A segment's first checkpoint: tail, gap and the channels it lists.
-type FirstCp = (u32, u32, Vec<(Slot, u16)>);
-
 struct State {
     store_id: u32,
     live: VecDeque<Seg>,
@@ -813,7 +810,10 @@ impl<D: Device> FileStore<D> {
     }
 
     /// Walks the records of a segment (depot-store.md, Recovery step 3).
-    fn walk(&self, buf: &[u8], store_id: u32, seq: u32) -> Walk {
+    /// `stop` is the next segment's gap from: a segment before the head ends
+    /// there, and anything past it is a write whose sync failed, repeated in
+    /// the next segment and never relied on here.
+    fn walk(&self, buf: &[u8], store_id: u32, seq: u32, stop: Option<u32>) -> Walk {
         let prog = self.cfg.prog_size as usize;
         // Records end before the mark slot, which is read on its own.
         let size = buf.len().saturating_sub(self.mark_len as usize);
@@ -826,6 +826,9 @@ impl<D: Device> FileStore<D> {
         let mut off = self.header_len as usize;
         let mut first = true;
         'walk: loop {
+            if !first && stop == Some(off as u32) {
+                return w;
+            }
             if off < size
                 && let Some((item, len)) = read_item(buf, off, store_id, seq)
             {
@@ -948,7 +951,7 @@ impl<D: Device> FileStore<D> {
                 continue;
             };
             let buf = self.read_block(b)?;
-            let w = self.walk(&buf, sid, seq);
+            let w = self.walk(&buf, sid, seq, None);
             for c in &w.cps {
                 ceiling = ceiling.max(c.ceiling);
                 last = last.max(c.time);
@@ -1002,7 +1005,7 @@ impl<D: Device> FileStore<D> {
         let Some((head_seq, head_block, sid, head_buf)) = found else {
             return new_log(Vec::new(), max_seq);
         };
-        let head_walk = self.walk(&head_buf, sid, head_seq);
+        let head_walk = self.walk(&head_buf, sid, head_seq, None);
         drop(head_buf);
         // A valid mark in the head: its successor was opened and relied on,
         // and has been lost.
@@ -1056,15 +1059,35 @@ impl<D: Device> FileStore<D> {
         let mut time_ceiling = 0u32;
 
         let mut live = VecDeque::new();
-        let mut firsts: Vec<FirstCp> = Vec::new();
         let mut prev_end: Option<u32> = None;
         let mut head_walk = Some(head_walk);
-        for &(seq, block) in &run {
+        let head_gap = head_walk
+            .as_ref()
+            .and_then(|w| w.cps.first())
+            .map(|c| c.gap);
+        let mut next_buf: Option<Vec<u8>> = None;
+        for (i, &(seq, block)) in run.iter().enumerate() {
             let w = if seq == head_seq {
                 head_walk.take().expect("head walked once")
             } else {
-                let buf = self.read_block(block)?;
-                let w = self.walk(&buf, sid, seq);
+                let buf = match next_buf.take() {
+                    Some(b) => b,
+                    None => self.read_block(block)?,
+                };
+                // The next segment's gap from, where this one ends.
+                let (nseq, nblock) = run[i + 1];
+                let stop = if nseq == head_seq {
+                    head_gap
+                } else {
+                    let nb = self.read_block(nblock)?;
+                    let gap = match read_item(&nb, self.header_len as usize, sid, nseq) {
+                        Some((Item::Checkpoint(c), _)) => Some(c.gap),
+                        _ => None,
+                    };
+                    next_buf = Some(nb);
+                    gap
+                };
+                let w = self.walk(&buf, sid, seq, stop);
                 if !w.ok {
                     return new_log(slots, max_seq);
                 }
@@ -1078,11 +1101,6 @@ impl<D: Device> FileStore<D> {
             {
                 return new_log(slots, max_seq);
             }
-            firsts.push((
-                first.tail,
-                first.gap,
-                first.chans.iter().map(|c| (c.slot, c.epoch)).collect(),
-            ));
             for cp in &w.cps {
                 time_ceiling = time_ceiling.max(cp.ceiling);
                 last_now_s = last_now_s.max(cp.time);
@@ -1124,23 +1142,11 @@ impl<D: Device> FileStore<D> {
             None => false,
         };
 
-        // FULL: an eviction happened while the channel existed. The oldest
-        // live segment not being the log's first (its checkpoint has a gap)
-        // says evictions happened before it opened; a rise of the tail in a
-        // later segment's first checkpoint says one happened at its opening.
-        for (k, f) in firsts.iter().enumerate() {
-            let evicted = if k == 0 {
-                f.1 != 0
-            } else {
-                f.0 > firsts[k - 1].0
-            };
-            if evicted {
-                for ch in &mut chans {
-                    if f.2.contains(&(ch.slot, ch.epoch)) {
-                        ch.full = true;
-                    }
-                }
-            }
+        // FULL: the channel lost records to eviction. Its held indices are
+        // one run ending at the newest, so it did exactly when fewer are held
+        // than were assigned.
+        for ch in &mut chans {
+            ch.full = ch.newest > ch.held;
         }
 
         Ok(Loaded::Intact(State {
@@ -1324,7 +1330,7 @@ impl<D: Device> FileStore<D> {
     }
 
     /// Evicts the tail segment: every record in it stops being held and
-    /// every channel becomes `FULL`.
+    /// a channel that loses one becomes `FULL`.
     fn evict_tail(&mut self) {
         let Some(seg) = self.live.pop_front() else {
             return;
@@ -1340,6 +1346,7 @@ impl<D: Device> FileStore<D> {
             {
                 c.held = c.held.saturating_sub(1);
                 c.fp ^= hash_word(&e.hash);
+                c.full = true;
                 self.dropped.push(Dropped {
                     slot: e.slot,
                     epoch: StoreEpoch(e.epoch),
@@ -1347,9 +1354,6 @@ impl<D: Device> FileStore<D> {
                     hash: e.hash,
                 });
             }
-        }
-        for c in &mut self.chans {
-            c.full = true;
         }
     }
 

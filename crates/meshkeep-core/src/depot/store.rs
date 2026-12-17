@@ -194,12 +194,13 @@ pub trait Store {
     /// Last arrival index assigned in the epoch; 0 before the first packet.
     fn newest_index(&self, slot: Slot) -> u32;
     fn held(&self, slot: Slot) -> u32;
-    /// Arrival time of the channel's oldest held packet.
+    /// Arrival time of the channel's oldest held packet, in whole seconds.
     fn oldest_arrival(&self, slot: Slot) -> Option<Millis>;
     /// XOR of the first four content hash bytes (little-endian) of every
     /// packet the channel holds.
     fn fingerprint(&self, slot: Slot) -> u32;
-    /// True from the first eviction in the channel's epoch.
+    /// True from the first eviction of one of the channel's records in its
+    /// epoch. Evictions that take only other channels' records do not count.
     fn is_full(&self, slot: Slot) -> bool;
     /// Space used by the log, 0 to 1000.
     fn usage_permille(&self) -> u16;
@@ -503,8 +504,8 @@ impl MemStore {
         Err(StoreError::Read)
     }
 
-    /// Evicts the tail segment: every record in it stops being held and every
-    /// channel becomes `FULL`.
+    /// Evicts the tail segment: every record in it stops being held, and a
+    /// channel that loses one becomes `FULL`, as the block store reports it.
     fn evict_tail(&mut self) {
         let Some(seg) = self.live.pop_front() else {
             return;
@@ -514,6 +515,9 @@ impl MemStore {
         }
         for r in &seg.recs {
             if self.is_live(r) {
+                if let Some(c) = self.chans.iter_mut().find(|c| c.slot == r.slot) {
+                    c.full = true;
+                }
                 self.dropped.push(Dropped {
                     slot: r.slot,
                     epoch: r.epoch,
@@ -521,9 +525,6 @@ impl MemStore {
                     hash: r.hash,
                 });
             }
-        }
-        for c in &mut self.chans {
-            c.full = true;
         }
     }
 
@@ -696,7 +697,8 @@ impl Store for MemStore {
         if self.time_ceiling < self.restart || now_s >= self.time_ceiling {
             self.raise_ceilings(true, None)?;
         }
-        let arrival = now.min(Millis::from(self.time_ceiling) * 1000);
+        // Whole seconds, as the block store keeps them.
+        let arrival = Millis::from(now_s.min(self.time_ceiling)) * 1000;
         self.place(
             cost,
             Some(Rec {
