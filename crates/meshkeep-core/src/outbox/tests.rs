@@ -1331,6 +1331,42 @@ fn new_epoch_resupplies_with_used_attempts() {
 }
 
 #[test]
+fn restart_mid_resupply_reuses_used_attempts() {
+    let (mut h, d, _, out) = checking_setup();
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    let mut d = d;
+    d.store(&out);
+    let out = h.advance(h.timers.deposit_wait);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    assert_eq!(states(&h.heard(&st)), vec![OutboxState::Stored(1)]);
+    // Attempts 0 and 1 sent. The depot is wiped, then power is lost.
+    d.epoch = E2;
+    d.held.clear();
+    let recs = persists(&h.confirm(D1, E2));
+    h.restart(&recs[recs.len() - 1..]);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let o = h.heard(&st);
+    assert_eq!(
+        attempt_of(&resends(&o)[0]),
+        1,
+        "reuses sent - 1, not a new value"
+    );
+    // That resend only reused a value, and is durable: after another
+    // restart the next reused value is 0, not 1 again.
+    let recs = persists(&o);
+    assert_eq!(recs.len(), 1, "a reuse-only resend is persisted");
+    h.restart(&recs);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let out = next_check(&mut h, &d);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let o = h.heard(&st);
+    assert_eq!(attempt_of(&resends(&o)[0]), 0);
+}
+
+#[test]
 fn invite_dropping_depot_returns_to_checking() {
     let mut h = H::new(&[D1, D2]);
     let mut d1 = Depot::new(D1, E1);
@@ -1530,12 +1566,25 @@ fn restart_in_new_epoch_resupplies_stored() {
 }
 
 #[test]
+fn restore_loads_version_1_records() {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    let mut rec = persists(&out).remove(0);
+    // One piece, no confirmed counts, no custody: reuse is third from the end.
+    assert_eq!(rec[rec.len() - 3], 0);
+    rec.remove(rec.len() - 3);
+    rec[0] = 1;
+    h.restart(&[rec]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+}
+
+#[test]
 fn restore_rejects_bad_records() {
     let mut h = H::new(&[D1]);
     let (_, out) = h.send("hello");
     let rec = persists(&out).remove(0);
     let mut newer = rec.clone();
-    newer[0] = 2;
+    newer[0] = 3;
     assert_eq!(h.ob.restore(&newer), Err(Error::UnknownVersion));
     assert!(h.ob.restore(&rec[..rec.len() - 1]).is_err());
     let mut wrong = rec.clone();

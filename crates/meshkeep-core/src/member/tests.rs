@@ -454,6 +454,26 @@ fn restart_from_records_keeps_the_message_and_never_refloods() {
 }
 
 #[test]
+fn a_new_stream_avoids_the_epochs_of_restored_messages() {
+    let seed = 0x5eed_0001_d00d_beef;
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    h.drain_ok();
+    // The stream record is lost; the message record survives. The same seed
+    // would draw the message's epoch again.
+    h.store.remove(&RecordKey::stream());
+    let mut next = H::fresh(&[D1], seed);
+    next.store = core::mem::take(&mut h.store);
+    for (k, v) in next.store.clone() {
+        next.m.restore(&k, &v).unwrap();
+    }
+    next.start();
+    next.drain_ok();
+    let id2 = next.send("again");
+    assert_ne!(id2.sender_epoch, id.sender_epoch);
+}
+
+#[test]
 fn restart_keeps_confirmed_epochs_from_sync_records() {
     let mut h = H::new(&[D1]);
     // Store a sync record with E1 confirmed, as member sync writes it.

@@ -578,6 +578,42 @@ async fn join_loads_the_channel_into_a_free_slot_and_stores_the_invite() {
     assert_eq!(radio.commands(codes::cmd::SET_CHANNEL), 1);
 }
 
+#[tokio::test]
+async fn join_without_a_stream_avoids_the_epochs_in_the_outbox() {
+    let dir = temp("join-epoch");
+    let radio = ScriptRadio::new();
+    let time = FakeTime::new(WALL0);
+    let seed = 0x5eed_0003_1234_5678;
+    let text = invite().to_text();
+    join(
+        &dir,
+        radio.clone(),
+        FakeClock::new(),
+        &time,
+        &mut Xorshift(seed),
+        &text,
+    )
+    .await
+    .unwrap();
+    let first = read_stream(&dir).unwrap().epoch;
+    // The stream file is lost; a message of that epoch is still in the outbox.
+    fs::remove_file(dir.path("stream")).unwrap();
+    let mut id = [0u8; 14];
+    id[..2].copy_from_slice(&first.to_le_bytes());
+    dir.write(&format!("outbox/{}", hex(&id)), b"x").unwrap();
+    join(
+        &dir,
+        radio,
+        FakeClock::new(),
+        &time,
+        &mut Xorshift(seed),
+        &text,
+    )
+    .await
+    .unwrap();
+    assert_ne!(read_stream(&dir).unwrap().epoch, first);
+}
+
 #[test]
 fn utc_format_is_plain_ascii() {
     assert_eq!(fmt_utc(0), "1970-01-01 00:00Z");

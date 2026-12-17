@@ -73,7 +73,7 @@ const MAX_TEXT: usize = crate::fec::coded::MAX_LONG_TEXT;
 const MAX_TEXT: usize = MAX_SINGLE_TEXT;
 /// Floods and zero-hop sends carry 2-byte path hashes (ADR 0009).
 const HASH_SIZE: u8 = 2;
-const RECORD_VERSION: u8 = 1;
+const RECORD_VERSION: u8 = 2;
 /// Oldest held age is in 10-minute units.
 const AGE_UNIT_S: u64 = 600;
 /// Inner record version and kinds (wire format section 3).
@@ -1407,6 +1407,7 @@ impl Outbox {
         }
         let mut sends: heapless::Vec<(u8, u8), MAX_PIECES> = heapless::Vec::new();
         let mut spent = false;
+        let mut reused = false;
         {
             let m = &mut self.messages[i];
             for (j, p) in m.pieces.iter_mut().enumerate() {
@@ -1415,6 +1416,7 @@ impl Outbox {
                 }
                 let value = if p.reuse > 0 && p.reuse <= p.sent() {
                     p.reuse -= 1;
+                    reused = true;
                     p.reuse
                 } else {
                     let a = p.sent();
@@ -1429,8 +1431,9 @@ impl Outbox {
                 };
                 let _ = sends.push((j as u8, value));
             }
-            if spent {
-                // Every new attempt value is durable before it is sent.
+            if spent || reused {
+                // Every new attempt value is durable before it is sent, and
+                // so is what is left to reuse.
                 persist(m, out);
             }
         }
@@ -2442,6 +2445,7 @@ fn encode_record(m: &Message) -> Vec<u8> {
     for p in &m.pieces {
         w.push(p.sent());
         w.push(u8::from(p.evicted));
+        w.push(p.reuse);
         w.push(p.confirmed.len() as u8);
         for (d, n) in &p.confirmed {
             w.extend_from_slice(&d.0);
@@ -2509,6 +2513,13 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
             let _ = p.hashes.push(h);
         }
         p.evicted = r.u8()? != 0;
+        // Version 1 records have no reuse count: nothing left to reuse.
+        if version >= 2 {
+            p.reuse = r.u8()?;
+            if p.reuse > sent {
+                return Err(Error::Invalid("reuse"));
+            }
+        }
         let nconf = r.u8()?;
         for _ in 0..nconf {
             let d = DepotId(r.arr4()?);
