@@ -5,17 +5,27 @@
 //!
 //! ```toml
 //! [[node]]
-//! name = "depot"
+//! name = "heltec"
 //! port = "/dev/ttyUSB0"     # serial path, or host:port for a WiFi companion
 //! role = "sender"
 //! ```
+//!
+//! Every node must run a stock companion build. A Meshkeep depot or a repeater build answers
+//! `CMD_DEVICE_QUERY` as unsupported, and the harness stops with an error naming the node.
 //!
 //! Without `--transmit` nothing is opened: the harness prints the nodes, the settings the guard
 //! will require and every packet the test would send, then exits. With it, each radio is read
 //! (`CMD_DEVICE_QUERY`, `CMD_APP_START`) and the guard refuses unless every radio is on
 //! [`BENCH`]. Before the guard passes, only commands that neither transmit nor change a setting
 //! reach a radio; commands that change radio settings never do. Each transmit re-reads the
-//! sending radio's settings first.
+//! sending radio's settings first. Each scenario names the roles that may load a channel
+//! (`CMD_SET_CHANNEL`); no other node is sent one.
+//!
+//! Run one process per port. Stock `ArduinoSerialInterface` never times out a half-received
+//! frame, so if a process died partway through writing `CMD_SEND_RAW_PACKET`, the first bytes this
+//! harness writes would complete that frame and the radio could transmit before the guard has
+//! read it. Opening the port resets the Heltec V3 but not the Wio Tracker L1: power-cycle a Wio
+//! after a run that died mid-write.
 //!
 //! Evidence goes to a run directory: `frames.txt` (every frame in and out, hex, with a timestamp
 //! from the injected clock), `notes.txt` (what the test did) and `summary.txt` (radio settings,
@@ -53,7 +63,7 @@ pub const QUIET_MS: u64 = 500;
 pub struct BenchSettings {
     /// Frequency in kHz, as the companion protocol carries it.
     pub freq_khz: u32,
-    /// Accepted distance from `freq_khz`, in kHz.
+    /// Accepted distance from `freq_khz`, in kHz. 0 on the bench: the report is exact.
     pub freq_tol_khz: u32,
     pub bw_hz: u32,
     pub sf: u8,
@@ -66,17 +76,17 @@ pub struct BenchSettings {
 /// Bench radio settings (spec `docs/bench.md`, Radio settings, as amended by spec #280):
 /// 869.462 MHz, 62.5 kHz, SF 8, CR 4/8, minimum TX power.
 ///
-/// The companion protocol reports frequency in whole kHz, computed in single-precision float and
-/// truncated (`uint32_t freq = _prefs.freq * 1000`, MyMesh.cpp:1094 at a2921870), so a radio
-/// set to 869.462 can read back one kHz either side. One kHz is 1.6% of the 62.5 kHz bandwidth;
-/// 869.618 MHz (the UK channel) is 156 kHz away.
+/// The companion protocol reports frequency in whole kHz (`uint32_t freq = _prefs.freq * 1000`,
+/// MyMesh.cpp:1094 at a2921870). float32(869.462) is 869.461975, and the single-precision
+/// multiply by 1000 rounds to exactly 869462.0, so a radio set to 869.462 always reads back
+/// 869462 kHz and the guard wants exactly that. (A radio built with 869.4625 also reads 869462.)
 ///
 /// Minimum TX power is -9 dBm: the protocol reports no board minimum, and the firmware accepts
 /// nothing lower (`CMD_SET_RADIO_TX_POWER` refuses below -9, MyMesh.cpp:1453; prefs are clamped
 /// to -9, :980).
 pub const BENCH: BenchSettings = BenchSettings {
     freq_khz: 869_462,
-    freq_tol_khz: 1,
+    freq_tol_khz: 0,
     bw_hz: 62_500,
     sf: 8,
     cr: 8,
@@ -89,8 +99,10 @@ impl BenchSettings {
         let mut out = Vec::new();
         if me.freq_khz.abs_diff(self.freq_khz) > self.freq_tol_khz {
             out.push(format!(
-                "frequency {} kHz, want {} kHz (+-{})",
-                me.freq_khz, self.freq_khz, self.freq_tol_khz
+                "frequency {} kHz, want {} kHz{}",
+                me.freq_khz,
+                self.freq_khz,
+                self.tol_text()
             ));
         }
         if me.bw_hz != self.bw_hz {
@@ -111,12 +123,20 @@ impl BenchSettings {
         out
     }
 
+    fn tol_text(&self) -> String {
+        if self.freq_tol_khz == 0 {
+            String::new()
+        } else {
+            format!(" (+-{} kHz)", self.freq_tol_khz)
+        }
+    }
+
     pub fn describe(&self) -> String {
         format!(
-            "{}.{:03} MHz (+-{} kHz), {} Hz, SF {}, CR 4/{}, {} dBm",
+            "{}.{:03} MHz{}, {} Hz, SF {}, CR 4/{}, {} dBm",
             self.freq_khz / 1000,
             self.freq_khz % 1000,
-            self.freq_tol_khz,
+            self.tol_text(),
             self.bw_hz,
             self.sf,
             self.cr,
@@ -366,17 +386,14 @@ pub struct Log {
 
 pub type SharedLog = Arc<Mutex<Log>>;
 
-/// Whether the commands a byte may start are allowed before and after the guard passed.
-/// Settings changes are never allowed: they would move a radio off what the guard read.
-pub fn command_allowed(code: u8, armed: bool) -> bool {
+/// Whether a command code may reach a radio. Before the guard passes, only the reads the harness
+/// uses; after it, raw sends, and channel loads on nodes whose role may load one. Settings
+/// changes and every other command never pass: they would move a radio off what the guard read.
+pub fn command_allowed(code: u8, armed: bool, may_set_channel: bool) -> bool {
     match code {
-        cmd::APP_START
-        | cmd::DEVICE_QUERY
-        | cmd::GET_DEVICE_TIME
-        | cmd::SYNC_NEXT_MESSAGE
-        | cmd::GET_CHANNEL
-        | cmd::GET_TUNING_PARAMS => true,
-        cmd::SEND_RAW_PACKET | cmd::SET_CHANNEL | cmd::SET_DEVICE_TIME => armed,
+        cmd::APP_START | cmd::DEVICE_QUERY | cmd::SYNC_NEXT_MESSAGE | cmd::GET_CHANNEL => true,
+        cmd::SEND_RAW_PACKET => armed,
+        cmd::SET_CHANNEL => armed && may_set_channel,
         _ => false,
     }
 }
@@ -390,18 +407,28 @@ pub struct Recorder<T, C> {
     node: usize,
     log: SharedLog,
     armed: Arc<AtomicBool>,
+    /// This node's role may load a channel.
+    may_set_channel: bool,
     clock: C,
     /// Length of a raw packet sent and not yet answered.
     pending_tx: Option<usize>,
 }
 
 impl<T: Transport, C: HostClock> Recorder<T, C> {
-    pub fn new(inner: T, node: usize, log: SharedLog, armed: Arc<AtomicBool>, clock: C) -> Self {
+    pub fn new(
+        inner: T,
+        node: usize,
+        log: SharedLog,
+        armed: Arc<AtomicBool>,
+        may_set_channel: bool,
+        clock: C,
+    ) -> Self {
         Recorder {
             inner,
             node,
             log,
             armed,
+            may_set_channel,
             clock,
             pending_tx: None,
         }
@@ -421,7 +448,11 @@ impl<T: Transport, C: HostClock> Recorder<T, C> {
 impl<T: Transport, C: HostClock> Transport for Recorder<T, C> {
     async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         let code = frame.first().copied().unwrap_or(0);
-        if !command_allowed(code, self.armed.load(Ordering::SeqCst)) {
+        if !command_allowed(
+            code,
+            self.armed.load(Ordering::SeqCst),
+            self.may_set_channel,
+        ) {
             self.record(Dir::Blocked, frame);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -505,6 +536,7 @@ pub struct Node<K: Connector, C: HostClock> {
     pub comp: Option<BenchCompanion<K, C>>,
     /// Last report read from the radio.
     pub report: Option<RadioReport>,
+    may_set_channel: bool,
 }
 
 /// The nodes of a run, connected through recording, guarded links.
@@ -517,7 +549,8 @@ pub struct Nodes<K: Connector, C: HostClock> {
 }
 
 impl<K: Connector, C: HostClock> Nodes<K, C> {
-    pub fn new(bench: &BenchFile, connector: K, clock: C) -> Self {
+    /// `channel_roles`: roles whose nodes may be sent `CMD_SET_CHANNEL` once armed.
+    pub fn new(bench: &BenchFile, channel_roles: &[&str], connector: K, clock: C) -> Self {
         let log = SharedLog::default();
         log.lock().unwrap().airtime = vec![DeviceAirtime::default(); bench.nodes.len()];
         Nodes {
@@ -525,6 +558,7 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
                 .nodes
                 .iter()
                 .map(|spec| Node {
+                    may_set_channel: channel_roles.contains(&spec.role.as_str()),
                     spec: spec.clone(),
                     comp: None,
                     report: None,
@@ -587,12 +621,24 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
             i,
             self.log.clone(),
             self.armed.clone(),
+            self.nodes[i].may_set_channel,
             self.clock.clone(),
         );
         let mut comp = Companion::with_clock(rec, self.clock.clone(), Some(CMD_TIMEOUT_MS));
         let err = self.radio_err(i);
         comp.resync(QUIET_MS).await.map_err(&err)?;
-        let device = comp.device_query(3).await.map_err(&err)?;
+        let device = match comp.device_query(3).await {
+            Ok(d) => d,
+            // ERR_CODE_UNSUPPORTED_CMD: how a depot or repeater build answers a stock command
+            // (meshkeep-firmware depot.cpp `mk_depot_frame`).
+            Err(CompError::Radio(1)) => {
+                return Err(BenchError::Config(format!(
+                    "{}: device query unsupported, so not a stock companion (a Meshkeep depot or repeater build?); flash a companion build",
+                    self.name(i)
+                )));
+            }
+            Err(e) => return Err(err(e)),
+        };
         let me = comp.app_start(APP_NAME).await.map_err(&err)?;
         let off = BENCH.mismatches(&me);
         if self.armed.load(Ordering::SeqCst) && !off.is_empty() {
@@ -725,6 +771,10 @@ pub trait Scenario {
     fn name(&self) -> &'static str;
     /// Roles the bench file must give, one node each.
     fn roles(&self) -> &'static [&'static str];
+    /// Roles whose nodes may be sent `CMD_SET_CHANNEL`. None by default.
+    fn channel_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Every packet the test sends, in order.
     fn plan(&self) -> Vec<Planned>;
     /// Runs the test. All nodes are connected, the guard has passed and transmit is armed.
@@ -797,7 +847,7 @@ pub async fn run<S: Scenario, K: Connector, C: HostClock>(
         return Ok(Outcome::DryRun);
     }
     fs::create_dir_all(dir)?;
-    let mut nodes = Nodes::new(bench, connector, clock.clone());
+    let mut nodes = Nodes::new(bench, scenario.channel_roles(), connector, clock.clone());
     nodes.note(format!("bench {}: start", scenario.name()));
     let mut failed = None;
     for i in 0..nodes.nodes.len() {

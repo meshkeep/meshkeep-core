@@ -122,12 +122,10 @@ fn airtime_matches_the_spec() {
 }
 
 #[test]
-fn guard_takes_the_bench_frequency_to_one_khz() {
+fn guard_takes_only_the_exact_bench_frequency() {
     assert_eq!(BENCH.freq_khz, 869_462);
-    for f in [869_461, 869_462, 869_463] {
-        assert_eq!(guard(true, &[("n", &self_info(f, -9))]), Ok(()), "{f}");
-    }
-    for f in [869_460, 869_464, 869_618] {
+    assert_eq!(guard(true, &[("n", &self_info(869_462, -9))]), Ok(()));
+    for f in [869_461, 869_463, 869_618] {
         assert!(guard(true, &[("n", &self_info(f, -9))]).is_err(), "{f}");
     }
 }
@@ -155,25 +153,27 @@ fn guard_refuses_without_transmit() {
 }
 
 #[test]
-fn only_harmless_commands_pass_before_the_guard() {
-    for c in [
+fn only_the_commands_the_harness_uses_pass() {
+    let reads = [
         cmd::APP_START,
         cmd::DEVICE_QUERY,
         cmd::SYNC_NEXT_MESSAGE,
         cmd::GET_CHANNEL,
-    ] {
-        assert!(command_allowed(c, false));
-    }
-    for c in [cmd::SEND_RAW_PACKET, cmd::SET_CHANNEL, 3, 7] {
-        assert!(!command_allowed(c, false), "{c}");
-    }
-    assert!(command_allowed(cmd::SEND_RAW_PACKET, true));
-    for c in [
-        cmd::SET_RADIO_PARAMS,
-        cmd::SET_RADIO_TX_POWER,
-        cmd::SET_TUNING_PARAMS,
-    ] {
-        assert!(!command_allowed(c, true), "{c}");
+    ];
+    for code in 0..=255u8 {
+        let read = reads.contains(&code);
+        assert_eq!(command_allowed(code, false, false), read, "{code}");
+        assert_eq!(command_allowed(code, false, true), read, "{code}");
+        assert_eq!(
+            command_allowed(code, true, false),
+            read || code == cmd::SEND_RAW_PACKET,
+            "{code}"
+        );
+        assert_eq!(
+            command_allowed(code, true, true),
+            read || code == cmd::SEND_RAW_PACKET || code == cmd::SET_CHANNEL,
+            "{code}"
+        );
     }
 }
 
@@ -398,7 +398,7 @@ async fn a_send_rereads_the_settings_first() {
 #[tokio::test]
 async fn b4_passes_on_fake_stock_companions() {
     let air = FakeAir::new();
-    air.add("depot", FakeSettings::bench());
+    air.add("heltec", FakeSettings::bench());
     air.add("wio", FakeSettings::bench());
     let clock = FakeClock::new();
     let dir = temp_dir("b4");
@@ -406,7 +406,7 @@ async fn b4_passes_on_fake_stock_companions() {
         &clock,
         run(
             &mut B4::new(1_765_929_600),
-            &bench_file(&[("depot", b4::SENDER), ("wio", b4::RECEIVER)]),
+            &bench_file(&[("heltec", b4::SENDER), ("wio", b4::RECEIVER)]),
             air.clone(),
             clock.clone(),
             true,
@@ -418,7 +418,7 @@ async fn b4_passes_on_fake_stock_companions() {
     .unwrap();
     let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
     assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
-    let sent = air.transmitted("depot");
+    let sent = air.transmitted("heltec");
     assert_eq!(sent.len(), 4);
     assert_eq!(sent[0].len(), 149);
     assert_eq!(&sent[0][..2], &[0x19, 0x00]);
@@ -426,6 +426,9 @@ async fn b4_passes_on_fake_stock_companions() {
     assert_eq!(&sent[2][..2], &[0x3e, 0x00]);
     // The receiver was reopened for the offline part.
     assert_eq!(air.opens("wio"), 2);
+    // Only the receiver is sent a channel.
+    assert!(air.sent("heltec").iter().all(|f| f[0] != cmd::SET_CHANNEL));
+    assert!(air.sent("wio").iter().any(|f| f[0] == cmd::SET_CHANNEL));
     assert!(
         notes.contains("live flood: pass, data_len 125, tag verified, path_len 0"),
         "{notes}"
@@ -443,7 +446,7 @@ async fn b4_dry_run_lists_four_packets() {
     let mut out = Vec::new();
     let r = run(
         &mut B4::new(7),
-        &bench_file(&[("depot", b4::SENDER), ("wio", b4::RECEIVER)]),
+        &bench_file(&[("heltec", b4::SENDER), ("wio", b4::RECEIVER)]),
         FakeAir::new(),
         FakeClock::new(),
         false,
@@ -455,11 +458,13 @@ async fn b4_dry_run_lists_four_packets() {
     assert_eq!(r, Outcome::DryRun);
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("1 depot (sender): live flood GRP_DATA, record 125 bytes, 149 bytes, 1.43 s"),
+        text.contains(
+            "1 heltec (sender): live flood GRP_DATA, record 125 bytes, 149 bytes, 1.43 s"
+        ),
         "{text}"
     );
     assert!(
-        text.contains("4 depot (sender): flood GRP_DATA with the receiver disconnected"),
+        text.contains("4 heltec (sender): flood GRP_DATA with the receiver disconnected"),
         "{text}"
     );
 }
@@ -467,22 +472,16 @@ async fn b4_dry_run_lists_four_packets() {
 #[tokio::test]
 async fn b4_fails_when_the_receiver_hears_nothing() {
     let air = FakeAir::new();
-    air.add("depot", FakeSettings::bench());
-    // On the bench settings by the guard's tolerance, but a different frequency to the fake air.
-    air.add(
-        "wio",
-        FakeSettings {
-            freq_khz: 869_463,
-            ..FakeSettings::bench()
-        },
-    );
+    air.add("heltec", FakeSettings::bench());
+    air.add("wio", FakeSettings::bench());
+    air.deafen("wio");
     let clock = FakeClock::new();
     let dir = temp_dir("b4deaf");
     let r = drive(
         &clock,
         run(
             &mut B4::new(9),
-            &bench_file(&[("depot", b4::SENDER), ("wio", b4::RECEIVER)]),
+            &bench_file(&[("heltec", b4::SENDER), ("wio", b4::RECEIVER)]),
             air.clone(),
             clock.clone(),
             true,
@@ -499,6 +498,44 @@ async fn b4_fails_when_the_receiver_hears_nothing() {
     assert!(
         why.contains("zero-hop RAW_CUSTOM: no raw data push"),
         "{why}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_depot_node_is_named_and_nothing_is_sent() {
+    let air = FakeAir::new();
+    air.add_depot("heltec");
+    air.add("wio", FakeSettings::bench());
+    let clock = FakeClock::new();
+    let dir = temp_dir("depot");
+    let r = drive(
+        &clock,
+        run(
+            &mut B4::new(3),
+            &bench_file(&[("heltec", b4::SENDER), ("wio", b4::RECEIVER)]),
+            air.clone(),
+            clock.clone(),
+            true,
+            &dir,
+            &mut Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let Outcome::Ran(Verdict::Inconclusive(why)) = r else {
+        panic!("{r:?}")
+    };
+    assert!(
+        why.starts_with("heltec: device query unsupported, so not a stock companion"),
+        "{why}"
+    );
+    assert!(air.transmitted("heltec").is_empty());
+    assert!(
+        air.sent("heltec")
+            .iter()
+            .chain(air.sent("wio").iter())
+            .all(|f| f[0] != cmd::SEND_RAW_PACKET && f[0] != cmd::SET_CHANNEL)
     );
     let _ = fs::remove_dir_all(&dir);
 }

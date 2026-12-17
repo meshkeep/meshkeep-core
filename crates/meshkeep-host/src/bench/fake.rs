@@ -70,6 +70,8 @@ struct Radio {
     transmitted: Vec<Vec<u8>>,
     /// Times the host opened this radio.
     opens: u32,
+    /// Hears nothing on air.
+    deaf: bool,
 }
 
 impl Radio {
@@ -130,6 +132,11 @@ impl State {
         self.radios[i].sent.push(frame.to_vec());
         let code = frame[0];
         let r = &mut self.radios[i];
+        if r.settings.is_none() {
+            // A depot: every stock frame is unsupported (meshkeep-firmware depot.cpp).
+            r.reply(vec![resp::ERR, ERR_UNSUPPORTED]);
+            return;
+        }
         match code {
             cmd::DEVICE_QUERY => {
                 let f = r.device_info();
@@ -171,7 +178,6 @@ impl State {
                 let f = r.queue.pop_front().unwrap_or(vec![resp::NO_MORE_MESSAGES]);
                 r.reply(f);
             }
-            cmd::SET_DEVICE_TIME => r.reply(vec![resp::OK]),
             cmd::SEND_RAW_PACKET if frame.len() >= 4 => {
                 let raw = frame[2..].to_vec();
                 r.transmitted.push(raw.clone());
@@ -186,7 +192,12 @@ impl State {
         let s = self.radios[from].settings.unwrap();
         for (j, r) in self.radios.iter_mut().enumerate() {
             let Some(rs) = r.settings else { continue };
-            if j == from || rs.freq_khz != s.freq_khz || rs.bw_hz != s.bw_hz || rs.sf != s.sf {
+            if j == from
+                || r.deaf
+                || rs.freq_khz != s.freq_khz
+                || rs.bw_hz != s.bw_hz
+                || rs.sf != s.sf
+            {
                 continue;
             }
             if raw.len() + 3 <= 176 {
@@ -273,6 +284,21 @@ impl FakeAir {
             settings: Some(settings),
             ..Radio::default()
         });
+    }
+
+    /// Adds a Meshkeep depot: it answers every stock command as unsupported and hears nothing.
+    pub fn add_depot(&self, name: &str) {
+        self.state.lock().unwrap().radios.push(Radio {
+            name: name.to_string(),
+            ..Radio::default()
+        });
+    }
+
+    /// Makes a radio hear nothing on air.
+    pub fn deafen(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].deaf = true;
     }
 
     fn with<R>(&self, name: &str, f: impl FnOnce(&Radio) -> R) -> R {

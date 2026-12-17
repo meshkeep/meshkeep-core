@@ -1,8 +1,11 @@
 //! Bench test 4: stock companion delivery (spec `docs/open-questions.md`, Bench tests, item 4;
 //! spec issue #32).
 //!
-//! The sender puts sealed Meshkeep records on air with `CMD_SEND_RAW_PACKET`; the receiver is a
-//! stock companion with the bench channel loaded. Parts:
+//! Both nodes are stock companions (upstream a2921870 with the bench radio settings; on this bench
+//! a Heltec V3 flashed with `Heltec_v3_companion_radio_usb` as sender and a Wio Tracker L1 as
+//! receiver). A Meshkeep depot cannot be the sender: it answers stock commands as unsupported.
+//! The sender puts sealed Meshkeep records on air with `CMD_SEND_RAW_PACKET`; the receiver has the
+//! bench channel loaded, and only the receiver is sent `CMD_SET_CHANNEL`. Parts:
 //!
 //! 1. Live: a flood `GRP_DATA` (header 0x19) with a full-size record (149 raw bytes) while the
 //!    receiver's app is connected. Expect a messages-waiting push, then channel data from
@@ -322,6 +325,10 @@ impl Scenario for B4 {
 
     fn roles(&self) -> &'static [&'static str] {
         &[SENDER, RECEIVER]
+    }
+
+    fn channel_roles(&self) -> &'static [&'static str] {
+        &[RECEIVER]
     }
 
     fn plan(&self) -> Vec<Planned> {
