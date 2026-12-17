@@ -113,6 +113,27 @@ fn drain(n: &mut Node<Xorshift>, now: Now) -> (Vec<[u8; 17]>, Vec<Vec<u8>>) {
 }
 
 #[test]
+fn removing_a_depot_waits_for_its_persist_in_flight() {
+    let mut n = node();
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+        .unwrap();
+    n.start(at(0)).unwrap();
+    // The depot's epoch record is out and the host has not answered.
+    let o = n.poll_output(MK_RECORD_MAX).unwrap().expect("a persist");
+    assert_eq!(o.kind, MK_OUT_PERSIST);
+    assert!(!o.value.is_empty());
+    n.configure(at(1), MK_CFG_DEPOT_REMOVE, &DEPOT.0).unwrap();
+    assert!(n.persist_in_flight());
+    assert!(n.poll_output(MK_RECORD_MAX).unwrap().is_none());
+    // Only once that write is answered does the delete come.
+    n.persist_done(at(2), true).unwrap();
+    let d = n.poll_output(MK_RECORD_MAX).unwrap().expect("the delete");
+    assert_eq!((d.kind, d.key, d.value.len()), (MK_OUT_PERSIST, o.key, 0));
+    n.persist_done(at(3), true).unwrap();
+    assert!(n.poll_output(MK_RECORD_MAX).unwrap().is_none());
+}
+
+#[test]
 fn depot_stores_a_packet_and_announces_it_after_the_hold() {
     let mut n = node();
     n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
@@ -317,6 +338,7 @@ fn platform_copy(p: &mk_platform) -> mk_platform {
         features: p.features,
         realloc: p.realloc,
         max_channels: p.max_channels,
+        ceiling: p.ceiling,
     }
 }
 
@@ -367,6 +389,7 @@ fn the_c_entry_points_drive_a_depot() {
         features: 0,
         realloc: None,
         max_channels: 0,
+        ceiling: core::ptr::null(),
     };
     let mut c: *mut mk_core = core::ptr::null_mut();
     unsafe {
@@ -421,7 +444,7 @@ fn the_c_entry_points_drive_a_depot() {
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!((st.roles, st.held_packets, st.rx_taken), (2, 1, 1));
-        assert_eq!(st.abi_version, 6);
+        assert_eq!(st.abi_version, 7);
         assert_eq!(st.capabilities, MK_CAP_DEPOT);
         let t2 = mk_now {
             mono_ms: 25_000,
@@ -436,7 +459,7 @@ fn the_c_entry_points_drive_a_depot() {
         );
         assert_eq!(class, MK_TX_ANNOUNCE);
         assert_ne!(mk_next_deadline(c), MK_NO_DEADLINE);
-        assert_eq!(mk_abi_version(), 6);
+        assert_eq!(mk_abi_version(), 7);
     }
 }
 
@@ -605,6 +628,7 @@ fn a_callback_that_calls_back_in_gets_an_error() {
         features: 0,
         realloc: None,
         max_channels: 0,
+        ceiling: core::ptr::null(),
     };
     let t = mk_now {
         mono_ms: 0,
@@ -1024,6 +1048,7 @@ fn depot_platform(seed: &mut Xorshift, ops: &mk_storage_ops) -> mk_platform {
         features: MK_FEATURE_ESPNOW,
         realloc: None,
         max_channels: 0,
+        ceiling: core::ptr::null(),
     }
 }
 
@@ -1062,7 +1087,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         // The stock handshake is not Meshkeep.
         assert_eq!(mk_proto_rx(c, ms(0), ser, 1, [22u8, 3].as_ptr(), 2), 0);
 
-        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 6, 0, 0, 0];
+        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 7, 0, 0, 0];
         for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
             want.extend_from_slice(&v.to_le_bytes());
         }
@@ -1665,5 +1690,81 @@ mod platform_realloc {
             a.dealloc(q, Layout::from_size_align(128, 4).unwrap());
             assert_eq!(crate::rt::heap().0, 0);
         }
+    }
+}
+
+/// What the platform's keyed ceiling copies were asked.
+#[derive(Default)]
+struct Ceilings {
+    time_reads: u32,
+    saves: Vec<(u32, u8, u8, u16, u32)>,
+}
+
+unsafe extern "C" fn ceil_time(ctx: *mut c_void) -> u32 {
+    // SAFETY: the test passes a pointer to its `Ceilings`.
+    unsafe { &mut *(ctx as *mut Ceilings) }.time_reads += 1;
+    0
+}
+
+unsafe extern "C" fn ceil_send(_: *mut c_void, _: u8, _: u16) -> u32 {
+    0
+}
+
+unsafe extern "C" fn ceil_save(
+    ctx: *mut c_void,
+    t: u32,
+    has: u8,
+    slot: u8,
+    epoch: u16,
+    v: u32,
+) -> i32 {
+    // SAFETY: the test passes a pointer to its `Ceilings`.
+    unsafe { &mut *(ctx as *mut Ceilings) }
+        .saves
+        .push((t, has, slot, epoch, v));
+    0
+}
+
+#[test]
+fn a_block_device_depot_uses_the_platforms_ceiling_copies() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0272_0000_0001);
+    let mut dev = FakeDev::new(16, 4096);
+    dev.card = true;
+    let ops = dev.ops(true);
+    let mut seen = Ceilings::default();
+    let ceil = mk_ceiling_ops {
+        ctx: (&mut seen as *mut Ceilings).cast(),
+        time: Some(ceil_time),
+        send: Some(ceil_send),
+        save: Some(ceil_save),
+    };
+    let mut platform = depot_platform(&mut seed, &ops);
+    platform.ceiling = &ceil;
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let grp = sealed_grp();
+    let prov = provisioning();
+    // SAFETY: valid platform, node and buffers throughout; the device and
+    // the ceiling state outlive every call.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert!(seen.time_reads > 0, "the saved ceiling is read at open");
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_DEPOT_CHANNEL, prov.as_ptr(), prov.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_rx(c, ms(1_000), grp.as_ptr(), grp.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        assert!(!seen.saves.is_empty(), "a raise is saved to the copies");
+        // Some callbacks but not all.
+        let mut half = mk_ceiling_ops { ..ceil };
+        half.save = None;
+        platform.ceiling = &half;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_ERR_ARG);
     }
 }

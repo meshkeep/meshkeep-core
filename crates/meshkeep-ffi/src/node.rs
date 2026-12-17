@@ -13,7 +13,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use meshkeep_core::depot::blockstore::BlockStore;
+use meshkeep_core::depot::blockstore::{BlockStore, CeilingCopies};
 use meshkeep_core::depot::record::paths_digest;
 use meshkeep_core::depot::store::{MAX_CHANNELS, MemStore, Store, StoreError};
 use meshkeep_core::depot::{
@@ -28,7 +28,7 @@ use rand_core::RngCore;
 
 use crate::codec::{self, Command};
 use crate::rt::PlatformRng;
-use crate::store::{CStorage, Log, Shared};
+use crate::store::{CCeilings, CStorage, Log, Shared};
 use crate::{
     CLASS_DEPOT, MK_CFG_DEPOT_CHANNEL, MK_CFG_DEPOT_REMOVE, MK_CFG_INVITE, MK_CFG_REMOVE_CHANNEL,
     MK_ERR_ARG, MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT, MK_ERR_STATE, MK_ERR_STORAGE,
@@ -281,7 +281,11 @@ impl<R: RngCore> Node<R> {
     /// (recovery runs here, so a reboot finds its packets and epochs), else
     /// in RAM, which must fit a quarter of the heap budget. Called once, from
     /// `mk_init`, so a log that cannot work is an error there.
-    pub fn open_log(&mut self, dev: Option<CStorage>) -> Result<(), i32> {
+    pub fn open_log(
+        &mut self,
+        dev: Option<CStorage>,
+        copies: Option<CCeilings>,
+    ) -> Result<(), i32> {
         // The RAM index at its worst, for the channels this depot provisions.
         // Half the budget at most; the rest is the machines'. A list that
         // grows holds its old and new allocation at once when the platform
@@ -300,7 +304,12 @@ impl<R: RngCore> Node<R> {
             self.log = None;
             return Ok(());
         };
-        let (mut store, _) = BlockStore::open(dev, PlatformRng, None).map_err(store_code)?;
+        let (mut store, _) = BlockStore::open(
+            dev,
+            PlatformRng,
+            copies.map(|c| Box::new(c) as Box<dyn CeilingCopies>),
+        )
+        .map_err(store_code)?;
         store.set_max_channels(self.max_channels);
         self.log = Some(Rc::new(RefCell::new(Log::Block(Box::new(store)))));
         Ok(())
@@ -405,9 +414,9 @@ impl<R: RngCore> Node<R> {
         if matches!(self.held_out, Some(Held { src: Src::Depot(h), .. }) if h == id) {
             self.held_out = None;
         }
-        if self.inflight == Some(Src::Depot(id)) {
-            self.inflight = None;
-        }
+        // A persist of this depot's record the host has not answered stays
+        // in flight: the delete is offered only after its answer, so the
+        // host cannot land them out of order. Its answer finds no depot.
         self.push_record_delete(id);
         Ok(())
     }

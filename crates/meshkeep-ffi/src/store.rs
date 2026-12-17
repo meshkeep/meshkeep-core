@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ffi::c_void;
 
-use meshkeep_core::depot::blockstore::{BlockStore, Geometry, Storage, StorageError};
+use meshkeep_core::depot::blockstore::{
+    BlockStore, CeilingCopies, Geometry, Storage, StorageError,
+};
 use meshkeep_core::depot::store::{
     Dropped, Fault, MemStore, Raised, Recovery, Slot, Store, StoreError,
 };
@@ -84,6 +86,37 @@ impl Storage for CStorage {
     fn sync(&mut self) -> Result<(), StorageError> {
         // SAFETY: the platform's callback.
         status(unsafe { (self.sync)(self.ctx) })
+    }
+}
+
+/// The platform's keyed ceiling copies, through the `mk_ceiling_ops` callbacks.
+pub struct CCeilings {
+    pub ctx: *mut c_void,
+    pub time: unsafe extern "C" fn(*mut c_void) -> u32,
+    pub send: unsafe extern "C" fn(*mut c_void, u8, u16) -> u32,
+    pub save: unsafe extern "C" fn(*mut c_void, u32, u8, u8, u16, u32) -> i32,
+}
+
+impl CeilingCopies for CCeilings {
+    fn time(&mut self) -> u32 {
+        // SAFETY: the platform's callback.
+        unsafe { (self.time)(self.ctx) }
+    }
+    fn send(&mut self, slot: Slot, epoch: StoreEpoch) -> u32 {
+        // SAFETY: the platform's callback.
+        unsafe { (self.send)(self.ctx, slot, epoch.0) }
+    }
+    fn save(
+        &mut self,
+        time: u32,
+        send: Option<(Slot, StoreEpoch, u32)>,
+    ) -> Result<(), StorageError> {
+        let (has, slot, epoch, ceiling) = match send {
+            Some((s, e, v)) => (1, s, e.0, v),
+            None => (0, 0, 0, 0),
+        };
+        // SAFETY: the platform's callback.
+        status(unsafe { (self.save)(self.ctx, time, has, slot, epoch, ceiling) })
     }
 }
 

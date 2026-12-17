@@ -32,7 +32,7 @@ use rt::{Hooks, PlatformRng, Racy};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 6;
+pub const MK_ABI_MINOR: u32 = 7;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -257,6 +257,24 @@ pub struct mk_storage_ops {
     pub blank: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32>,
 }
 
+/// The keyed copies of the depot's ceilings, for a log on a microSD card
+/// (depot-store.md, Writing): a card may lose a run of trailing synced
+/// records, so each ceiling raise is first saved here, in a keyed record in
+/// internal flash, and read back at boot. Added in ABI 0.7. Not needed on
+/// NOR flash. Used only with a block device in `mk_storage_ops`.
+/// `save` returns 0 once the values are durable, a negative value on failure.
+#[repr(C)]
+pub struct mk_ceiling_ops {
+    pub ctx: *mut c_void,
+    /// The highest time ceiling saved, in seconds; 0 if none.
+    pub time: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+    /// The highest send ceiling saved for a channel slot and store epoch; 0 if none.
+    pub send: Option<unsafe extern "C" fn(*mut c_void, u8, u16) -> u32>,
+    /// Saves a raise durably: the time ceiling and, when `has_send` is not 0,
+    /// the send ceiling for the slot and epoch.
+    pub save: Option<unsafe extern "C" fn(*mut c_void, u32, u8, u8, u16, u32) -> i32>,
+}
+
 /// What the platform gives the core. Fields only ever append; `size` tells
 /// the library which exist.
 #[repr(C)]
@@ -295,6 +313,10 @@ pub struct mk_platform {
     /// scales with it, so a depot of one to three channels fits more flash
     /// under the index limit.
     pub max_channels: u32,
+    /// Optional, added in ABI 0.7. The keyed ceiling copies a microSD depot
+    /// needs; NULL on NOR flash and without a depot role. All three
+    /// callbacks or none.
+    pub ceiling: *const mk_ceiling_ops,
 }
 
 /// Counters and flags. Fields only ever append; `size` is set by the caller
@@ -484,12 +506,31 @@ pub unsafe extern "C" fn mk_init(
     let log = field!(platform, size, log, *const u8).flatten();
     let panic = field!(platform, size, panic, *const u8).flatten();
     let store = field!(platform, size, store, *const u8).unwrap_or(core::ptr::null());
+    let ceiling =
+        field!(platform, size, ceiling, *const mk_ceiling_ops).unwrap_or(core::ptr::null());
     let own_prefix = field!(platform, size, own_prefix, [u8; 4]).unwrap_or([0; 4]);
     let features = field!(platform, size, features, u32).unwrap_or(0);
     let realloc = field!(platform, size, realloc, *const u8).flatten();
     let max_channels = field!(platform, size, max_channels, u32).unwrap_or(0);
     if random.is_none() || alloc.is_none() || free.is_none() || panic.is_none() {
         return MK_ERR_ARG;
+    }
+    let mut copies = None;
+    if !ceiling.is_null() {
+        // SAFETY: non-null; the platform promises a valid struct.
+        let c = unsafe { &*ceiling };
+        match (c.time, c.send, c.save) {
+            (Some(time), Some(send), Some(save)) => {
+                copies = Some(store::CCeilings {
+                    ctx: c.ctx,
+                    time,
+                    send,
+                    save,
+                });
+            }
+            (None, None, None) => {}
+            _ => return MK_ERR_ARG,
+        }
     }
     let mut device = None;
     let geometry = if store.is_null() {
@@ -541,7 +582,7 @@ pub unsafe extern "C" fn mk_init(
         n => n.min(meshkeep_core::depot::store::MAX_CHANNELS),
     };
     if geometry.is_some()
-        && let Err(e) = node.open_log(device)
+        && let Err(e) = node.open_log(device, copies)
     {
         // SAFETY: single-threaded contract, `Entered` held.
         unsafe { *CORE.get() = None };
