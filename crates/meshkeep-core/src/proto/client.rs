@@ -661,6 +661,78 @@ impl Client {
     }
 }
 
+/// After `DEPOT_RESET` (wire format section 8): how long a client keeps
+/// trying to reach the rebooted depot, and the pause between tries. With
+/// the handshake's own resends, the tries add up to about
+/// [`RESET_WAIT_MS`].
+pub const RESET_WAIT_MS: Millis = 90_000;
+pub const RESET_RECONNECT_INTERVAL_MS: Millis = 5_000;
+pub const RESET_RECONNECT_TRIES: u8 = 6;
+
+/// What a `DEPOT_RESET` exchange ended in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetOutcome {
+    /// `OK`: the depot is erasing and will reboot.
+    Wiped,
+    /// No reply after the resends, `NO_SESSION` (a resend reached the
+    /// rebooted depot) or a dropped link: reconnect and confirm with
+    /// [`reset_confirmed`].
+    InProgress,
+    /// Any other status, such as `NOT_ALLOWED` off USB or a storage error.
+    Refused(u8),
+}
+
+impl ResetOutcome {
+    /// The outcome of the exchange's reply; `None` when there was none (no
+    /// reply, or the link dropped).
+    pub fn from_reply(r: Option<&Response>) -> Self {
+        match r {
+            None => ResetOutcome::InProgress,
+            Some(r) if r.ok() => ResetOutcome::Wiped,
+            Some(r) if r.status == super::NO_SESSION => ResetOutcome::InProgress,
+            Some(r) => ResetOutcome::Refused(r.status),
+        }
+    }
+}
+
+/// A reconnected depot's `DEPOT_INFO` shows the reset done: no password and
+/// no channels.
+pub fn reset_confirmed(info: &DepotInfoReply) -> bool {
+    !info.password_set && info.channels == 0
+}
+
+/// What `HELLO`'s answer says about the radio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelloOutcome {
+    /// A Meshkeep radio with the depot role.
+    Depot(HelloReply),
+    /// A Meshkeep radio without it.
+    NoDepotRole,
+    /// A repeater build answering `UNKNOWN_OP`: a depot whose store or core
+    /// failed to start. It takes only `DEPOT_RESET`, sent without a session.
+    StoppedDepot,
+    /// Any other answer.
+    Refused(u8),
+    /// `OK` with a body that does not parse.
+    Unreadable,
+}
+
+impl HelloOutcome {
+    pub fn from_reply(build: Build, r: &Response) -> Self {
+        if r.status == super::UNKNOWN_OP && build == Build::Repeater {
+            return HelloOutcome::StoppedDepot;
+        }
+        if !r.ok() {
+            return HelloOutcome::Refused(r.status);
+        }
+        match HelloReply::parse(&r.body) {
+            Some(h) if h.depot() => HelloOutcome::Depot(h),
+            Some(_) => HelloOutcome::NoDepotRole,
+            None => HelloOutcome::Unreadable,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,5 +935,80 @@ mod tests {
         assert!(ChannelReply::parse(&[2, 1, 2]).is_none());
         assert_eq!(status_name(0x85), "MK_ERR_INPUT");
         assert_eq!(status_name(8), "DENIED");
+    }
+
+    fn resp(op: u8, status: u8, body: &[u8]) -> Response {
+        Response {
+            op,
+            tag: 1,
+            status,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn reset_outcomes() {
+        use super::super::{NO_SESSION, NOT_ALLOWED, OK};
+        assert_eq!(ResetOutcome::from_reply(None), ResetOutcome::InProgress);
+        assert_eq!(
+            ResetOutcome::from_reply(Some(&resp(OP_DEPOT_RESET, OK, &[]))),
+            ResetOutcome::Wiped
+        );
+        assert_eq!(
+            ResetOutcome::from_reply(Some(&resp(OP_DEPOT_RESET, NO_SESSION, &[]))),
+            ResetOutcome::InProgress
+        );
+        assert_eq!(
+            ResetOutcome::from_reply(Some(&resp(OP_DEPOT_RESET, NOT_ALLOWED, &[]))),
+            ResetOutcome::Refused(NOT_ALLOWED)
+        );
+        // Neither the mark nor the erase worked: MK_ERR_STORAGE.
+        assert_eq!(
+            ResetOutcome::from_reply(Some(&resp(OP_DEPOT_RESET, 0x87, &[]))),
+            ResetOutcome::Refused(0x87)
+        );
+    }
+
+    #[test]
+    fn reset_is_confirmed_by_a_blank_depot() {
+        let mut b = [0u8; DepotInfoReply::LEN];
+        b[4] = 9;
+        assert!(reset_confirmed(&DepotInfoReply::parse(&b).unwrap()));
+        b[0] = 1;
+        assert!(!reset_confirmed(&DepotInfoReply::parse(&b).unwrap()));
+        b[0] = 0;
+        b[3] = 1;
+        assert!(!reset_confirmed(&DepotInfoReply::parse(&b).unwrap()));
+    }
+
+    #[test]
+    fn hello_outcomes() {
+        use super::super::{OK, UNKNOWN_OP};
+        let unknown = resp(OP_HELLO, UNKNOWN_OP, &[]);
+        assert_eq!(
+            HelloOutcome::from_reply(Build::Repeater, &unknown),
+            HelloOutcome::StoppedDepot
+        );
+        // Only a repeater build can be a stopped depot.
+        assert_eq!(
+            HelloOutcome::from_reply(Build::Companion, &unknown),
+            HelloOutcome::Refused(UNKNOWN_OP)
+        );
+        let mut body = vec![0u8; HelloReply::LEN];
+        body[0..2].copy_from_slice(b"MK");
+        assert_eq!(
+            HelloOutcome::from_reply(Build::Repeater, &resp(OP_HELLO, OK, &body)),
+            HelloOutcome::NoDepotRole
+        );
+        body[25] = 2;
+        assert!(matches!(
+            HelloOutcome::from_reply(Build::Repeater, &resp(OP_HELLO, OK, &body)),
+            HelloOutcome::Depot(_)
+        ));
+        assert_eq!(
+            HelloOutcome::from_reply(Build::Repeater, &resp(OP_HELLO, OK, &[1])),
+            HelloOutcome::Unreadable
+        );
+        assert!(u64::from(RESET_RECONNECT_TRIES) * RESET_RECONNECT_INTERVAL_MS <= RESET_WAIT_MS);
     }
 }
