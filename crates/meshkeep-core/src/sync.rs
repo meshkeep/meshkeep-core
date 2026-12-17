@@ -1569,9 +1569,11 @@ impl MemberSync {
             // Replaced earlier: never go back.
             return;
         }
-        // A replay cannot lower it: keep the largest per epoch.
+        // A replay cannot lower it: keep the largest per epoch. Another
+        // epoch's never replaces the current confirmed epoch's.
         self.newest = match self.newest {
             Some((e, n)) if e == epoch => Some((e, n.max(ann.newest_index))),
+            Some((e, n)) if self.current() == Some(e) => Some((e, n)),
             _ => Some((epoch, ann.newest_index)),
         };
         if self.current() != Some(epoch) {
@@ -1910,14 +1912,26 @@ impl MemberSync {
         rng: &mut impl RngCore,
         out: &mut Vec<SyncOutput>,
     ) {
-        if self.lacking.is_empty() {
+        // What the get in flight asked for: its replay answers it even when
+        // the packet arrived another way first.
+        let asked: Vec<Prefix> = match &self.pending {
+            Some(Pending {
+                tag,
+                op: Op::Get { prefixes },
+                ..
+            }) if *tag == hdr.n => prefixes.iter().copied().collect(),
+            _ => Vec::new(),
+        };
+        if self.lacking.is_empty() && asked.is_empty() {
             return;
         }
-        let wanted: Vec<Prefix> = self.lacking.iter().map(|l| l.prefix).collect();
+        let mut wanted: Vec<Prefix> = self.lacking.iter().map(|l| l.prefix).collect();
+        wanted.extend(asked.iter().copied());
         let Ok(payload) = link::open_replay(&self.link, bytes, &wanted) else {
             return;
         };
-        if !self.recovered(&payload, out) {
+        let answers = asked.contains(&content_hash(&payload).prefix());
+        if !self.recovered(&payload, out) && !answers {
             return;
         }
         let ours = self.pending.as_ref().is_some_and(|p| p.tag == hdr.n);
