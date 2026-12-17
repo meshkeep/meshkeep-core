@@ -36,7 +36,7 @@ use rand_core::RngCore;
 
 use crate::clock::MonotonicClock;
 pub use crate::clock::Time;
-use crate::depot_cmd::OsRng;
+use crate::depot_cmd::{OsRng, hex, write_atomic};
 
 fn new_rng() -> std::result::Result<OsRng, Error> {
     OsRng::new().map_err(|e| Error::Msg(format!("random source: {e}")))
@@ -82,22 +82,8 @@ impl From<meshkeep_companion::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn hex(b: &[u8]) -> String {
-    use fmt::Write as _;
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        let _ = write!(s, "{x:02x}");
-    }
-    s
-}
-
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || !s.is_ascii() {
-        return None;
-    }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok())
-        .collect()
+    crate::depot_cmd::unhex(s).ok()
 }
 
 /// `2026-12-08 09:30Z`.
@@ -149,16 +135,7 @@ impl StateDir {
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = p.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, &p)?;
-        if let Some(parent) = p.parent()
-            && let Ok(d) = fs::File::open(parent)
-        {
-            let _ = d.sync_all();
-        }
+        write_atomic(&p, data)?;
         Ok(())
     }
 

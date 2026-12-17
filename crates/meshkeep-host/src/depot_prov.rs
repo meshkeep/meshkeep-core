@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write as _};
 
-use meshkeep_companion::Clock;
+use meshkeep_companion::{Clock, SERIAL_BAUD};
 use meshkeep_core::depot::{DepotChannelRecord, depot_record};
 use meshkeep_core::proto::client::{
     Build, ChannelReply, Client, Deframer, DepotInfoReply, Exchange, Failure, HelloOutcome,
@@ -31,8 +31,6 @@ use crate::depot_cmd::{CmdError, OsRng, flag_values, hex, one_flag, unhex};
 const EVENT_VERSION: u8 = 0x81;
 /// Tries at drawing a depot ID not already in use.
 const DRAW_TRIES: u32 = 64;
-/// The serial speed of a radio's UART (USB CDC ignores it).
-const SERIAL_BAUD: u32 = 115_200;
 
 /// Printed once when an invite, which holds the channel secret, is given on the command line.
 pub const INVITE_ARGV_WARNING: &str = "mkhost: --invite exposes the channel secret to other users and shell history: prefer --invite-file";
