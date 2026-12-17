@@ -1416,21 +1416,162 @@ fn the_index_bound_counts_minimum_records_at_the_program_unit() {
         block_count: 16,
         prog_size: 4,
     };
-    // A flat 1 byte in 256 of the log plus 64 per block is far below it.
-    let flat = u64::from(g.block_size) * u64::from(g.block_count) / 256 + 16 * 64;
-    let bound = index_bound(g);
-    assert!(bound > flat * 4, "{bound} vs {flat}");
-    // At least one record is 28 bytes padded at prog 4, 2 bytes each, x2.
-    assert!(bound >= 16 * (4000 / 28) * 4);
+    let bound = index_bound(g, 9);
+    // 63 records per segment at prog 4: 62 bytes padded to 64.
+    let seg = size_of::<Seg>() as u64;
+    let cap = |n: u64| n + n / 2 + 36;
+    let want = cap(16 * 63) * 2 + cap(16 * 9) * 16 + (16 + 8 + 4) * seg + 16 * (17 * 4 + 4 * 8);
+    assert_eq!(bound, want);
+    // Fewer channels, a smaller bound; 0 means 9.
+    assert!(index_bound(g, 3) < index_bound(g, 9));
+    assert!(index_bound(g, 1) < index_bound(g, 3));
+    assert_eq!(index_bound(g, 0), bound);
     // A coarser program unit pads the minimum record up: fewer records.
     let coarse = Geometry { prog_size: 64, ..g };
-    assert!(index_bound(coarse) < bound);
+    assert!(index_bound(coarse, 9) < bound);
     // A geometry the store refuses has no bound.
     assert_eq!(
-        index_bound(Geometry {
-            block_size: 100,
-            ..g
-        }),
+        index_bound(
+            Geometry {
+                block_size: 100,
+                ..g
+            },
+            9
+        ),
         0
     );
+}
+
+/// Heap bytes the index holds: the capacity of every list it owns.
+fn index_bytes(s: &Bs) -> u64 {
+    let chans: usize = s
+        .chans
+        .iter()
+        .map(|c| {
+            c.frags.capacity() * size_of::<u16>() + c.counts.capacity() * size_of::<SegCount>()
+        })
+        .sum();
+    let segs: usize = s
+        .segs
+        .iter()
+        .map(|g| {
+            assert!(g.skips.len() <= MAX_SKIPS);
+            g.epochs.capacity() * size_of::<(Slot, StoreEpoch)>()
+                + g.skips.capacity() * size_of::<(u32, u32)>()
+        })
+        .sum();
+    (chans + segs + s.segs.capacity() * size_of::<Seg>()) as u64
+}
+
+/// Fills a store with minimum-size packets, wrapping the log several times,
+/// and checks after every append that the index never exceeds the bound.
+/// `pick` chooses the channel for each append from `chans` provisioned;
+/// `reset_every`, when set, gives the picked channel a new epoch that often.
+fn fill_with_minimum_records(
+    g: Geometry,
+    medium: Medium,
+    chans: u8,
+    reset_every: Option<u32>,
+    pick: impl Fn(u32) -> u8,
+) {
+    let mut s = fresh(g, medium);
+    s.set_max_channels(usize::from(chans));
+    for slot in 0..chans {
+        s.add_channel(slot, StoreEpoch(u16::from(slot) + 1))
+            .unwrap();
+    }
+    let bound = index_bound(g, usize::from(chans));
+    let mut peak = 0;
+    let mut epoch = 100;
+    let target =
+        5 * g.block_count * (g.block_size / s.lay.pad(RECORD_OVERHEAD + MIN_PAYLOAD as u32));
+    for n in 1..=target {
+        let slot = pick(n) % chans;
+        if let Some(k) = reset_every
+            && n % k == 0
+        {
+            epoch += 1;
+            s.reset_epoch(slot, StoreEpoch(epoch)).unwrap();
+        }
+        s.append(
+            slot,
+            h(n),
+            &payload(n, MIN_PAYLOAD),
+            &p(),
+            Millis::from(n) * 1000,
+        )
+        .unwrap();
+        let held = index_bytes(&s);
+        peak = peak.max(held);
+        assert!(held <= bound, "append {n}: {held} > {bound}");
+    }
+    assert!(s.live_segments() >= 2, "the log never wrapped");
+    // The bound is not vacuous when nothing is reset.
+    if reset_every.is_none() {
+        assert!(peak * 4 >= bound, "peak {peak} of {bound}");
+    }
+}
+
+/// A fixed-seed pseudo-random channel picker, chosen before the test.
+fn picker(seed: u64) -> impl Fn(u32) -> u8 {
+    move |n| {
+        let mut x = seed ^ u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 29;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (x >> 33) as u8
+    }
+}
+
+fn fill_patterns(g: Geometry, medium: Medium) {
+    for chans in [1, 3, 9] {
+        fill_with_minimum_records(g, medium, chans, None, |_| 0);
+        fill_with_minimum_records(g, medium, chans, None, |n| n as u8);
+        fill_with_minimum_records(g, medium, chans, None, picker(0x5EED_0243));
+        // One channel fills, is evicted by another, then the first returns.
+        fill_with_minimum_records(g, medium, chans, None, |n| (n / 400) as u8);
+        // Epoch resets as often as a few per segment.
+        fill_with_minimum_records(g, medium, chans, Some(7), picker(0x5EED_0244));
+    }
+}
+
+#[test]
+fn the_index_never_exceeds_its_bound_on_the_small_nor_geometry() {
+    let nor = Geometry {
+        block_size: 4096,
+        block_count: 16,
+        prog_size: 4,
+    };
+    fill_patterns(nor, Medium::Nor);
+}
+
+#[test]
+fn the_index_never_exceeds_its_bound_on_the_card_geometry() {
+    let card = Geometry {
+        block_size: 65536,
+        block_count: 16,
+        prog_size: 512,
+    };
+    fill_patterns(card, Medium::Card);
+}
+
+#[test]
+fn a_store_at_its_channel_limit_refuses_one_more() {
+    let mut s = nor();
+    s.set_max_channels(2);
+    s.add_channel(0, StoreEpoch(1)).unwrap();
+    s.add_channel(1, StoreEpoch(2)).unwrap();
+    assert_eq!(
+        s.add_channel(2, StoreEpoch(3)),
+        Err(StoreError::ChannelLimit)
+    );
+}
+
+#[test]
+fn the_index_never_exceeds_its_bound_on_a_512_block_depot() {
+    let g = Geometry {
+        block_size: 4096,
+        block_count: 512,
+        prog_size: 4,
+    };
+    fill_with_minimum_records(g, Medium::Nor, 9, None, |n| n as u8);
 }

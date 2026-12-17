@@ -103,6 +103,8 @@ pub struct Node<R: RngCore> {
     geometry: Option<(u32, u32)>,
     /// Most bytes the RAM log may span; `None` for the whole geometry.
     log_cap: Option<usize>,
+    /// Most channels this depot provisions (1 to `MAX_CHANNELS`).
+    pub max_channels: usize,
     needed: usize,
     started: Option<Now>,
     member: Option<Member>,
@@ -133,6 +135,7 @@ impl<R: RngCore> Node<R> {
             own_prefix,
             geometry,
             log_cap,
+            max_channels: MAX_CHANNELS,
             needed: 0,
             started: None,
             member: None,
@@ -279,11 +282,15 @@ impl<R: RngCore> Node<R> {
     /// in RAM, which must fit a quarter of the heap budget. Called once, from
     /// `mk_init`, so a log that cannot work is an error there.
     pub fn open_log(&mut self, dev: Option<CStorage>) -> Result<(), i32> {
-        // The RAM index at its worst, an estimate. Half the budget at most;
-        // the rest is the machines'.
+        // The RAM index at its worst, for the channels this depot provisions.
+        // Half the budget at most; the rest is the machines'. A list that
+        // grows holds its old and new allocation at once when the platform
+        // has no `realloc`: the largest list, at most one fragment ring, is
+        // that transient on top of the bound.
         if let (Some(d), Some(cap)) = (&dev, self.log_cap)
             && cap != 0
-            && meshkeep_core::depot::blockstore::index_bound(d.geo) > (cap as u64) * 2
+            && meshkeep_core::depot::blockstore::index_bound(d.geo, self.max_channels)
+                > (cap as u64) * 2
         {
             return Err(MK_ERR_ARG);
         }
@@ -293,7 +300,8 @@ impl<R: RngCore> Node<R> {
             self.log = None;
             return Ok(());
         };
-        let (store, _) = BlockStore::open(dev, PlatformRng, None).map_err(store_code)?;
+        let (mut store, _) = BlockStore::open(dev, PlatformRng, None).map_err(store_code)?;
+        store.set_max_channels(self.max_channels);
         self.log = Some(Rc::new(RefCell::new(Log::Block(Box::new(store)))));
         Ok(())
     }
@@ -340,7 +348,7 @@ impl<R: RngCore> Node<R> {
         {
             return Err(MK_ERR_INPUT);
         }
-        if self.chans.len() >= MAX_CHANNELS {
+        if self.chans.len() >= self.max_channels {
             return Err(MK_ERR_FULL);
         }
         let hash = prov.keys.channel_hash;

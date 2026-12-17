@@ -19,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 4
+#define MK_ABI_MINOR 5
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -333,7 +333,7 @@ typedef struct mk_core mk_core;
  clamped to a quarter of `heap_budget` (when that is not 0), `mk_init`
  returns `MK_ERR_ARG` if that is below the smallest log (five 4 KB
  blocks), and packets are lost at every reboot. Some but not all callbacks
- set is `MK_ERR_ARG`, as is a device whose worst-case index estimate exceeds half of
+ set is `MK_ERR_ARG`, as is a device whose worst-case index (for `max_channels`) exceeds half of
  `heap_budget`.
  Callbacks return 0, or a negative value on failure.
  */
@@ -404,6 +404,21 @@ typedef struct {
    `MK_FEATURE_*` bits. Added in ABI 0.3.
    */
   uint32_t features;
+  /*
+   Optional, added in ABI 0.5. Resize an allocation from `old_size` to
+   `new_size` bytes, keeping its contents: return the new pointer, or
+   NULL (leaving the old allocation valid) if it cannot. Without it the
+   core allocates, copies and frees. Give it where the allocator shrinks
+   in place (newlib, ESP-IDF): the depot index grows and shrinks.
+   */
+  void *(*realloc)(void*, void*, size_t, size_t, size_t);
+  /*
+   Added in ABI 0.5. Most channels the depot provisions, 1 to 9; 0 means
+   9. A provision past it is `MK_ERR_FULL`. The depot's worst-case index
+   scales with it, so a depot of one to three channels fits more flash
+   under the index limit.
+   */
+  uint32_t max_channels;
 } mk_platform;
 
 /*

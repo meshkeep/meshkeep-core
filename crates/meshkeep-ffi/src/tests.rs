@@ -315,6 +315,8 @@ fn platform_copy(p: &mk_platform) -> mk_platform {
         store: p.store,
         own_prefix: p.own_prefix,
         features: p.features,
+        realloc: p.realloc,
+        max_channels: p.max_channels,
     }
 }
 
@@ -363,6 +365,8 @@ fn the_c_entry_points_drive_a_depot() {
         store: &ops,
         own_prefix: PREFIX,
         features: 0,
+        realloc: None,
+        max_channels: 0,
     };
     let mut c: *mut mk_core = core::ptr::null_mut();
     unsafe {
@@ -417,7 +421,7 @@ fn the_c_entry_points_drive_a_depot() {
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!((st.roles, st.held_packets, st.rx_taken), (2, 1, 1));
-        assert_eq!(st.abi_version, 4);
+        assert_eq!(st.abi_version, 5);
         assert_eq!(st.capabilities, MK_CAP_DEPOT);
         let t2 = mk_now {
             mono_ms: 25_000,
@@ -432,7 +436,7 @@ fn the_c_entry_points_drive_a_depot() {
         );
         assert_eq!(class, MK_TX_ANNOUNCE);
         assert_ne!(mk_next_deadline(c), MK_NO_DEADLINE);
-        assert_eq!(mk_abi_version(), 4);
+        assert_eq!(mk_abi_version(), 5);
     }
 }
 
@@ -599,6 +603,8 @@ fn a_callback_that_calls_back_in_gets_an_error() {
         store: core::ptr::null(),
         own_prefix: PREFIX,
         features: 0,
+        realloc: None,
+        max_channels: 0,
     };
     let t = mk_now {
         mono_ms: 0,
@@ -1016,6 +1022,8 @@ fn depot_platform(seed: &mut Xorshift, ops: &mk_storage_ops) -> mk_platform {
         store: ops,
         own_prefix: PREFIX,
         features: MK_FEATURE_ESPNOW,
+        realloc: None,
+        max_channels: 0,
     }
 }
 
@@ -1054,7 +1062,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         // The stock handshake is not Meshkeep.
         assert_eq!(mk_proto_rx(c, ms(0), ser, 1, [22u8, 3].as_ptr(), 2), 0);
 
-        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 4, 0, 0, 0];
+        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 5, 0, 0, 0];
         for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
             want.extend_from_slice(&v.to_le_bytes());
         }
@@ -1478,9 +1486,24 @@ fn the_log_device_is_checked_at_init() {
         let mut big = FakeDev::new(16, 4096);
         let ops = big.ops(true);
         let mut p = depot_platform(&mut seed, &ops);
-        p.heap_budget = 16 * 1024;
+        p.heap_budget = 8 * 1024;
         assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
         p.heap_budget = 64 * 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
+        // `max_channels` shrinks the bound: a budget that refuses nine
+        // channels takes one.
+        let geo = meshkeep_core::depot::blockstore::Geometry {
+            block_size: 4096,
+            block_count: 16,
+            prog_size: 4,
+        };
+        let one = meshkeep_core::depot::blockstore::index_bound(geo, 1) as usize;
+        let nine = meshkeep_core::depot::blockstore::index_bound(geo, 9) as usize;
+        assert!(one < nine);
+        let mut p = depot_platform(&mut seed, &ops);
+        p.heap_budget = one + nine;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        p.max_channels = 1;
         assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
         // A RAM log (no callbacks) whose quarter of the budget is below the
         // smallest log.
@@ -1559,4 +1582,88 @@ fn a_card_log_is_not_opened_or_evicted_by_restarts_alone() {
     }
     // Restarts alone never opened another segment.
     assert!(used.iter().all(|u| *u == used[0]), "{used:?}");
+}
+
+mod platform_realloc {
+    use super::*;
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static REALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn h_alloc(_: *mut c_void, size: usize, align: usize) -> *mut c_void {
+        unsafe { std::alloc::alloc(Layout::from_size_align(size, align).unwrap()).cast() }
+    }
+    unsafe extern "C" fn h_free(_: *mut c_void, p: *mut c_void, size: usize, align: usize) {
+        unsafe { std::alloc::dealloc(p.cast(), Layout::from_size_align(size, align).unwrap()) }
+    }
+    unsafe extern "C" fn h_realloc(
+        _: *mut c_void,
+        p: *mut c_void,
+        old: usize,
+        align: usize,
+        new: usize,
+    ) -> *mut c_void {
+        REALLOCS.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            std::alloc::realloc(p.cast(), Layout::from_size_align(old, align).unwrap(), new).cast()
+        }
+    }
+
+    fn hooks(realloc: Option<crate::rt::ReallocFn>) -> crate::rt::Hooks {
+        crate::rt::Hooks {
+            ctx: core::ptr::null_mut(),
+            random: None,
+            alloc: Some(h_alloc),
+            free: Some(h_free),
+            realloc,
+            log: None,
+            panic: None,
+        }
+    }
+
+    #[test]
+    fn realloc_goes_to_the_platform_and_is_counted_against_the_budget() {
+        let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::rt::set_hooks(hooks(Some(h_realloc)), 1000);
+        let a = crate::rt::PlatformAlloc;
+        let l = Layout::from_size_align(400, 4).unwrap();
+        unsafe {
+            let p = a.alloc(l);
+            assert!(!p.is_null());
+            p.write_bytes(7, 400);
+            let before = REALLOCS.load(Ordering::Relaxed);
+            let q = a.realloc(p, l, 800);
+            assert!(!q.is_null());
+            assert_eq!(REALLOCS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(*q.add(399), 7);
+            assert_eq!(crate::rt::heap().0, 800);
+            // Past the budget fails and leaves the allocation valid.
+            let l8 = Layout::from_size_align(800, 4).unwrap();
+            assert!(a.realloc(q, l8, 1001).is_null());
+            assert_eq!(crate::rt::heap().0, 800);
+            // Shrinking releases budget.
+            let r = a.realloc(q, l8, 200);
+            assert_eq!(crate::rt::heap().0, 200);
+            a.dealloc(r, Layout::from_size_align(200, 4).unwrap());
+            assert_eq!(crate::rt::heap().0, 0);
+        }
+    }
+
+    #[test]
+    fn without_a_realloc_hook_it_allocates_copies_and_frees() {
+        let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::rt::set_hooks(hooks(None), 0);
+        let a = crate::rt::PlatformAlloc;
+        let l = Layout::from_size_align(64, 4).unwrap();
+        unsafe {
+            let p = a.alloc(l);
+            p.write_bytes(9, 64);
+            let q = a.realloc(p, l, 128);
+            assert_eq!(*q.add(63), 9);
+            assert_eq!(crate::rt::heap().0, 128);
+            a.dealloc(q, Layout::from_size_align(128, 4).unwrap());
+            assert_eq!(crate::rt::heap().0, 0);
+        }
+    }
 }

@@ -49,6 +49,11 @@ const BLOCK: usize = 16;
 const MAC_LEN: usize = 2;
 const TRAILER_LEN: usize = 16;
 
+/// Shortest payload [`admit`] accepts: channel hash, MAC, and two cipher
+/// blocks (one of record, one of trailer). The depot store's index bound
+/// counts records of this size.
+pub const MIN_PAYLOAD: usize = 1 + MAC_LEN + 2 * BLOCK;
+
 /// Longest ciphertext [`open`] accepts: 10 blocks, the most a 184-byte
 /// payload can hold with a channel hash, MAC and trailer.
 const MAX_CIPHER_BYTES: usize = 160;
@@ -179,7 +184,7 @@ pub fn admit(channel_hash: u8, k_depot: &[u8; 32], payload: &[u8]) -> bool {
     let Some(ct) = payload.get(3..) else {
         return false;
     };
-    if ct.len() < 2 * BLOCK || ct.len() % BLOCK != 0 {
+    if payload.len() < MIN_PAYLOAD || ct.len() % BLOCK != 0 {
         return false;
     }
     let (c, t) = ct.split_at(ct.len() - TRAILER_LEN);
@@ -332,6 +337,22 @@ mod tests {
         assert_ne!(damaged[0], keys.channel_hash);
         assert!(!admit(keys.channel_hash, &keys.depot, &damaged));
         assert_eq!(open(&keys, &damaged), Err(Error::WrongChannel));
+    }
+
+    #[test]
+    fn admit_accepts_exactly_min_payload_and_nothing_shorter() {
+        // The depot store's index bound counts records of MIN_PAYLOAD bytes.
+        // If admit starts taking shorter payloads, that bound is too low.
+        let keys = test_keys();
+        let payload = seal(&keys, &record(1)).unwrap();
+        assert_eq!(payload.len(), MIN_PAYLOAD);
+        assert!(admit(keys.channel_hash, &keys.depot, &payload));
+        for n in 0..MIN_PAYLOAD {
+            assert!(!admit(keys.channel_hash, &keys.depot, &payload[..n]));
+        }
+        let mut shorter = payload.clone();
+        shorter.truncate(MIN_PAYLOAD - BLOCK);
+        assert!(!admit(keys.channel_hash, &keys.depot, &shorter));
     }
 
     #[test]

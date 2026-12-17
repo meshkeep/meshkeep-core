@@ -15,6 +15,8 @@ use rand_core::{CryptoRng, Error as RandError, RngCore};
 pub type RandomFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize);
 pub type AllocFn = unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void;
 pub type FreeFn = unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize);
+pub type ReallocFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize, usize) -> *mut c_void;
 pub type LogFn = unsafe extern "C" fn(*mut c_void, u8, *const c_char, usize);
 pub type PanicFn = unsafe extern "C" fn(*mut c_void, *const c_char, usize);
 
@@ -25,6 +27,7 @@ pub struct Hooks {
     pub random: Option<RandomFn>,
     pub alloc: Option<AllocFn>,
     pub free: Option<FreeFn>,
+    pub realloc: Option<ReallocFn>,
     pub log: Option<LogFn>,
     pub panic: Option<PanicFn>,
 }
@@ -34,6 +37,7 @@ const NO_HOOKS: Hooks = Hooks {
     random: None,
     alloc: None,
     free: None,
+    realloc: None,
     log: None,
     panic: None,
 };
@@ -158,6 +162,38 @@ unsafe impl GlobalAlloc for PlatformAlloc {
             // SAFETY: `p` came from the matching alloc hook.
             unsafe { f(h.ctx, p as *mut c_void, l.size(), l.align()) };
         }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+        let h = hooks();
+        let Some(f) = h.realloc else {
+            // SAFETY: the caller's contract is `GlobalAlloc::realloc`'s; the
+            // new layout is valid because `GlobalAlloc` promised it.
+            return unsafe {
+                let new = Layout::from_size_align_unchecked(new_size, l.align());
+                let q = self.alloc(new);
+                if !q.is_null() {
+                    core::ptr::copy_nonoverlapping(p, q, l.size().min(new_size));
+                    self.dealloc(p, l);
+                }
+                q
+            };
+        };
+        let budget = BUDGET.load(Ordering::Relaxed);
+        let used = USED.load(Ordering::Relaxed);
+        if budget != 0 && new_size > l.size() && used.saturating_add(new_size - l.size()) > budget {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: the host gave this hook; `p` came from its alloc hook.
+        let q = unsafe { f(h.ctx, p as *mut c_void, l.size(), l.align(), new_size) } as *mut u8;
+        if !q.is_null() {
+            let now = used - l.size() + new_size;
+            USED.store(now, Ordering::Relaxed);
+            if now > PEAK.load(Ordering::Relaxed) {
+                PEAK.store(now, Ordering::Relaxed);
+            }
+        }
+        q
     }
 }
 
