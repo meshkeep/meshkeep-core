@@ -933,6 +933,16 @@ impl Member {
         self.paths.best(depot)
     }
 
+    /// What this member has heard from a pinned depot; `None` if not pinned.
+    pub fn depot_observation(&self, depot: DepotId) -> Option<crate::observe::DepotObservation> {
+        let i = self.sync_index(depot)?;
+        Some(
+            self.syncs[i]
+                .observed()
+                .view(self.paths.has_confirmed(depot)),
+        )
+    }
+
     pub fn own_prefix(&self) -> [u8; 4] {
         self.own
     }
@@ -984,6 +994,7 @@ impl Member {
             return;
         };
         let depot = s.depot();
+        s.set_wall(now.unix);
         let out = s.handle(now.mono, input, &mut self.paths, rng);
         self.apply_sync(now, depot, out, rng);
     }

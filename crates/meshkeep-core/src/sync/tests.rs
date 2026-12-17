@@ -1889,3 +1889,98 @@ fn an_announcement_inside_the_30_minutes_ends_the_wait() {
     let (_, req, _) = d.request_in(&out).unwrap();
     assert!(matches!(req.op, Op::List { since: 128, .. }));
 }
+
+// ---- observations for the dashboard ----
+
+const WALL0: u32 = 1_800_000_000;
+
+#[test]
+fn an_announce_sets_the_observation_and_a_later_one_updates_it() {
+    let mut h = H::new();
+    assert_eq!(h.ms.observed().view(false).last_announce_mono_ms, None);
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    h.ms.set_wall(Some(WALL0));
+    let _ = h.heard(&d.announce(0));
+    let o = h.ms.observed().view(false);
+    assert_eq!(o.last_announce_mono_ms, Some(1_000));
+    assert_eq!(o.last_announce_unix, Some(WALL0));
+    assert_eq!(o.epoch, Some(E1));
+    assert_eq!(o.oldest_held_s, Some(0));
+    assert!(o.heard_zero_hop);
+    assert_eq!(o.last_reply_mono_ms, None);
+
+    // A later announce over two hops with an older packet, in a new epoch.
+    h.now += 90_000;
+    h.ms.set_wall(None);
+    d.epoch = E2;
+    d.via = two_hop(7);
+    let mut r = d.announce(0);
+    let ann = Announce {
+        depot_time: d.time,
+        oldest_age: 3,
+        held: 3,
+        newest_index: d.newest(),
+        fingerprint: 0,
+        via: d.via.clone(),
+        prefixes: heapless::Vec::new(),
+    };
+    r.payload = d
+        .sealed(
+            LinkKind::Announce,
+            E2,
+            d.counter.to_le_bytes(),
+            &ann.encode_body(),
+        )
+        .payload;
+    let _ = h.heard(&r);
+    let o = h.ms.observed().view(true);
+    assert_eq!(o.last_announce_mono_ms, Some(91_000));
+    assert_eq!(o.last_announce_unix, None, "no clock then");
+    assert_eq!(o.epoch, Some(E2));
+    assert_eq!(o.oldest_held_s, Some(1800));
+    assert!(!o.heard_zero_hop);
+    assert!(o.path_known);
+}
+
+#[test]
+fn a_forged_announce_changes_nothing() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    let mut r = d.announce(0);
+    let n = r.payload.len();
+    r.payload[n - 1] ^= 0xff;
+    let _ = h.heard(&r);
+    let mut other = Depot::new(E1);
+    other.id = D2;
+    let _ = h.heard(&other.announce(0));
+    assert_eq!(h.ms.observed().view(false).last_announce_mono_ms, None);
+    assert_eq!(h.ms.observed().view(false).epoch, None);
+}
+
+#[test]
+fn a_reply_to_our_request_sets_last_reply() {
+    let (mut h, mut d) = synced(5);
+    let before = h.ms.observed().view(false).last_reply_mono_ms;
+    assert!(before.is_some(), "the confirming list was a reply");
+    h.now += 30_000;
+    h.ms.set_wall(Some(WALL0 + 30));
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, req, _) = d.request_in(&out).unwrap();
+    // A reply with the wrong tag is not ours.
+    let _ = h.heard(&d.status(
+        [req.tag[0] ^ 1, req.tag[1], req.tag[2], req.tag[3]],
+        StatusCode::Done,
+        0,
+        0,
+    ));
+    assert_eq!(h.ms.observed().view(false).last_reply_mono_ms, before);
+    d.time += 30;
+    let _ = h.heard(&d.status(req.tag, StatusCode::Done, 0, 0));
+    let o = h.ms.observed().view(false);
+    assert_eq!(o.last_reply_mono_ms, Some(h.now));
+    assert_eq!(o.last_reply_unix, Some(WALL0 + 30));
+}

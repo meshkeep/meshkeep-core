@@ -58,6 +58,7 @@ use crate::keys::{LinkKeys, MemberKeys};
 use crate::link::request::{MAX_GET_PREFIXES, MAX_LIST_ENTRIES, MAX_REPLY_PATH, SINCE_ALIGN};
 use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};
 use crate::message::attempt_prefixes;
+use crate::observe::Observed;
 use crate::paths::PathBook;
 use crate::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 use crate::record;
@@ -398,6 +399,10 @@ pub struct MemberSync {
     /// An area push failed in this fetch; use gets until nothing lacks.
     push_failed: bool,
     persisted: Vec<u8>,
+    /// What was last heard from the depot, for the dashboard. RAM only.
+    observed: Observed,
+    /// Unix seconds at the current input, set by the host-facing member.
+    wall: Option<u32>,
     #[cfg(feature = "raptorq")]
     push: Option<PushRound>,
     #[cfg(feature = "raptorq")]
@@ -492,6 +497,8 @@ impl MemberSync {
             scan: false,
             push_failed: false,
             persisted: Vec::new(),
+            observed: Observed::default(),
+            wall: None,
             #[cfg(feature = "raptorq")]
             push: None,
             #[cfg(feature = "raptorq")]
@@ -604,6 +611,16 @@ impl MemberSync {
     /// Prefixes still lacking.
     pub fn lacking(&self) -> impl Iterator<Item = Prefix> + '_ {
         self.lacking.iter().map(|l| l.prefix)
+    }
+
+    /// What was last heard from the depot.
+    pub(crate) fn observed(&self) -> &Observed {
+        &self.observed
+    }
+
+    /// Sets the wall clock for the next input; `None` when unknown.
+    pub(crate) fn set_wall(&mut self, unix: Option<u32>) {
+        self.wall = unix;
     }
 
     pub fn handle(
@@ -1358,6 +1375,8 @@ impl MemberSync {
             // Replaced earlier: never go back.
             return;
         }
+        self.observed
+            .announce(now, self.wall, epoch, ann.oldest_age, ann.via.hops() == 0);
         // A replay cannot lower it: keep the largest per epoch.
         self.newest = match self.newest {
             Some((e, n)) if e == epoch => Some((e, n.max(ann.newest_index))),
@@ -1497,6 +1516,7 @@ impl MemberSync {
         let Some(p) = self.take_pending(hdr.n) else {
             return;
         };
+        self.observed.reply(now, self.wall);
         paths.confirmed(now, self.depot, &p.path);
         if fresh {
             self.start_list(now, paths, rng, out);
@@ -1625,6 +1645,7 @@ impl MemberSync {
         let Some(p) = self.take_pending(hdr.n) else {
             return;
         };
+        self.observed.reply(now, self.wall);
         paths.confirmed(now, self.depot, &p.path);
         self.backoff = 0;
 
