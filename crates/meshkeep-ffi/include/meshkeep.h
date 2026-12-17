@@ -19,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 5
+#define MK_ABI_MINOR 6
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -326,7 +326,8 @@ typedef struct mk_core mk_core;
 #define MK_EV_DEPOT_STATE 12
 
 /*
- Event kind: withdraw "depot not storing". Body `depot (4)`.
+ Event kind, added in ABI 0.6: withdraw "depot not storing". Body
+ `depot (4)`.
  */
 #define MK_EV_DEPOT_STORING 13
 

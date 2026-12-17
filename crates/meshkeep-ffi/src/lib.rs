@@ -32,7 +32,7 @@ use rt::{Hooks, PlatformRng, Racy};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 5;
+pub const MK_ABI_MINOR: u32 = 6;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -203,7 +203,8 @@ pub const MK_EV_STORAGE_FAULT: u8 = 10;
 pub const MK_EV_STORAGE_RECOVERED: u8 = 11;
 /// Event kind.
 pub const MK_EV_DEPOT_STATE: u8 = 12;
-/// Event kind: withdraw "depot not storing". Body `depot (4)`.
+/// Event kind, added in ABI 0.6: withdraw "depot not storing". Body
+/// `depot (4)`.
 pub const MK_EV_DEPOT_STORING: u8 = 13;
 
 /// Time, passed on every stateful call.

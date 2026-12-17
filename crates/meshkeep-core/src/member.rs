@@ -730,6 +730,7 @@ impl Member {
             OutboxInput::Tick
         };
         self.feed_outbox(now, input, rng);
+        self.ask_for_paths(now, rng);
         true
     }
 
@@ -823,6 +824,7 @@ impl Member {
         for i in 0..self.syncs.len() {
             self.feed_sync(now, i, SyncInput::Tick, rng);
         }
+        self.ask_for_paths(now, rng);
     }
 
     /// The earliest monotonic time a call is needed.
@@ -945,6 +947,24 @@ impl Member {
             raw: t.raw,
             handle: t.handle,
         })
+    }
+
+    /// A message waits for a depot and every path to one has gone stale: its
+    /// sync lists now, along the last path dropped, and keeps at it on its
+    /// retry timer. An answer restores the path for the outbox. Without
+    /// this the outbox would wait for an announcement or for the sync's
+    /// next quiet list, up to 30 minutes.
+    fn ask_for_paths(&mut self, now: Now, rng: &mut impl RngCore) {
+        if !self.outbox.wants_path() {
+            return;
+        }
+        for i in 0..self.syncs.len() {
+            if self.paths.all_stale(self.syncs[i].depot())
+                && self.syncs[i].state() == SyncState::Idle
+            {
+                self.feed_sync(now, i, SyncInput::PathWanted, rng);
+            }
+        }
     }
 
     /// Is a reply to the request last handed over still due or arriving?

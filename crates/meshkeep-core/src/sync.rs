@@ -246,6 +246,10 @@ pub enum SyncInput<'a> {
     PacketHeld { hash: PacketHash },
     /// A sequence gap within 32 in a stream.
     SequenceGap { stream: ([u8; 4], u16) },
+    /// The outbox has a message waiting for a depot and every path to this
+    /// one has gone stale: list now, on this machine's retry timer, rather
+    /// than at the next quiet list. An answer restores the path.
+    PathWanted,
     /// The user asks for older history from this depot.
     FetchOlder { depot: DepotId },
     /// The outbox confirmed an epoch of this depot from a code 1 status
@@ -728,7 +732,7 @@ impl MemberSync {
             SyncInput::PacketHeld { hash } => {
                 self.note_held(&[hash.prefix()]);
             }
-            SyncInput::SequenceGap { .. } => {
+            SyncInput::SequenceGap { .. } | SyncInput::PathWanted => {
                 if self.phase == Phase::Idle {
                     self.start_list(now, paths, rng, &mut out);
                 }

@@ -2274,30 +2274,68 @@ fn an_announcement_from_the_depot_withdraws_the_mark_and_resends_start_again() {
 }
 
 #[test]
-fn the_mark_lapses_after_check_max_and_the_depot_is_tried_again() {
+fn the_mark_lapses_after_check_max_and_the_notice_stays_until_the_depot_holds_something() {
     let (mut h, d, id, out) = checking_setup();
     let out = two_confirmed(&mut h, &d, out);
     assert_eq!(not_storing(&out), vec![D1]);
     let marked = h.now;
     assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
     let out = h.run_until(marked + h.timers.check_max - 1);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
     assert!(storing(&out).is_empty());
     assert_eq!(h.ob.next_deadline(), Some(marked + h.timers.check_max));
+    // The mark lapses: the depot is tried again, with nothing said.
     let out = h.run_until(marked + h.timers.check_max);
-    assert_eq!(storing(&out), vec![D1]);
+    assert!(storing(&out).is_empty() && not_storing(&out).is_empty());
     assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
-    // This time the resend takes.
+    // Two more resends fail: marked again, and the notice is not repeated.
+    let out = next_check(&mut h, &d);
+    let out = two_confirmed(&mut h, &d, out);
+    assert!(not_storing(&out).is_empty(), "already shown");
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // After the next lapse the resend takes: the notice is withdrawn.
+    let marked = h.now;
+    h.run_until(marked + h.timers.check_max);
     let out = next_check(&mut h, &d);
     let st = d.answer(&out, StatusCode::Done).unwrap();
     let out = h.heard(&st);
-    let r = resends(&out);
-    assert_eq!(r.len(), 1);
+    assert_eq!(resends(&out).len(), 1);
     let mut d = d;
     d.store(&out);
     let out = next_check(&mut h, &d);
     let st = d.answer(&out, StatusCode::Done).unwrap();
-    h.heard(&st);
+    let out = h.heard(&st);
+    assert_eq!(storing(&out), vec![D1]);
     assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[test]
+fn a_send_refused_for_a_spent_stream_costs_no_stored_copy() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let mut ids = Vec::new();
+    for i in 0..MAX_MESSAGES {
+        let (id, out) = h.send(&alloc::format!("m{i}"));
+        d.store(&out);
+        ids.push(id);
+    }
+    for chunk in d.held.clone().chunks(16) {
+        let p: Vec<Prefix> = chunk.iter().map(|h| h.prefix()).collect();
+        h.heard(&d.announce_via(&empty_path(), &empty_path(), &p));
+    }
+    h.ob.stream.next_sequence = u32::MAX;
+    let out = h.input(OutboxInput::Send { text: "one more" });
+    assert_eq!(
+        out,
+        vec![OutboxOutput::Refused {
+            reason: Refusal::StreamSpent
+        }]
+    );
+    assert!(
+        ids.iter()
+            .all(|id| h.ob.state(id) == Some(OutboxState::Stored(1)))
+    );
 }
 
 #[test]

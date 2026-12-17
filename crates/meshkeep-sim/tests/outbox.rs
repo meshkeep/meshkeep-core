@@ -156,8 +156,11 @@ fn all_stored(
 /// meshkeep-spec#218: clean links, the sender one or two repeaters out, and
 /// this her first contact with the depot. Stored comes from the depot's
 /// announcement once she has confirmed its epoch, or from her first check at
-/// `CHECK0` (3 min). Worst of 201 seeds asserted under 10 minutes; not a
-/// bound, as for the recovery scenarios.
+/// `CHECK0` (3 min); if collisions with the other member's traffic at the
+/// far repeater strike her only path, her sync lists at once to restore it.
+/// Worst of 201 seeds: 438 s through one repeater, 252 s through two (p99
+/// 277 s and 212 s). Not a bound: 1202 other seeds reached 496 s and 459 s.
+/// 10 minutes is asserted as a ceiling.
 #[test]
 fn a_sender_one_or_two_repeaters_out_reaches_stored_on_clean_links() {
     for hops in [1, 2] {
@@ -174,8 +177,8 @@ fn a_sender_one_or_two_repeaters_out_reaches_stored_on_clean_links() {
 /// good. Now the mark is withdrawn when the depot announces again or after
 /// `CHECK_MAX`, and a path that member sync restores takes a message out of
 /// Held, so every message ends Stored. It can take long (meshkeep-spec#242): the outbox's checks
-/// back off to an hour (worst of 201 seeds: 33445 s through one repeater,
-/// 85931 s through two), so the run is 48 hours and no time is asserted.
+/// back off to an hour (worst of 201 seeds: 33096 s through one repeater,
+/// 108141 s through two), so the run is 48 hours and no time is asserted.
 /// Every tenth seed here; all 201 in the ignored test below.
 #[test]
 fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good() {

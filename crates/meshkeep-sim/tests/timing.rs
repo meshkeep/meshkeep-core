@@ -312,9 +312,9 @@ fn clean_links_worst_of_201_seeds_is_under_5_minutes() {
 /// Four members come back at the same moment and none hears another, so
 /// their first requests collide at the repeater. Each asks again after
 /// `REQ_WAIT` and a `RETRY` drawn from 10 to 20 s, which parts them. 5
-/// packets missed, clean links. Worst of 201 seeds: 369 s direct, 625 s and
-/// 647 s through one and two repeaters. Not a bound: the review's 4001 seeds
-/// reached 983 s.
+/// packets missed, clean links. Worst of 201 seeds: 369 s direct, 764 s and
+/// 837 s through one and two repeaters (p99 356 s, 604 s, 635 s). Not a
+/// bound: the review's 4001 seeds reached 983 s.
 #[test]
 fn four_hidden_members_5_missed_worst_of_201_seeds_is_under_15_minutes() {
     for hops in [0, 1, 2] {
@@ -323,8 +323,8 @@ fn four_hidden_members_5_missed_worst_of_201_seeds_is_under_15_minutes() {
 }
 
 /// One packet in ten lost on every link, each way, 12 packets missed. Worst
-/// of 201 seeds from the return: 341 s direct, 875 s through one repeater,
-/// 2907 s through two (p99 328 s, 813 s, 1614 s). Not bounds: the review's
+/// of 201 seeds from the return: 343 s direct, 875 s through one repeater,
+/// 2907 s through two (p99 328 s, 582 s, 1614 s). Not bounds: the review's
 /// 4001 seeds reached 2287 s through one repeater and 5772 s through two.
 #[test]
 fn ten_percent_loss_12_missed_worst_of_201_seeds() {
