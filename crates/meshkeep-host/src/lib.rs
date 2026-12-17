@@ -1,5 +1,6 @@
 //! Meshkeep host depot.
 
+pub mod bench;
 pub mod client_cmd;
 pub mod clock;
 pub mod depot_cmd;
