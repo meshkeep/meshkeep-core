@@ -1543,6 +1543,45 @@ fn the_log_device_is_checked_at_init() {
 }
 
 #[test]
+fn init_refuses_a_channel_limit_below_the_stores_channels() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0227_0000_0004);
+    let mut dev = FakeDev::new(16, 4096);
+    let ops = dev.ops(true);
+    let mut platform = depot_platform(&mut seed, &ops);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let first = provisioning();
+    let second = record_for([8; 16], [0x55; 4], &[]);
+    // SAFETY: valid platform, node and device throughout; the device
+    // outlives every call.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_DEPOT_CHANNEL, first.as_ptr(), first.len()),
+            MK_OK
+        );
+        assert_eq!(
+            mk_configure(
+                c,
+                ms(0),
+                MK_CFG_DEPOT_CHANNEL,
+                second.as_ptr(),
+                second.len()
+            ),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        dev.power_cut();
+        platform.max_channels = 1;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_ERR_ARG);
+        platform.max_channels = 2;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+    }
+}
+
+#[test]
 fn a_card_log_is_not_opened_or_evicted_by_restarts_alone() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0227_0000_0003);

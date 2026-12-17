@@ -1475,7 +1475,7 @@ fn fill_with_minimum_records(
     pick: impl Fn(u32) -> u8,
 ) {
     let mut s = fresh(g, medium);
-    s.set_max_channels(usize::from(chans));
+    s.set_max_channels(usize::from(chans)).unwrap();
     for slot in 0..chans {
         s.add_channel(slot, StoreEpoch(u16::from(slot) + 1))
             .unwrap();
@@ -1557,13 +1557,28 @@ fn the_index_never_exceeds_its_bound_on_the_card_geometry() {
 #[test]
 fn a_store_at_its_channel_limit_refuses_one_more() {
     let mut s = nor();
-    s.set_max_channels(2);
+    s.set_max_channels(2).unwrap();
     s.add_channel(0, StoreEpoch(1)).unwrap();
     s.add_channel(1, StoreEpoch(2)).unwrap();
     assert_eq!(
         s.add_channel(2, StoreEpoch(3)),
         Err(StoreError::ChannelLimit)
     );
+}
+
+#[test]
+fn lowering_max_channels_below_the_live_channels_is_refused() {
+    let mut s = nor();
+    s.set_max_channels(2).unwrap();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.add_channel(B, StoreEpoch(2)).unwrap();
+    assert_eq!(s.set_max_channels(1), Err(StoreError::ChannelLimit));
+    assert!(s.add_channel(2, StoreEpoch(3)).is_err());
+    let (mut s, r) = reopen(s, 5);
+    assert_eq!(r, Recovery::Intact);
+    assert_eq!(s.set_max_channels(1), Err(StoreError::ChannelLimit));
+    s.set_max_channels(2).unwrap();
+    s.set_max_channels(0).unwrap();
 }
 
 #[test]
@@ -1721,7 +1736,7 @@ fn index_u32_max_is_held_listed_and_then_exhausted() {
 /// head, so no later write may go in the old head.
 fn failed_open_then_append(provision: impl Fn(&mut Bs) -> Result<(), StoreError>) {
     let mut s = nor();
-    s.set_max_channels(2);
+    s.set_max_channels(2).unwrap();
     s.add_channel(A, StoreEpoch(1)).unwrap();
     s.add_channel(B, StoreEpoch(2)).unwrap();
     put(&mut s, A, 1).unwrap();

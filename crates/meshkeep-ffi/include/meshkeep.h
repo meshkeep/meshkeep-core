@@ -443,16 +443,19 @@ typedef struct {
   /*
    Optional, added in ABI 0.5. Resize an allocation from `old_size` to
    `new_size` bytes, keeping its contents: return the new pointer, or
-   NULL (leaving the old allocation valid) if it cannot. Without it the
-   core allocates, copies and frees. Give it where the allocator shrinks
-   in place (newlib, ESP-IDF): the depot index grows and shrinks.
+   NULL (leaving the old allocation valid) if it cannot. `align` is the
+   allocation's alignment; the hook must honour it even when it is
+   larger than malloc's own (firmware over-allocates for that). Without
+   it the core allocates, copies and frees. Give it where the allocator
+   shrinks in place (newlib, ESP-IDF): the depot index grows and shrinks.
    */
   void *(*realloc)(void*, void*, size_t, size_t, size_t);
   /*
    Added in ABI 0.5. Most channels the depot provisions, 1 to 9; 0 means
    9. A provision past it is `MK_ERR_FULL`. The depot's worst-case index
    scales with it, so a depot of one to three channels fits more flash
-   under the index limit.
+   under the index limit. At init, a value below the channels the
+   recovered store already holds is `MK_ERR_ARG`.
    */
   uint32_t max_channels;
   /*

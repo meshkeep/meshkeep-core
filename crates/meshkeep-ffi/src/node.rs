@@ -310,7 +310,9 @@ impl<R: RngCore> Node<R> {
             copies.map(|c| Box::new(c) as Box<dyn CeilingCopies>),
         )
         .map_err(store_code)?;
-        store.set_max_channels(self.max_channels);
+        store
+            .set_max_channels(self.max_channels)
+            .map_err(|_| MK_ERR_ARG)?;
         self.log = Some(Rc::new(RefCell::new(Log::Block(Box::new(store)))));
         Ok(())
     }
