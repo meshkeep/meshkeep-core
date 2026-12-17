@@ -1478,7 +1478,7 @@ fn the_log_device_is_checked_at_init() {
         let mut big = FakeDev::new(16, 4096);
         let ops = big.ops(true);
         let mut p = depot_platform(&mut seed, &ops);
-        p.heap_budget = 16 * 1024;
+        p.heap_budget = 8 * 1024;
         assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
         p.heap_budget = 64 * 1024;
         assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);

@@ -50,6 +50,7 @@ use super::store::{
     Raised, Recovery, SEND_RESERVE, START_SKIP_S, Slot, Store, StoreError, TIME_RESERVE_S,
     checkpoint_bytes,
 };
+use crate::channel::MIN_PAYLOAD;
 use crate::time::Millis;
 use crate::types::{PacketHash, Path, Prefix, StoreEpoch};
 
@@ -72,17 +73,50 @@ const KIND_MARK: u8 = 3;
 const MAX_BLOCK: u32 = 1 << 20;
 const MAX_PROG: u32 = 4096;
 
-/// A worst-case estimate of the RAM index for a device of this geometry, in
-/// bytes: every segment full of the smallest record (padded to the program
-/// unit), 2 bytes each, doubled for growth, plus 64 bytes of bookkeeping per
-/// segment. An estimate, not a measurement; for refusing a device the heap
-/// cannot hold. 0 for a geometry the store would refuse.
+/// Largest ring or count list capacity for `len` entries: `len` plus a
+/// quarter, plus 4. The index grows and shrinks to this, so unused capacity
+/// is bounded by it (`grow_for` on push, `trim` after eviction).
+const fn room(len: usize) -> usize {
+    len + len / 4 + 4
+}
+
+/// Makes space for one push without the allocator's doubling.
+fn grow_for<T>(q: &mut VecDeque<T>) {
+    if q.len() == q.capacity() {
+        q.reserve_exact(room(q.len()) - q.len());
+    }
+}
+
+/// Gives back capacity above `room(len)`.
+fn trim<T>(q: &mut VecDeque<T>) {
+    if q.capacity() > room(q.len()) {
+        q.shrink_to(room(q.len()));
+    }
+}
+
+/// A worst-case bound on the RAM index for a device of this geometry, in
+/// bytes of live allocation (allocator overhead excluded). It holds for any
+/// store whose packet payloads are at least [`MIN_PAYLOAD`] bytes, which is
+/// what `channel::admit` lets in.
+///
+/// Per segment: the most packet records it can hold, each the smallest
+/// admissible record (`RECORD_OVERHEAD` plus `MIN_PAYLOAD`, empty path)
+/// padded to the program unit, take 2 bytes in a channel's ring; and the
+/// per-channel segment counts, 16 bytes each, number at most one per record
+/// and at most `MAX_CHANNELS`. Both lists hold at most `room(len)` entries
+/// of capacity, so each channel adds 4 spare entries per list. 0 for a
+/// geometry the store would refuse.
 pub fn index_bound(g: Geometry) -> u64 {
     let Ok(lay) = Lay::new(g) else {
         return 0;
     };
-    let per_seg = u64::from(lay.limit - lay.hdr) / u64::from(lay.pad(RECORD_OVERHEAD));
-    u64::from(g.block_count) * (per_seg * 2 * 2 + 64)
+    let min_record = lay.pad(RECORD_OVERHEAD + MIN_PAYLOAD as u32);
+    let per_seg = u64::from((lay.limit - lay.hdr) / min_record);
+    let blocks = u64::from(g.block_count);
+    let slack = |n: u64| n + n / 4 + 4 * MAX_CHANNELS as u64;
+    let frags = slack(blocks * per_seg) * size_of::<u16>() as u64;
+    let counts = slack(blocks * per_seg.min(MAX_CHANNELS as u64)) * size_of::<SegCount>() as u64;
+    frags + counts
 }
 
 /// A device failure. Detail goes to the platform's log.
@@ -676,6 +710,7 @@ impl Chan {
 
     fn push(&mut self, seq: u32, hash: &[u8; 8], arrival: u32, index: u32) {
         self.last_held = index;
+        grow_for(&mut self.frags);
         self.frags.push_back(u16::from_le_bytes([hash[0], hash[1]]));
         self.fp ^= hash_word(hash);
         let w = hash_word(hash);
@@ -684,12 +719,15 @@ impl Chan {
                 c.n += 1;
                 c.fp ^= w;
             }
-            _ => self.counts.push_back(SegCount {
-                seq,
-                n: 1,
-                first_arrival: arrival,
-                fp: w,
-            }),
+            _ => {
+                grow_for(&mut self.counts);
+                self.counts.push_back(SegCount {
+                    seq,
+                    n: 1,
+                    first_arrival: arrival,
+                    fp: w,
+                });
+            }
         }
     }
 }
@@ -1256,6 +1294,8 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
                 && let Some(k) = c.counts.pop_front()
             {
                 c.frags.drain(..(k.n as usize).min(c.frags.len()));
+                trim(&mut c.frags);
+                trim(&mut c.counts);
                 c.fp ^= k.fp;
             }
         }

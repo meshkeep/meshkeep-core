@@ -1416,12 +1416,14 @@ fn the_index_bound_counts_minimum_records_at_the_program_unit() {
         block_count: 16,
         prog_size: 4,
     };
-    // A flat 1 byte in 256 of the log plus 64 per block is far below it.
-    let flat = u64::from(g.block_size) * u64::from(g.block_count) / 256 + 16 * 64;
     let bound = index_bound(g);
-    assert!(bound > flat * 4, "{bound} vs {flat}");
-    // At least one record is 28 bytes padded at prog 4, 2 bytes each, x2.
-    assert!(bound >= 16 * (4000 / 28) * 4);
+    // Per segment at prog 4: 63 records of 62 bytes padded to 64, 2 bytes
+    // each, and up to 9 counts of 16 bytes, each list with a quarter of
+    // slack, plus 4 spare entries per channel and list.
+    assert_eq!(
+        bound,
+        ((16 * 63 * 5 / 4 + 36) * 2 + (16 * 9 * 5 / 4 + 36) * 16) as u64
+    );
     // A coarser program unit pads the minimum record up: fewer records.
     let coarse = Geometry { prog_size: 64, ..g };
     assert!(index_bound(coarse) < bound);
@@ -1433,4 +1435,83 @@ fn the_index_bound_counts_minimum_records_at_the_program_unit() {
         }),
         0
     );
+}
+
+/// Heap bytes the index holds: the capacity of every channel's two lists.
+fn index_bytes(s: &Bs) -> u64 {
+    s.chans
+        .iter()
+        .map(|c| {
+            c.frags.capacity() * size_of::<u16>() + c.counts.capacity() * size_of::<SegCount>()
+        })
+        .sum::<usize>() as u64
+}
+
+/// Fills a store with minimum-size packets, wrapping the log several times,
+/// and checks after every append that the index never exceeds the bound.
+/// `pick` chooses the channel for each append from `n` provisioned.
+fn fill_with_minimum_records(g: Geometry, medium: Medium, chans: u8, pick: impl Fn(u32) -> u8) {
+    let mut s = fresh(g, medium);
+    for slot in 0..chans {
+        s.add_channel(slot, StoreEpoch(u16::from(slot) + 1))
+            .unwrap();
+    }
+    let bound = index_bound(g);
+    let mut peak = 0;
+    let target =
+        5 * g.block_count * (g.block_size / s.lay.pad(RECORD_OVERHEAD + MIN_PAYLOAD as u32));
+    for n in 1..=target {
+        let slot = pick(n) % chans;
+        s.append(
+            slot,
+            h(n),
+            &payload(n, MIN_PAYLOAD),
+            &p(),
+            Millis::from(n) * 1000,
+        )
+        .unwrap();
+        let held = index_bytes(&s);
+        peak = peak.max(held);
+        assert!(held <= bound, "append {n}: {held} > {bound}");
+    }
+    assert!(s.live_segments() >= 2, "the log never wrapped");
+    // The bound is not vacuous: the fill reaches a good part of it.
+    assert!(peak * 4 >= bound, "peak {peak} of {bound}");
+}
+
+/// A fixed-seed pseudo-random channel picker, chosen before the test.
+fn picker(seed: u64) -> impl Fn(u32) -> u8 {
+    move |n| {
+        let mut x = seed ^ u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 29;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (x >> 33) as u8
+    }
+}
+
+#[test]
+fn the_index_never_exceeds_its_bound_on_the_small_nor_geometry() {
+    let nor = Geometry {
+        block_size: 4096,
+        block_count: 16,
+        prog_size: 4,
+    };
+    fill_with_minimum_records(nor, Medium::Nor, 1, |_| 0);
+    fill_with_minimum_records(nor, Medium::Nor, 9, |n| n as u8);
+    fill_with_minimum_records(nor, Medium::Nor, 9, picker(0x5EED_0243));
+    // One channel fills, is evicted by another, then the first returns.
+    fill_with_minimum_records(nor, Medium::Nor, 9, |n| (n / 400) as u8);
+}
+
+#[test]
+fn the_index_never_exceeds_its_bound_on_the_card_geometry() {
+    let card = Geometry {
+        block_size: 65536,
+        block_count: 16,
+        prog_size: 512,
+    };
+    fill_with_minimum_records(card, Medium::Card, 1, |_| 0);
+    fill_with_minimum_records(card, Medium::Card, 9, |n| n as u8);
+    fill_with_minimum_records(card, Medium::Card, 9, picker(0x5EED_0243));
+    fill_with_minimum_records(card, Medium::Card, 9, |n| (n / 400) as u8);
 }
