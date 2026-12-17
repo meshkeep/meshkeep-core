@@ -73,11 +73,19 @@ const KIND_MARK: u8 = 3;
 const MAX_BLOCK: u32 = 1 << 20;
 const MAX_PROG: u32 = 4096;
 
-/// Largest ring or count list capacity for `len` entries: `len` plus a
-/// quarter, plus 4. The index grows and shrinks to this, so unused capacity
-/// is bounded by it (`grow_for` on push, `trim` after eviction).
+/// Most `skips` a segment holds. A resume that would add another opens a new
+/// segment instead, so the list never grows past one allocation of this size.
+const MAX_SKIPS: usize = 4;
+
+/// Capacity a list grows to when full: `len` plus a quarter, plus 4.
 const fn room(len: usize) -> usize {
     len + len / 4 + 4
+}
+
+/// Most capacity a list keeps: `len` plus a half, plus 4. Above it `trim`
+/// gives capacity back; below it nothing is reallocated.
+const fn max_cap(len: usize) -> usize {
+    len + len / 2 + 4
 }
 
 /// Makes space for one push without the allocator's doubling.
@@ -87,36 +95,53 @@ fn grow_for<T>(q: &mut VecDeque<T>) {
     }
 }
 
-/// Gives back capacity above `room(len)`.
+/// Gives back capacity above `max_cap(len)`, down to `room(len)`.
 fn trim<T>(q: &mut VecDeque<T>) {
-    if q.capacity() > room(q.len()) {
+    if q.capacity() > max_cap(q.len()) {
         q.shrink_to(room(q.len()));
     }
 }
 
-/// A worst-case bound on the RAM index for a device of this geometry, in
-/// bytes of live allocation (allocator overhead excluded). It holds for any
-/// store whose packet payloads are at least [`MIN_PAYLOAD`] bytes, which is
-/// what `channel::admit` lets in.
+/// A worst-case bound on the RAM index for a device of this geometry and a
+/// depot of at most `max_channels` channels (1 to 9, 0 meaning 9), in bytes
+/// of live allocation. Allocator overhead and the transient of a growing
+/// list (its old and new allocation, when the platform cannot resize in
+/// place) are excluded. It holds for a store whose packet payloads are at
+/// least [`MIN_PAYLOAD`] bytes, which is what `channel::admit` lets in, and
+/// whose logs this version wrote.
 ///
-/// Per segment: the most packet records it can hold, each the smallest
+/// Per segment: the most packet records it holds, each the smallest
 /// admissible record (`RECORD_OVERHEAD` plus `MIN_PAYLOAD`, empty path)
-/// padded to the program unit, take 2 bytes in a channel's ring; and the
-/// per-channel segment counts, 16 bytes each, number at most one per record
-/// and at most `MAX_CHANNELS`. Both lists hold at most `room(len)` entries
-/// of capacity, so each channel adds 4 spare entries per list. 0 for a
-/// geometry the store would refuse.
-pub fn index_bound(g: Geometry) -> u64 {
+/// padded to the program unit, take 2 bytes in a channel's ring; per-channel
+/// segment counts (16 bytes) number at most one per record and one per
+/// channel. Each segment also has a `Seg` entry, at most `MAX_SKIPS` skips
+/// and at most `2 * max_channels - 1` epoch pairs (a new epoch opens a
+/// segment once `max_channels` pairs are in the head, and at most
+/// `max_channels` live channels add one pair each). Lists keep at most
+/// `max_cap(len)` capacity. 0 for a geometry the store would refuse.
+pub fn index_bound(g: Geometry, max_channels: usize) -> u64 {
     let Ok(lay) = Lay::new(g) else {
         return 0;
     };
+    let m = clamp_channels(max_channels) as u64;
     let min_record = lay.pad(RECORD_OVERHEAD + MIN_PAYLOAD as u32);
     let per_seg = u64::from((lay.limit - lay.hdr) / min_record);
     let blocks = u64::from(g.block_count);
-    let slack = |n: u64| n + n / 4 + 4 * MAX_CHANNELS as u64;
-    let frags = slack(blocks * per_seg) * size_of::<u16>() as u64;
-    let counts = slack(blocks * per_seg.min(MAX_CHANNELS as u64)) * size_of::<SegCount>() as u64;
-    frags + counts
+    let cap = |n: u64| n + n / 2 + 4 * m;
+    let frags = cap(blocks * per_seg) * size_of::<u16>() as u64;
+    let counts = cap(blocks * per_seg.min(m)) * size_of::<SegCount>() as u64;
+    let segs = (blocks + blocks / 2 + 4) * size_of::<Seg>() as u64;
+    let epochs = per_seg.min(2 * m - 1) * size_of::<(Slot, StoreEpoch)>() as u64;
+    let skips = per_seg.min(MAX_SKIPS as u64) * size_of::<(u32, u32)>() as u64;
+    frags + counts + segs + blocks * (epochs + skips)
+}
+
+fn clamp_channels(n: usize) -> usize {
+    if n == 0 {
+        MAX_CHANNELS
+    } else {
+        n.min(MAX_CHANNELS)
+    }
 }
 
 /// A device failure. Detail goes to the platform's log.
@@ -568,6 +593,7 @@ struct Seg {
 impl Seg {
     fn note_epoch(&mut self, slot: Slot, epoch: StoreEpoch) {
         if !self.epochs.contains(&(slot, epoch)) {
+            self.epochs.reserve_exact(1);
             self.epochs.push((slot, epoch));
         }
     }
@@ -765,6 +791,7 @@ pub struct BlockStore<S: Storage, R: RngCore> {
     segs: VecDeque<Seg>,
     /// Evicted but not yet covered by a durable checkpoint: not reused yet.
     pending_free: Vec<u32>,
+    max_channels: usize,
     /// Blocks retired since the last start.
     bad: Vec<u32>,
     chans: Vec<Chan>,
@@ -801,6 +828,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             store_id: 0,
             segs: VecDeque::new(),
             pending_free: Vec::new(),
+            max_channels: MAX_CHANNELS,
             bad: Vec::new(),
             chans: Vec::new(),
             dropped: Vec::new(),
@@ -813,6 +841,21 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         };
         let r = s.run_recovery(true)?;
         Ok((s, r))
+    }
+
+    /// Limits the channels this store provisions (1 to 9, 0 meaning 9), as
+    /// `index_bound` assumes. Call before provisioning.
+    pub fn set_max_channels(&mut self, n: usize) {
+        self.max_channels = clamp_channels(n);
+    }
+
+    /// Opens a new segment first if the head already holds `max_channels`
+    /// epoch pairs, so a segment's pairs stay within `index_bound`.
+    fn rotate_for_epoch(&mut self) -> Result<(), StoreError> {
+        if self.head().epochs.len() >= self.max_channels {
+            self.open_segment()?;
+        }
+        Ok(())
     }
 
     /// Gives the device back, as after a power cut.
@@ -1047,6 +1090,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
                     ch.push(seq, &hash, arrival, index);
                 }
             }
+            grow_for(&mut segs);
             segs.push_back(seg);
         }
         if bad_index {
@@ -1125,6 +1169,8 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
                     last = Ok(());
                     self.store_id = id;
                     self.segs.clear();
+                    grow_for(&mut self.segs);
+                    grow_for(&mut self.segs);
                     self.segs.push_back(Seg {
                         block: b,
                         seq,
@@ -1289,6 +1335,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             }
         }
         self.segs.pop_front();
+        trim(&mut self.segs);
         for c in &mut self.chans {
             if c.counts.front().is_some_and(|k| k.seq == seg.seq)
                 && let Some(k) = c.counts.pop_front()
@@ -1439,12 +1486,12 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             if let (Some(e), Wr::Checkpoint { .. }, false) = (self.resume, w, fresh) {
                 let len = lay.pad(checkpoint_bytes(self.chans.len() as u32));
                 match self.resume_offset(e, len) {
-                    Some(x) => {
+                    Some(x) if x == e || self.head().skips.len() < MAX_SKIPS => {
                         at = x;
                         gap = e;
                         resumed = true;
                     }
-                    None => fresh = true,
+                    _ => fresh = true,
                 }
             }
             if !fresh {
@@ -1650,12 +1697,13 @@ impl From<Walk> for Lost {
 impl<S: Storage, R: RngCore> Store for BlockStore<S, R> {
     fn add_channel(&mut self, slot: Slot, epoch: StoreEpoch) -> Result<(), StoreError> {
         self.check_ready()?;
-        if self.chans.iter().any(|c| c.slot == slot) || self.chans.len() >= MAX_CHANNELS {
+        if self.chans.iter().any(|c| c.slot == slot) || self.chans.len() >= self.max_channels {
             return Err(StoreError::ChannelLimit);
         }
         if self.segs.iter().any(|s| s.epochs.contains(&(slot, epoch))) {
             return Err(StoreError::EpochInUse);
         }
+        self.rotate_for_epoch()?;
         self.chans.push(Chan::new(slot, epoch));
         if let Err(e) = self.checkpoint() {
             self.chans.retain(|c| c.slot != slot);
@@ -1682,6 +1730,7 @@ impl<S: Storage, R: RngCore> Store for BlockStore<S, R> {
         if self.chans[i].epoch == epoch || carried {
             return Err(StoreError::EpochInUse);
         }
+        self.rotate_for_epoch()?;
         let old = core::mem::replace(&mut self.chans[i], Chan::new(slot, epoch));
         if let Err(e) = self.checkpoint() {
             self.chans[i] = old;

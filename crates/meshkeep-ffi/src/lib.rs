@@ -32,7 +32,7 @@ use rt::{Hooks, PlatformRng, Racy};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 4;
+pub const MK_ABI_MINOR: u32 = 5;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -227,7 +227,7 @@ impl From<mk_now> for Now {
 /// clamped to a quarter of `heap_budget` (when that is not 0), `mk_init`
 /// returns `MK_ERR_ARG` if that is below the smallest log (five 4 KB
 /// blocks), and packets are lost at every reboot. Some but not all callbacks
-/// set is `MK_ERR_ARG`, as is a device whose worst-case index estimate exceeds half of
+/// set is `MK_ERR_ARG`, as is a device whose worst-case index (for `max_channels`) exceeds half of
 /// `heap_budget`.
 /// Callbacks return 0, or a negative value on failure.
 #[repr(C)]
@@ -275,6 +275,18 @@ pub struct mk_platform {
     pub own_prefix: [u8; 4],
     /// `MK_FEATURE_*` bits. Added in ABI 0.3.
     pub features: u32,
+    /// Optional, added in ABI 0.5. Resize an allocation from `old_size` to
+    /// `new_size` bytes, keeping its contents: return the new pointer, or
+    /// NULL (leaving the old allocation valid) if it cannot. Without it the
+    /// core allocates, copies and frees. Give it where the allocator shrinks
+    /// in place (newlib, ESP-IDF): the depot index grows and shrinks.
+    pub realloc:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize, usize) -> *mut c_void>,
+    /// Added in ABI 0.5. Most channels the depot provisions, 1 to 9; 0 means
+    /// 9. A provision past it is `MK_ERR_FULL`. The depot's worst-case index
+    /// scales with it, so a depot of one to three channels fits more flash
+    /// under the index limit.
+    pub max_channels: u32,
 }
 
 /// Counters and flags. Fields only ever append; `size` is set by the caller
@@ -466,6 +478,8 @@ pub unsafe extern "C" fn mk_init(
     let store = field!(platform, size, store, *const u8).unwrap_or(core::ptr::null());
     let own_prefix = field!(platform, size, own_prefix, [u8; 4]).unwrap_or([0; 4]);
     let features = field!(platform, size, features, u32).unwrap_or(0);
+    let realloc = field!(platform, size, realloc, *const u8).flatten();
+    let max_channels = field!(platform, size, max_channels, u32).unwrap_or(0);
     if random.is_none() || alloc.is_none() || free.is_none() || panic.is_none() {
         return MK_ERR_ARG;
     }
@@ -505,6 +519,7 @@ pub unsafe extern "C" fn mk_init(
             random,
             alloc,
             free,
+            realloc,
             log,
             panic,
         },
@@ -513,6 +528,10 @@ pub unsafe extern "C" fn mk_init(
     // A quarter of the budget bounds the RAM log; the rest is the machines'.
     let log_cap = (budget != 0).then_some(budget / 4);
     let mut node = Node::new(PlatformRng, own_prefix, geometry, log_cap);
+    node.max_channels = match max_channels as usize {
+        0 => meshkeep_core::depot::store::MAX_CHANNELS,
+        n => n.min(meshkeep_core::depot::store::MAX_CHANNELS),
+    };
     if geometry.is_some()
         && let Err(e) = node.open_log(device)
     {
