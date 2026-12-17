@@ -269,6 +269,10 @@ pub enum SyncOutput {
     },
     /// Store this record durably, replacing the last.
     Persist { value: Vec<u8> },
+    /// Catch-up skipped older entries on the depot (`earlier`), or a fetch
+    /// of older history listed back to the start (`!earlier`). Sent on a
+    /// change only.
+    EarlierOnDepot { depot: DepotId, earlier: bool },
 }
 
 /// The machine's state as in the spec's table.
@@ -411,6 +415,8 @@ pub struct MemberSync {
     cursor: u32,
     /// Newest index of the last MAC-verified announcement, with its epoch.
     newest: Option<(StoreEpoch, u32)>,
+    /// The newest index announced in an epoch not confirmed yet.
+    newest_next: Option<(StoreEpoch, u32)>,
     confirm_at: Option<Millis>,
     /// Start of the quiet period: the last accepted announcement, or the
     /// last list it triggered.
@@ -448,6 +454,8 @@ pub struct MemberSync {
     scan: bool,
     /// An area push failed in this fetch; use gets until nothing lacks.
     push_failed: bool,
+    /// Last told `EarlierOnDepot`. Not persisted.
+    earlier: bool,
     persisted: Vec<u8>,
     /// What was last heard from the depot, for the dashboard. RAM only.
     observed: Observed,
@@ -526,6 +534,7 @@ impl MemberSync {
             time: DepotTime::default(),
             cursor: 0,
             newest: None,
+            newest_next: None,
             confirm_at: None,
             quiet_from: None,
             pending: None,
@@ -544,6 +553,7 @@ impl MemberSync {
             newest_wait: None,
             scan: false,
             push_failed: false,
+            earlier: false,
             persisted: Vec::new(),
             observed: Observed::default(),
             wall: None,
@@ -959,6 +969,10 @@ impl MemberSync {
             out,
         ) {
             self.confirm = Some(c);
+        } else {
+            // No path: never sent, so the next announcement from the epoch
+            // may ask again at once.
+            self.confirm_at = None;
         }
     }
 
@@ -1302,6 +1316,16 @@ impl MemberSync {
         self.persist(out);
     }
 
+    fn tell_earlier(&mut self, earlier: bool, out: &mut Vec<SyncOutput>) {
+        if self.earlier != earlier {
+            self.earlier = earlier;
+            out.push(SyncOutput::EarlierOnDepot {
+                depot: self.depot,
+                earlier,
+            });
+        }
+    }
+
     fn persist(&mut self, out: &mut Vec<SyncOutput>) {
         let value = self.record();
         if value != self.persisted {
@@ -1324,6 +1348,13 @@ impl MemberSync {
         // Room was made above.
         let _ = self.epochs.push(epoch);
         self.seen = None;
+        if let Some((e, n)) = self.newest_next
+            && e == epoch
+        {
+            self.newest = Some((e, n));
+            self.newest_next = None;
+        }
+        self.tell_earlier(false, out);
         self.time.replace(now, depot_time);
         self.cursor = 0;
         self.list_pos = 0;
@@ -1569,8 +1600,15 @@ impl MemberSync {
             // Replaced earlier: never go back.
             return;
         }
-        // A replay cannot lower it: keep the largest per epoch.
-        self.newest = match self.newest {
+        // A replay cannot lower it: keep the largest per epoch. An epoch not
+        // yet confirmed keeps its own, taken up if it is confirmed, so a
+        // replayed old announcement never replaces the current epoch's.
+        let slot = if self.current() == Some(epoch) {
+            &mut self.newest
+        } else {
+            &mut self.newest_next
+        };
+        *slot = match *slot {
             Some((e, n)) if e == epoch => Some((e, n.max(ann.newest_index))),
             _ => Some((epoch, ann.newest_index)),
         };
@@ -1608,6 +1646,9 @@ impl MemberSync {
                     self.phase = Phase::Fetching;
                 } else {
                     self.phase = Phase::Idle;
+                    // The accepted counter is durable, as on every way
+                    // into Idle.
+                    self.persist(out);
                 }
             }
             Phase::Reconnecting { .. } => {
@@ -1879,12 +1920,16 @@ impl MemberSync {
         }
         let stopped = reached != Some(list.through);
         let mut more = list.more || stopped;
+        if self.older_stop.is_none() && self.catchup_floor.is_some_and(|f| f > 0) {
+            self.tell_earlier(true, out);
+        }
         if let Some(r) = reached {
             if let Some(stop) = self.older_stop {
                 self.list_pos = r.max(self.list_pos);
                 if r >= stop && !stopped {
                     more = false;
                     self.older_stop = None;
+                    self.tell_earlier(false, out);
                 }
             } else {
                 self.cursor = self.cursor.max(r);
@@ -1910,14 +1955,26 @@ impl MemberSync {
         rng: &mut impl RngCore,
         out: &mut Vec<SyncOutput>,
     ) {
-        if self.lacking.is_empty() {
+        // What the get in flight asked for: its replay answers it even when
+        // the packet arrived another way first.
+        let asked: Vec<Prefix> = match &self.pending {
+            Some(Pending {
+                tag,
+                op: Op::Get { prefixes },
+                ..
+            }) if *tag == hdr.n => prefixes.iter().copied().collect(),
+            _ => Vec::new(),
+        };
+        if self.lacking.is_empty() && asked.is_empty() {
             return;
         }
-        let wanted: Vec<Prefix> = self.lacking.iter().map(|l| l.prefix).collect();
+        let mut wanted: Vec<Prefix> = self.lacking.iter().map(|l| l.prefix).collect();
+        wanted.extend(asked.iter().copied());
         let Ok(payload) = link::open_replay(&self.link, bytes, &wanted) else {
             return;
         };
-        if !self.recovered(&payload, out) {
+        let answers = asked.contains(&content_hash(&payload).prefix());
+        if !self.recovered(&payload, out) && !answers {
             return;
         }
         let ours = self.pending.as_ref().is_some_and(|p| p.tag == hdr.n);

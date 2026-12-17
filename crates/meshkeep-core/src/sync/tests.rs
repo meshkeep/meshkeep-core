@@ -762,8 +762,9 @@ fn older_history_only_when_asked() {
     let mut d = Depot::new(E1);
     d.fill(0, 100);
     let out = h.heard(&d.announce(0));
-    converse(&mut h, &d, out);
+    let all = converse(&mut h, &d, out);
     assert_eq!(h.ms.cursor(), 100);
+    assert_eq!(earlier(&all), vec![true], "catch-up skipped older entries");
     let out = h.input(SyncInput::FetchOlder { depot: D2 });
     assert!(out.is_empty());
     let out = h.input(SyncInput::FetchOlder { depot: D });
@@ -771,8 +772,82 @@ fn older_history_only_when_asked() {
     assert!(matches!(req.op, Op::List { since: 0, .. }));
     let all = converse(&mut h, &d, out);
     assert_eq!(delivered(&all).len(), 36, "indices 1 to 36");
+    assert_eq!(earlier(&all), vec![false], "listed back to the start");
     assert_eq!(h.ms.cursor(), 100);
     assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+fn earlier(out: &[SyncOutput]) -> Vec<bool> {
+    out.iter()
+        .filter_map(|o| match o {
+            SyncOutput::EarlierOnDepot { depot, earlier } if *depot == D => Some(*earlier),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_epoch_withdraws_earlier_messages() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 100);
+    let out = h.heard(&d.announce(0));
+    assert_eq!(earlier(&converse(&mut h, &d, out)), vec![true]);
+    d.epoch = E2;
+    d.store.clear();
+    d.fill(0, 3);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    assert_eq!(earlier(&out), vec![false]);
+}
+
+#[test]
+fn a_short_history_has_nothing_earlier() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 50);
+    let out = h.heard(&d.announce(0));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(h.ms.cursor(), 50);
+    assert!(earlier(&all).is_empty());
+}
+
+#[test]
+fn an_idle_announcement_persists_its_counter() {
+    let (mut h, mut d) = synced(20);
+    h.now += MIN;
+    let out = h.heard(&d.announce(0));
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    assert_eq!(
+        h.record,
+        Some(h.ms.record()),
+        "the accepted counter is durable"
+    );
+}
+
+#[test]
+fn a_confirming_list_with_no_path_is_asked_again_at_the_next_announcement() {
+    // Default timers: the confirming list waits `FETCH_BACKOFF`.
+    let mut h = H::with(MemberSync::new(keys(), D, SyncTimers::default()));
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    h.heard(&d.announce(0));
+    // The path is lost before the confirming list goes.
+    h.paths = PathBook::new();
+    let out = h.advance(20 * S);
+    assert_eq!(d.requests_in(&out), 0, "no path, nothing sent");
+    // The next announcement brings a path: confirm now, not 10 min later.
+    let at = h.now;
+    h.heard(&d.announce(0));
+    let (out, when) = h.next_request(&d);
+    let (hdr, req, _) = d.request_in(&out).unwrap();
+    assert_eq!(hdr.epoch, E1);
+    assert!(matches!(req.op, Op::List { .. }));
+    assert!(when - at <= 10 * S, "after FETCH_BACKOFF: {}", when - at);
 }
 
 #[test]
@@ -952,6 +1027,35 @@ fn packet_held_from_the_host_cancels_a_get() {
         });
     }
     assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_get_answered_after_its_packets_arrived_another_way_is_answered() {
+    for by_flood in [false, true] {
+        let (mut h, d, _) = two_lacking();
+        let (out, _) = h.next_request(&d);
+        let (_, req, _) = d.request_in(&out).unwrap();
+        assert!(matches!(req.op, Op::Get { .. }));
+        let p = h.paths.best(D).unwrap();
+        for pkt in &d.store[10..12] {
+            if by_flood {
+                h.heard(&flood(pkt));
+            } else {
+                h.input(SyncInput::PacketHeld {
+                    hash: content_hash(pkt),
+                });
+            }
+        }
+        assert_eq!(h.ms.lacking().count(), 0);
+        let out = h.heard_all(&d.answer(&out));
+        assert!(delivered(&out).is_empty(), "already held");
+        h.advance(10 * MIN);
+        assert_eq!(h.ms.state(), SyncState::Idle, "flood {by_flood}");
+        // The depot's answer confirmed the path: two later misses keep it.
+        h.paths.unanswered(D, &p);
+        h.paths.unanswered(D, &p);
+        assert_eq!(h.paths.best(D), Some(p), "flood {by_flood}");
+    }
 }
 
 #[test]
@@ -1767,6 +1871,27 @@ mod push_review {
     }
 
     #[test]
+    fn a_push_answered_after_its_packets_arrived_another_way_is_answered() {
+        let (mut h, d) = ten_lacking();
+        let (out, _) = h.next_request(&d);
+        assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Push { .. }));
+        let path = h.paths.best(D).unwrap();
+        for pkt in &d.store[16..26] {
+            h.input(SyncInput::PacketHeld {
+                hash: content_hash(pkt),
+            });
+        }
+        let answer = d.answer(&out);
+        assert!(!answer.is_empty());
+        h.heard_all(&answer);
+        h.advance(10 * MIN);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+        h.paths.unanswered(D, &path);
+        h.paths.unanswered(D, &path);
+        assert_eq!(h.paths.best(D), Some(path));
+    }
+
+    #[test]
     fn an_unanswered_push_falls_back_to_gets() {
         let (mut h, d) = ten_lacking();
         let (out, _) = h.next_request(&d);
@@ -1774,6 +1899,71 @@ mod push_review {
         let (out, _) = h.next_request(&d);
         assert!(matches!(d.request_in(&out).unwrap().1.op, Op::Get { .. }));
     }
+}
+
+#[test]
+fn an_old_epoch_announcement_does_not_delay_catch_up() {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(1000, 1200);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    h.heard_all(&d.answer(&out));
+    let at = h.now;
+    h.heard(&d.announce(0));
+    // A recorded announcement from an epoch never confirmed, replayed.
+    h.heard(&d.announce_raw(StoreEpoch(0x3333), 1, 30, 7, &[]));
+    let mut first = None;
+    for _ in 0..20 {
+        let (out, when) = h.next_request(&d);
+        let (hdr, req, _) = d.request_in(&out).unwrap();
+        if hdr.epoch == E2
+            && let Op::List { since, .. } = req.op
+        {
+            first = Some((since, when));
+            break;
+        }
+        h.heard_all(&d.answer(&out));
+    }
+    let (since, when) = first.expect("a list in E2");
+    assert!(since >= 128, "inside the window: {since}");
+    assert!(
+        when - at < 60 * S,
+        "listed at once, not after announce_wait"
+    );
+}
+
+#[test]
+fn a_new_epoch_announced_before_a_status_confirms_it_lists_inside_the_window() {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(1000, 1200);
+    let at = h.now;
+    h.heard(&d.announce(0));
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let mut out = h.heard_all(&d.answer(&out));
+    let mut first = None;
+    for _ in 0..20 {
+        if let Some((hdr, req, _)) = d.request_in(&out)
+            && hdr.epoch == E2
+            && let Op::List { since, .. } = req.op
+        {
+            first = Some((since, h.now));
+            break;
+        }
+        let (o, _) = h.next_request(&d);
+        out = o;
+    }
+    let (since, when) = first.expect("a list in E2");
+    assert!(since >= 128, "inside the window: {since}");
+    assert!(when - at < 2 * MIN, "listed at once: {}", when - at);
 }
 
 #[test]

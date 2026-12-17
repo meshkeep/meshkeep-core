@@ -305,6 +305,9 @@ pub enum MemberEvent {
     InviteUpdate(record::InviteUpdate),
     /// Up to date with a depot, as of `unix` when the wall clock is known.
     CheckedAt { depot: DepotId, unix: Option<u32> },
+    /// Show (`earlier`) or withdraw "earlier messages on the depot" for this
+    /// depot. The member's own view shows it while any depot has it.
+    EarlierOnDepot { depot: DepotId, earlier: bool },
     /// The fourth attempt at a record write failed.
     StorageFault,
     /// Every record write that faulted has since succeeded.
@@ -407,6 +410,8 @@ pub struct Member {
     syncs: Vec<MemberSync>,
     paths: PathBook,
     view: ChannelView,
+    /// Depots with earlier messages not fetched.
+    earlier: Vec<DepotId>,
     index: MessageIndex,
     gaps: BTreeMap<StreamKey, StreamGaps>,
     #[cfg(feature = "raptorq")]
@@ -507,6 +512,7 @@ impl Member {
             syncs,
             paths: PathBook::new(),
             view: ChannelView::new(),
+            earlier: Vec::new(),
             index: MessageIndex::new(),
             gaps: BTreeMap::new(),
             #[cfg(feature = "raptorq")]
@@ -1259,6 +1265,14 @@ impl Member {
                     self.emit(MemberEvent::CheckedAt { depot, unix });
                 }
                 SyncOutput::Announcement { .. } => {}
+                SyncOutput::EarlierOnDepot { depot, earlier } => {
+                    self.earlier.retain(|d| *d != depot);
+                    if earlier {
+                        self.earlier.push(depot);
+                    }
+                    self.view.set_earlier_on_depot(!self.earlier.is_empty());
+                    self.emit(MemberEvent::EarlierOnDepot { depot, earlier });
+                }
                 SyncOutput::Persist { value } => {
                     self.persist(RecordKey::sync(depot), value, Group::Sync(depot));
                 }

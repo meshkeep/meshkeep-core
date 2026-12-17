@@ -124,9 +124,10 @@ pub fn depot_state_event(channel_hash: u8, s: DepotState) -> Vec<u8> {
     v
 }
 
-/// The encoded form of a member event.
-pub fn member_event(e: &MemberEvent) -> Vec<u8> {
-    match e {
+/// The encoded form of a member event, or `None` for one the C ABI does not
+/// carry yet.
+pub fn member_event(e: &MemberEvent) -> Option<Vec<u8>> {
+    Some(match e {
         MemberEvent::Queued {
             message,
             sender_ts,
@@ -222,7 +223,9 @@ pub fn member_event(e: &MemberEvent) -> Vec<u8> {
         }
         MemberEvent::StorageFault => start(EV_STORAGE_FAULT),
         MemberEvent::StorageRecovered => start(EV_STORAGE_RECOVERED),
-    }
+        // No event kind for it in this ABI: skipped.
+        MemberEvent::EarlierOnDepot { .. } => return None,
+    })
 }
 
 #[cfg(test)]

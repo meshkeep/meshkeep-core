@@ -924,6 +924,8 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
             MemberEvent::StorageRecovered => {
                 self.lines.push("note state writes recovered".into());
             }
+            // The member's view carries it.
+            MemberEvent::EarlierOnDepot { .. } => {}
         }
     }
 

@@ -584,28 +584,33 @@ impl<R: RngCore> Node<R> {
         if self.held_out.is_none() {
             self.held_out = match self.out.pop_front() {
                 Some(h) => Some(h),
-                None => self
-                    .member
-                    .as_mut()
-                    .and_then(Member::poll_output)
-                    .map(|o| match o {
-                        MemberOutput::Persist { key, value } => Held {
-                            out: Output {
-                                kind: MK_OUT_PERSIST,
-                                key: key_bytes(key.class, &key.id),
-                                value,
-                            },
-                            src: Src::Member,
-                        },
-                        MemberOutput::Event(e) => Held {
-                            out: Output {
-                                kind: MK_OUT_EVENT,
-                                key: [0; 17],
-                                value: codec::member_event(&e),
-                            },
-                            src: Src::None,
-                        },
-                    }),
+                None => {
+                    let mut held = None;
+                    while let Some(o) = self.member.as_mut().and_then(Member::poll_output) {
+                        held = match o {
+                            MemberOutput::Persist { key, value } => Some(Held {
+                                out: Output {
+                                    kind: MK_OUT_PERSIST,
+                                    key: key_bytes(key.class, &key.id),
+                                    value,
+                                },
+                                src: Src::Member,
+                            }),
+                            MemberOutput::Event(e) => codec::member_event(&e).map(|value| Held {
+                                out: Output {
+                                    kind: MK_OUT_EVENT,
+                                    key: [0; 17],
+                                    value,
+                                },
+                                src: Src::None,
+                            }),
+                        };
+                        if held.is_some() {
+                            break;
+                        }
+                    }
+                    held
+                }
             };
         }
         let Some(h) = self.held_out.as_ref() else {
