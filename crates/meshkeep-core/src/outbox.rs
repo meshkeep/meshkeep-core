@@ -49,7 +49,7 @@ use crate::paths::PathBook;
 use crate::raw::{MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 use crate::record::{self, Content, RecordHeader};
 use crate::sync::DepotTime;
-use crate::time::Millis;
+use crate::time::{Millis, jitter, jitter_only};
 use crate::types::{DepotId, PacketHash, Path, StoreEpoch};
 
 /// Most messages the outbox holds at once. Open parameter (core interface,
@@ -527,18 +527,24 @@ pub struct Outbox {
     window_at: Option<Millis>,
 }
 
-fn jitter(rng: &mut impl RngCore, base: Millis) -> Millis {
-    base.saturating_add(jitter_only(rng, base))
-}
-
-/// A uniformly random 0 to 25% of `base`.
-fn jitter_only(rng: &mut impl RngCore, base: Millis) -> Millis {
-    let quarter = base / 4;
-    if quarter == 0 {
-        0
-    } else {
-        rng.next_u64() % (quarter + 1)
+/// The pinned depots for an invite's list: duplicates removed, at most
+/// [`MAX_PINNED`], each keeping its state from `old` when it was pinned before.
+fn pin(depots: &[DepotId], old: &[DepotState]) -> heapless::Vec<DepotState, MAX_PINNED> {
+    let mut pinned: heapless::Vec<DepotState, MAX_PINNED> = heapless::Vec::new();
+    for d in depots {
+        if pinned.iter().any(|s| s.id == *d) {
+            continue;
+        }
+        let state = old
+            .iter()
+            .find(|s| s.id == *d)
+            .cloned()
+            .unwrap_or_else(|| DepotState::new(*d));
+        if pinned.push(state).is_err() {
+            break;
+        }
     }
+    pinned
 }
 
 /// Builds the pieces of a message and its digest.
@@ -593,20 +599,11 @@ impl Outbox {
         terms: InviteTerms,
         timers: OutboxTimers,
     ) -> Self {
-        let mut pinned: heapless::Vec<DepotState, MAX_PINNED> = heapless::Vec::new();
-        for d in terms.depots {
-            if pinned.iter().any(|p| p.id == *d) {
-                continue;
-            }
-            if pinned.push(DepotState::new(*d)).is_err() {
-                break;
-            }
-        }
         Self {
             keys,
             sender_prefix,
             stream,
-            depots: pinned,
+            depots: pin(terms.depots, &[]),
             timers,
             valid_from: terms.valid_from,
             valid_until: terms.valid_until,
@@ -985,21 +982,7 @@ impl Outbox {
         self.valid_from = terms.valid_from;
         self.valid_until = terms.valid_until;
         self.region = terms.region;
-        let mut next: heapless::Vec<DepotState, MAX_PINNED> = heapless::Vec::new();
-        for d in terms.depots {
-            if next.iter().any(|s| s.id == *d) {
-                continue;
-            }
-            let state = self
-                .depots
-                .iter()
-                .find(|s| s.id == *d)
-                .cloned()
-                .unwrap_or_else(|| DepotState::new(*d));
-            if next.push(state).is_err() {
-                break;
-            }
-        }
+        let next = pin(terms.depots, &self.depots);
         let removed: heapless::Vec<DepotId, MAX_PINNED> = self
             .depots
             .iter()

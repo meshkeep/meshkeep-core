@@ -71,7 +71,7 @@ use crate::observe::Observed;
 use crate::paths::{PATH_STALE, PathBook};
 use crate::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 use crate::record;
-use crate::time::Millis;
+use crate::time::{Millis, jitter};
 use crate::types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
 
 /// A depot time learned longer ago than this, by the local clock, is not
@@ -510,11 +510,6 @@ fn between(rng: &mut impl RngCore, lo: Millis, hi: Millis) -> Millis {
     } else {
         lo + rng.next_u64() % (hi - lo + 1)
     }
-}
-
-/// `base` plus a uniformly random 0 to 25% of it.
-fn jitter(rng: &mut impl RngCore, base: Millis) -> Millis {
-    base.saturating_add(between(rng, 0, base / 4))
 }
 
 impl MemberSync {

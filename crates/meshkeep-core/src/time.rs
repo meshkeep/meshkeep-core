@@ -2,6 +2,9 @@
 
 use core::cell::Cell;
 
+#[cfg(feature = "alloc")]
+use rand_core::RngCore;
+
 /// Monotonic milliseconds, always supplied by the caller.
 pub type Millis = u64;
 
@@ -22,6 +25,23 @@ impl Now {
     /// The wall clock as the state machines take it: 0 when unknown.
     pub fn wall(&self) -> u32 {
         self.unix.unwrap_or(0)
+    }
+}
+
+/// `base` plus a uniformly random 0 to 25% of it.
+#[cfg(feature = "alloc")]
+pub(crate) fn jitter(rng: &mut impl RngCore, base: Millis) -> Millis {
+    base.saturating_add(jitter_only(rng, base))
+}
+
+/// A uniformly random 0 to 25% of `base`. Draws nothing when that is 0.
+#[cfg(feature = "alloc")]
+pub(crate) fn jitter_only(rng: &mut impl RngCore, base: Millis) -> Millis {
+    let quarter = base / 4;
+    if quarter == 0 {
+        0
+    } else {
+        rng.next_u64() % (quarter + 1)
     }
 }
 
