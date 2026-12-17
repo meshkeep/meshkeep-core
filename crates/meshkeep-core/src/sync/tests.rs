@@ -762,8 +762,9 @@ fn older_history_only_when_asked() {
     let mut d = Depot::new(E1);
     d.fill(0, 100);
     let out = h.heard(&d.announce(0));
-    converse(&mut h, &d, out);
+    let all = converse(&mut h, &d, out);
     assert_eq!(h.ms.cursor(), 100);
+    assert_eq!(earlier(&all), vec![true], "catch-up skipped older entries");
     let out = h.input(SyncInput::FetchOlder { depot: D2 });
     assert!(out.is_empty());
     let out = h.input(SyncInput::FetchOlder { depot: D });
@@ -771,8 +772,64 @@ fn older_history_only_when_asked() {
     assert!(matches!(req.op, Op::List { since: 0, .. }));
     let all = converse(&mut h, &d, out);
     assert_eq!(delivered(&all).len(), 36, "indices 1 to 36");
+    assert_eq!(earlier(&all), vec![false], "listed back to the start");
     assert_eq!(h.ms.cursor(), 100);
     assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+fn earlier(out: &[SyncOutput]) -> Vec<bool> {
+    out.iter()
+        .filter_map(|o| match o {
+            SyncOutput::EarlierOnDepot { depot, earlier } if *depot == D => Some(*earlier),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_short_history_has_nothing_earlier() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 50);
+    let out = h.heard(&d.announce(0));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(h.ms.cursor(), 50);
+    assert!(earlier(&all).is_empty());
+}
+
+#[test]
+fn an_idle_announcement_persists_its_counter() {
+    let (mut h, mut d) = synced(20);
+    h.now += MIN;
+    let out = h.heard(&d.announce(0));
+    assert_eq!(d.requests_in(&out), 0);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+    assert_eq!(
+        h.record,
+        Some(h.ms.record()),
+        "the accepted counter is durable"
+    );
+}
+
+#[test]
+fn a_confirming_list_with_no_path_is_asked_again_at_the_next_announcement() {
+    // Default timers: the confirming list waits `FETCH_BACKOFF`.
+    let mut h = H::with(MemberSync::new(keys(), D, SyncTimers::default()));
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    h.heard(&d.announce(0));
+    // The path is lost before the confirming list goes.
+    h.paths = PathBook::new();
+    let out = h.advance(20 * S);
+    assert_eq!(d.requests_in(&out), 0, "no path, nothing sent");
+    // The next announcement brings a path: confirm now, not 10 min later.
+    let at = h.now;
+    h.heard(&d.announce(0));
+    let (out, when) = h.next_request(&d);
+    let (hdr, req, _) = d.request_in(&out).unwrap();
+    assert_eq!(hdr.epoch, E1);
+    assert!(matches!(req.op, Op::List { .. }));
+    assert!(when - at <= 10 * S, "after FETCH_BACKOFF: {}", when - at);
 }
 
 #[test]

@@ -269,6 +269,10 @@ pub enum SyncOutput {
     },
     /// Store this record durably, replacing the last.
     Persist { value: Vec<u8> },
+    /// Catch-up skipped older entries on the depot (`earlier`), or a fetch
+    /// of older history listed back to the start (`!earlier`). Sent on a
+    /// change only.
+    EarlierOnDepot { depot: DepotId, earlier: bool },
 }
 
 /// The machine's state as in the spec's table.
@@ -448,6 +452,8 @@ pub struct MemberSync {
     scan: bool,
     /// An area push failed in this fetch; use gets until nothing lacks.
     push_failed: bool,
+    /// Last told `EarlierOnDepot`. Not persisted.
+    earlier: bool,
     persisted: Vec<u8>,
     /// What was last heard from the depot, for the dashboard. RAM only.
     observed: Observed,
@@ -544,6 +550,7 @@ impl MemberSync {
             newest_wait: None,
             scan: false,
             push_failed: false,
+            earlier: false,
             persisted: Vec::new(),
             observed: Observed::default(),
             wall: None,
@@ -959,6 +966,10 @@ impl MemberSync {
             out,
         ) {
             self.confirm = Some(c);
+        } else {
+            // No path: never sent, so the next announcement from the epoch
+            // may ask again at once.
+            self.confirm_at = None;
         }
     }
 
@@ -1302,6 +1313,16 @@ impl MemberSync {
         self.persist(out);
     }
 
+    fn tell_earlier(&mut self, earlier: bool, out: &mut Vec<SyncOutput>) {
+        if self.earlier != earlier {
+            self.earlier = earlier;
+            out.push(SyncOutput::EarlierOnDepot {
+                depot: self.depot,
+                earlier,
+            });
+        }
+    }
+
     fn persist(&mut self, out: &mut Vec<SyncOutput>) {
         let value = self.record();
         if value != self.persisted {
@@ -1610,6 +1631,9 @@ impl MemberSync {
                     self.phase = Phase::Fetching;
                 } else {
                     self.phase = Phase::Idle;
+                    // The accepted counter is durable, as on every way
+                    // into Idle.
+                    self.persist(out);
                 }
             }
             Phase::Reconnecting { .. } => {
@@ -1881,12 +1905,16 @@ impl MemberSync {
         }
         let stopped = reached != Some(list.through);
         let mut more = list.more || stopped;
+        if self.older_stop.is_none() && self.catchup_floor.is_some_and(|f| f > 0) {
+            self.tell_earlier(true, out);
+        }
         if let Some(r) = reached {
             if let Some(stop) = self.older_stop {
                 self.list_pos = r.max(self.list_pos);
                 if r >= stop && !stopped {
                     more = false;
                     self.older_stop = None;
+                    self.tell_earlier(false, out);
                 }
             } else {
                 self.cursor = self.cursor.max(r);
