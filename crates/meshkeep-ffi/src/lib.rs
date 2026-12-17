@@ -27,7 +27,7 @@ use meshkeep_core::Now;
 use meshkeep_core::proto::{self as sp, Server, Transport};
 
 use node::Node;
-use rt::{Hooks, PlatformRng, Racy};
+use rt::{Hooks, PlatformRng, Racy, Slot};
 
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
@@ -385,7 +385,7 @@ pub struct mk_core {
     server_inflight: bool,
 }
 
-static CORE: Racy<Option<mk_core>> = Racy::new(None);
+static CORE: Racy<Slot<mk_core>> = Racy::new(Slot::empty());
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Held for the length of one entry point. A platform callback that calls
@@ -421,7 +421,7 @@ fn with_core<T>(
     // SAFETY: single-threaded contract, and `Entered` stops re-entry; the
     // pointer must be the one `mk_init` returned, the address of the static.
     let slot = unsafe { &mut *CORE.get() };
-    match slot {
+    match slot.get_mut() {
         Some(core) if core::ptr::eq(core, c) => f(core),
         _ => Err(MK_ERR_ARG),
     }
@@ -561,7 +561,7 @@ pub unsafe extern "C" fn mk_init(
     };
     // Drop any earlier node under the old hooks, then install the new ones.
     // SAFETY: single-threaded contract, `Entered` held.
-    unsafe { *CORE.get() = None };
+    unsafe { (*CORE.get()).clear() };
     rt::set_hooks(
         Hooks {
             ctx: ctx.unwrap_or(core::ptr::null_mut()),
@@ -585,7 +585,7 @@ pub unsafe extern "C" fn mk_init(
         && let Err(e) = node.open_log(device, copies)
     {
         // SAFETY: single-threaded contract, `Entered` held.
-        unsafe { *CORE.get() = None };
+        unsafe { (*CORE.get()).clear() };
         return e;
     }
     let server = Server::new(sp::Config {

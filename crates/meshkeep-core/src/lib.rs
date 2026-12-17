@@ -34,6 +34,7 @@ pub mod raw;
 pub mod record;
 #[cfg(feature = "seal")]
 pub mod seal;
+pub mod sort;
 #[cfg(feature = "alloc")]
 pub mod sync;
 pub mod time;

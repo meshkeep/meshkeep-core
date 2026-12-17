@@ -722,7 +722,7 @@ impl<R: RngCore> Node<R> {
     /// Depot channels in slot order.
     fn by_slot(&self) -> Vec<&Chan> {
         let mut v: Vec<&Chan> = self.chans.iter().collect();
-        v.sort_by_key(|c| c.depot.slot());
+        meshkeep_core::sort::insertion_by_key(&mut v, |c| c.depot.slot());
         v
     }
 

@@ -8,6 +8,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::fmt::Write;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rand_core::{CryptoRng, Error as RandError, RngCore};
@@ -54,6 +55,44 @@ impl<T> Racy<T> {
     }
     pub fn get(&self) -> *mut T {
         self.0.get()
+    }
+}
+
+/// Room for one value. Unlike `Option<T>`, empty is all zero bytes, so a
+/// static `Slot` is zero-filled at boot instead of copied from flash.
+pub struct Slot<T> {
+    live: bool,
+    v: MaybeUninit<T>,
+}
+
+impl<T> Slot<T> {
+    pub const fn empty() -> Self {
+        Self {
+            live: false,
+            v: MaybeUninit::zeroed(),
+        }
+    }
+
+    /// Drops the value, if any.
+    pub fn clear(&mut self) {
+        if self.live {
+            self.live = false;
+            // SAFETY: `live` was set, so `v` holds a value, dropped once.
+            unsafe { self.v.assume_init_drop() };
+        }
+    }
+
+    /// Drops any value, then stores `v`.
+    pub fn insert(&mut self, v: T) -> &mut T {
+        self.clear();
+        let r = self.v.write(v);
+        self.live = true;
+        r
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        // SAFETY: `live` is set only while `v` holds a value.
+        self.live.then(|| unsafe { self.v.assume_init_mut() })
     }
 }
 

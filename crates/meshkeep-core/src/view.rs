@@ -309,7 +309,8 @@ impl ChannelView {
                 all.push((k.unwrap_or(seen), stream, i, item));
             }
         }
-        all.sort_by_key(|a| (a.0, a.1, a.2));
+        // Unique: one entry per stream, `i` unique within it.
+        crate::sort::heap_by_key(&mut all, |a| (a.0, a.1, a.2));
         let mut out = Vec::with_capacity(all.len() + 1);
         if self.earlier_on_depot || self.trimmed {
             out.push(ViewItem::EarlierOnDepot);

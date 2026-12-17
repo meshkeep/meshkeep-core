@@ -225,7 +225,7 @@ impl Announcer {
             .map(|(i, _)| i)
             .collect();
         if !ripe.is_empty() {
-            ripe.sort_by_key(|&i| self.queue[i].seq);
+            crate::sort::insertion_by_key(&mut ripe, |&i| self.queue[i].seq);
             ripe.truncate(MAX_PREFIXES);
             let mut taken = Vec::new();
             let mut keep = Vec::new();
@@ -237,7 +237,7 @@ impl Announcer {
                 }
             }
             self.queue = keep;
-            taken.sort_by_key(|q| q.seq);
+            crate::sort::insertion_by_key(&mut taken, |q| q.seq);
             let mut prefixes = heapless::Vec::new();
             let mut areas = Vec::new();
             for q in &taken {
