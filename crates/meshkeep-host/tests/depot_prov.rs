@@ -10,11 +10,13 @@ use std::task::{Context, Poll};
 
 use meshkeep_companion::Clock;
 use meshkeep_core::depot::DepotChannelRecord;
-use meshkeep_core::proto::client::{Build, REPLY_TIMEOUT_MS};
+use meshkeep_core::proto::client::{
+    Build, REPLY_TIMEOUT_MS, RESET_RECONNECT_INTERVAL_MS, RESET_RECONNECT_TRIES,
+};
 use meshkeep_core::proto::{Backend, ChannelRead, Config, DepotInfo, HelloInfo, Server, Transport};
 use meshkeep_core::{ChannelSecret, DepotId, Invite, Now, channel_hash, depot::depot_record};
 use meshkeep_host::depot_cmd::CmdError;
-use meshkeep_host::depot_prov::{Password, Session, cmd_depot_prov, is_prov_command};
+use meshkeep_host::depot_prov::{Password, Session, cmd_depot_prov, is_prov_command, reset};
 use rand_core::{CryptoRng, RngCore};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -211,6 +213,18 @@ struct State {
     log: Vec<Vec<u8>>,
     /// The depot reboots as soon as it has answered a wipe.
     reboot_on_wipe: bool,
+    /// Frames the depot ignores from now on: it is erasing.
+    silent: u32,
+    /// What `silent` becomes after a wipe.
+    silent_after_wipe: u32,
+    /// The wipe's answer comes only once the silence ends (the erase-first fallback).
+    late_ok: bool,
+    late: Option<Vec<u8>>,
+    /// A depot whose store or core failed: `HELLO` and every other Meshkeep op are
+    /// `UNKNOWN_OP`, `DEPOT_RESET` is answered `stopped_reset_status` (and, if `OK`, the depot
+    /// starts normally at its reboot).
+    stopped: bool,
+    stopped_reset_status: u8,
 }
 
 #[derive(Clone)]
@@ -235,6 +249,12 @@ impl Pipe {
             script: VecDeque::new(),
             log: Vec::new(),
             reboot_on_wipe: true,
+            silent: 0,
+            silent_after_wipe: 0,
+            late_ok: false,
+            late: None,
+            stopped: false,
+            stopped_reset_status: 0,
         })))
     }
 
@@ -278,6 +298,31 @@ impl State {
 
     fn handle(&mut self, payload: &[u8]) {
         self.log.push(payload.to_vec());
+        if self.silent > 0 {
+            self.silent -= 1;
+            if self.silent == 0 {
+                // Erased: the late answer goes out, then the depot reboots.
+                if let Some(f) = self.late.take() {
+                    self.emit(&f);
+                }
+                self.server = started();
+            }
+            return;
+        }
+        if self.stopped && payload[0] == 0xD0 && payload.len() >= 3 {
+            let (op, tag) = (payload[1], payload[2]);
+            let mut status = 5; // UNKNOWN_OP
+            if op == 0x0B && &payload[3..] == b"WIPE" {
+                status = self.stopped_reset_status;
+                if status == 0 {
+                    self.node.held.clear();
+                    self.stopped = false;
+                    self.server = started();
+                }
+            }
+            self.emit(&[0x50, op, tag, status]);
+            return;
+        }
         self.mono += 1000;
         let now = Now::new(self.mono, None);
         let rx = self.server.rx(
@@ -314,13 +359,18 @@ impl State {
             self.server.persist_done(now, true);
         }
         while let Some(r) = self.server.poll() {
+            let mut frame = r.frame;
             if r.wipe {
                 self.node.held.clear();
-                if self.reboot_on_wipe {
+                self.silent = self.silent_after_wipe;
+                if self.late_ok && self.silent > 0 {
+                    self.late = Some(frame);
+                    continue;
+                }
+                if self.reboot_on_wipe && self.silent == 0 {
                     self.server = started();
                 }
             }
-            let mut frame = r.frame;
             match self.script.pop_front().unwrap_or(Fault::Pass) {
                 Fault::Pass => self.emit(&frame),
                 Fault::Drop => {}
@@ -385,6 +435,16 @@ type Sess = Session<Pipe, TickClock>;
 
 async fn connect(pipe: &Pipe, clock: &TickClock) -> Sess {
     Session::connect(pipe.clone(), clock.clone()).await.unwrap()
+}
+
+/// `mkhost depot reset` on the pipe, reopening the same pipe after a reboot.
+async fn reset_on(pipe: &Pipe, clock: &TickClock) -> Result<Vec<String>, CmdError> {
+    let again = pipe.clone();
+    reset(pipe.clone(), clock.clone(), move || {
+        let p = again.clone();
+        async move { Ok(p) }
+    })
+    .await
 }
 
 fn pw() -> Password {
@@ -562,7 +622,11 @@ async fn claim_add_list_readd_remove_settings_reset() {
         assert!(pipe.configure_frames() > configure_before);
 
         // Reset: no password, the depot is blank again and claimable.
-        assert_eq!(s.reset().await.unwrap(), ["depot wiped, rebooting"]);
+        drop(s);
+        assert_eq!(
+            reset_on(&pipe, &clock).await.unwrap(),
+            ["depot wiped, rebooting"]
+        );
         assert_eq!(pipe.held(), []);
         let mut s = connect(&pipe, &clock).await;
         assert!(s.info().await.unwrap()[0].starts_with("password not set, channels 0/9"));
@@ -946,14 +1010,168 @@ fn argument_errors_come_before_the_port_is_opened() {
     assert!(usage(&["settings", "--port", "/dev/null", "--espnow", "maybe"]).contains("on or off"));
 }
 
+/// A claimed depot holding one channel, and the session closed.
+async fn claimed_with_a_channel(pipe: &Pipe, clock: &TickClock) {
+    let mut s = connect(pipe, clock).await;
+    s.claim(&pw()).await.unwrap();
+    let mut rng = Xorshift(SEED);
+    s.add(
+        &pw(),
+        &invite([9; 16], 1, &[]).to_text(),
+        &[],
+        false,
+        &mut rng,
+    )
+    .await
+    .unwrap();
+    s.end().await.unwrap();
+    assert_eq!(pipe.held().len(), 1);
+}
+
+async fn blank(pipe: &Pipe, clock: &TickClock) -> String {
+    let mut s = connect(pipe, clock).await;
+    let l = s.info().await.unwrap()[0].clone();
+    s.end().await.unwrap();
+    l
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn a_lost_reset_answer_still_reports_the_wipe() {
+async fn a_lost_reset_answer_then_no_session_is_confirmed_after_reconnecting() {
     let pipe = Pipe::new(Kind::Companion);
     let clock = TickClock::default();
-    let mut s = connect(&pipe, &clock).await;
-    s.claim(&pw()).await.unwrap();
-    // The OK is lost; the resend meets a depot that is wiping and answers LOCKED.
-    pipe.0.lock().unwrap().reboot_on_wipe = false;
-    pipe.script(&[Fault::Drop]);
-    assert_eq!(s.reset().await.unwrap(), ["depot wiped, rebooting"]);
+    claimed_with_a_channel(&pipe, &clock).await;
+    // The OK is lost; the depot has rebooted, so the resend gets NO_SESSION.
+    pipe.script(&[Fault::Pass, Fault::Drop]); // HELLO answered, the OK lost
+    assert_eq!(
+        reset_on(&pipe, &clock).await.unwrap(),
+        ["depot wiped and back"]
+    );
+    assert!(
+        blank(&pipe, &clock)
+            .await
+            .starts_with("password not set, channels 0/9")
+    );
+    assert!(
+        clock
+            .asked
+            .lock()
+            .unwrap()
+            .contains(&RESET_RECONNECT_INTERVAL_MS)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_reset_answer_then_silence_while_erasing_is_confirmed() {
+    let pipe = Pipe::new(Kind::Repeater);
+    let clock = TickClock::default();
+    claimed_with_a_channel(&pipe, &clock).await;
+    // The OK is lost, then the depot ignores everything while it erases: the three resends
+    // and the first reconnect's handshake.
+    pipe.script(&[Fault::Pass, Fault::Drop]); // HELLO answered, the OK lost
+    pipe.0.lock().unwrap().silent_after_wipe = 7;
+    assert_eq!(
+        reset_on(&pipe, &clock).await.unwrap(),
+        ["depot wiped and back"]
+    );
+    assert_eq!(pipe.held(), []);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_erase_first_reset_whose_ok_comes_too_late_is_confirmed() {
+    let pipe = Pipe::new(Kind::Repeater);
+    let clock = TickClock::default();
+    claimed_with_a_channel(&pipe, &clock).await;
+    {
+        let mut st = pipe.0.lock().unwrap();
+        st.silent_after_wipe = 5;
+        st.late_ok = true;
+    }
+    assert_eq!(
+        reset_on(&pipe, &clock).await.unwrap(),
+        ["depot wiped and back"]
+    );
+    assert!(
+        blank(&pipe, &clock)
+            .await
+            .starts_with("password not set, channels 0/9")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_depot_that_never_comes_back_is_reported_after_the_tries() {
+    let pipe = Pipe::new(Kind::Repeater);
+    let clock = TickClock::default();
+    claimed_with_a_channel(&pipe, &clock).await;
+    pipe.0.lock().unwrap().silent_after_wipe = u32::MAX;
+    pipe.script(&[Fault::Pass, Fault::Drop]); // HELLO answered, the OK lost
+    let e = reset_on(&pipe, &clock).await.unwrap_err().to_string();
+    assert!(e.contains("not confirmed"), "{e}");
+    let waits = clock
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&m| m == RESET_RECONNECT_INTERVAL_MS)
+        .count();
+    assert_eq!(waits, usize::from(RESET_RECONNECT_TRIES));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_depot_takes_a_reset_without_a_session() {
+    let pipe = Pipe::new(Kind::Repeater);
+    let clock = TickClock::default();
+    claimed_with_a_channel(&pipe, &clock).await;
+    pipe.0.lock().unwrap().stopped = true;
+    // Every other command stops at HELLO.
+    let e = Session::connect(pipe.clone(), clock.clone())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("UNKNOWN_OP"), "{e}");
+    assert_eq!(
+        reset_on(&pipe, &clock).await.unwrap(),
+        ["stopped depot wiped, rebooting"]
+    );
+    // DEPOT_RESET went straight after HELLO, with no other Meshkeep op.
+    let ops: Vec<u8> = pipe
+        .0
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .rev()
+        .take(2)
+        .map(|p| p[1])
+        .collect();
+    assert_eq!(ops, [0x0B, 0x01]);
+    assert!(
+        blank(&pipe, &clock)
+            .await
+            .starts_with("password not set, channels 0/9")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reset_that_could_not_wipe_is_an_error() {
+    let pipe = Pipe::new(Kind::Repeater);
+    let clock = TickClock::default();
+    {
+        let mut st = pipe.0.lock().unwrap();
+        st.stopped = true;
+        st.stopped_reset_status = 0x87; // MK_ERR_STORAGE
+    }
+    let e = reset_on(&pipe, &clock).await.unwrap_err().to_string();
+    assert!(e.contains("DEPOT_RESET refused"), "{e}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_companion_build_answering_unknown_op_is_not_a_stopped_depot() {
+    let pipe = Pipe::new(Kind::Companion);
+    pipe.0.lock().unwrap().stopped = true;
+    let e = reset_on(&pipe, &TickClock::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("HELLO refused"), "{e}");
 }

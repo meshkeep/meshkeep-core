@@ -11,12 +11,14 @@ use std::io::{self, IsTerminal, Write as _};
 use meshkeep_companion::Clock;
 use meshkeep_core::depot::{DepotChannelRecord, depot_record};
 use meshkeep_core::proto::client::{
-    Build, ChannelReply, Client, Deframer, DepotInfoReply, Exchange, Failure, HelloReply, Mode,
-    REPLY_TIMEOUT_MS, Response, STATUS_ERR_FULL, STATUS_ERR_INPUT, Step, app_start_frame,
-    device_query_frame, op_name, serial_frame, status_name,
+    Build, ChannelReply, Client, Deframer, DepotInfoReply, Exchange, Failure, HelloOutcome,
+    HelloReply, Mode, REPLY_TIMEOUT_MS, RESET_RECONNECT_INTERVAL_MS, RESET_RECONNECT_TRIES,
+    ResetOutcome, Response, STATUS_ERR_FULL, STATUS_ERR_INPUT, Step, app_start_frame,
+    device_query_frame, op_name, reset_confirmed, serial_frame, status_name,
 };
 use meshkeep_core::proto::{
-    CMD_DEVICE_QUERY, DENIED, F_MAX, LOCKED, NOT_ALLOWED, OK, PASSWORD_MAX, PASSWORD_MIN,
+    CMD_DEVICE_QUERY, DENIED, F_MAX, LOCKED, NOT_ALLOWED, OK, OP_DEPOT_RESET, OP_HELLO,
+    PASSWORD_MAX, PASSWORD_MIN,
 };
 use meshkeep_core::{DepotId, Invite, channel_hash};
 use rand_core::RngCore;
@@ -141,6 +143,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Port<S, C> {
                     return Err(err(format!("{}: transfer kept failing", op_name(ex.op()))));
                 }
                 Step::Wait => step = self.wait(&mut ex).await?,
+            }
+        }
+    }
+
+    /// Runs one exchange; `None` if no reply came after the resends or the link failed.
+    async fn run_or_silence(&mut self, mut ex: Exchange) -> Option<Response> {
+        let mut step = ex.start();
+        loop {
+            match step {
+                Step::Send(f) => {
+                    let f = Zeroizing::new(f);
+                    self.write_payload(&f).await.ok()?;
+                    step = self.wait(&mut ex).await.ok()?;
+                }
+                Step::Done(r) => return Some(r),
+                Step::Failed(_) => return None,
+                Step::Wait => step = self.wait(&mut ex).await.ok()?,
             }
         }
     }
@@ -547,18 +566,80 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Session<S, C> {
             i.espnow_channel
         )])
     }
+}
 
-    /// Wipes every channel, the password and the store. USB only; the depot reboots, so there is
-    /// no closing `HELLO`.
-    pub async fn reset(&mut self) -> Result<Vec<String>, CmdError> {
-        let r = self.port.run(self.client.depot_reset()).await?;
-        // A resend after a lost OK meets a depot that is already wiping: it answers LOCKED to
-        // everything until it reboots.
-        if r.status != OK && r.status != LOCKED {
-            return Err(refused(r.op, r.status));
-        }
-        Ok(vec!["depot wiped, rebooting".into()])
+/// The stock handshake and `HELLO`, for a reset: a depot, or a depot that failed to start.
+async fn reset_hello<S, C>(port: &mut Port<S, C>, client: &mut Client) -> Result<bool, CmdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Clock,
+{
+    let build = port.handshake().await?;
+    let r = port.run(client.hello(EVENT_VERSION)).await?;
+    match HelloOutcome::from_reply(build, &r) {
+        HelloOutcome::Depot(_) => Ok(false),
+        HelloOutcome::StoppedDepot => Ok(true),
+        HelloOutcome::NoDepotRole => Err(err("this radio has no depot role")),
+        HelloOutcome::Refused(s) => Err(refused(OP_HELLO, s)),
+        HelloOutcome::Unreadable => Err(parse_err(OP_HELLO)),
     }
+}
+
+/// `DEPOT_RESET`: wipes every channel, the password and the store (wire format section 8). USB
+/// only; no password. A depot that failed to start answers `HELLO` with `UNKNOWN_OP` and is
+/// sent the reset without a session. After `OK` the depot erases and reboots. No reply,
+/// `NO_SESSION` or a dropped link means the reset may be under way: the port is closed, and
+/// `reopen` is tried for about 90 s until `DEPOT_INFO` shows a blank depot.
+pub async fn reset<S, C, F, Fut>(io: S, clock: C, mut reopen: F) -> Result<Vec<String>, CmdError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    C: Clock,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<S>>,
+{
+    let mut port = Port::new(io, clock.clone());
+    let mut client = Client::new(F_MAX, 1);
+    let stopped = reset_hello(&mut port, &mut client).await?;
+    let reply = port.run_or_silence(client.depot_reset()).await;
+    match ResetOutcome::from_reply(reply.as_ref()) {
+        ResetOutcome::Wiped => {
+            return Ok(vec![if stopped {
+                "stopped depot wiped, rebooting".into()
+            } else {
+                "depot wiped, rebooting".into()
+            }]);
+        }
+        ResetOutcome::Refused(st) => return Err(refused(OP_DEPOT_RESET, st)),
+        ResetOutcome::InProgress => {}
+    }
+    drop(port);
+    for _ in 0..RESET_RECONNECT_TRIES {
+        clock.sleep_ms(RESET_RECONNECT_INTERVAL_MS).await;
+        let Ok(io) = reopen().await else { continue };
+        let mut port = Port::new(io, clock.clone());
+        let mut client = Client::new(F_MAX, 1);
+        // Still erasing or rebooting: try again.
+        let Ok(stopped) = reset_hello(&mut port, &mut client).await else {
+            continue;
+        };
+        if stopped {
+            return Err(err(
+                "depot reset, but it still does not start: check its store",
+            ));
+        }
+        let r = ok(port.run(client.depot_info()).await?)?;
+        let info = DepotInfoReply::parse(&r.body).ok_or_else(|| parse_err(r.op))?;
+        ok(port.run(client.hello(EVENT_VERSION)).await?)?;
+        if !reset_confirmed(&info) {
+            return Err(err(
+                "the depot came back with a password or channels: reset not done",
+            ));
+        }
+        return Ok(vec!["depot wiped and back".into()]);
+    }
+    Err(err(
+        "no answer from the depot within 90 s: reset not confirmed",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -814,6 +895,18 @@ pub async fn cmd_depot_prov(args: &[String]) -> Result<(), CmdError> {
     };
 
     let clock = crate::clock::MonotonicClock::new();
+    if sub == "reset" {
+        let path = port.clone();
+        let lines = reset(open_serial(&port)?, clock, move || {
+            let path = path.clone();
+            async move { open_serial(&path).map_err(|e| io::Error::other(e.to_string())) }
+        })
+        .await?;
+        for line in lines {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     let mut s = Session::connect(open_serial(&port)?, clock).await?;
     let pw = || password.as_ref().expect("password read for this command");
     let result = match sub.as_str() {
@@ -833,15 +926,10 @@ pub async fn cmd_depot_prov(args: &[String]) -> Result<(), CmdError> {
             .await
         }
         "remove" => s.remove(pw(), depot_id.unwrap_or_default()).await,
-        "settings" => s.settings(pw(), espnow, channel).await,
-        _ => s.reset().await,
+        _ => s.settings(pw(), espnow, channel).await,
     };
-    // Every visit ends with HELLO, which drops the unlock; a wipe reboots the depot instead.
-    let ended = if sub == "reset" && result.is_ok() {
-        Ok(())
-    } else {
-        s.end().await
-    };
+    // Every visit ends with HELLO, which drops the unlock.
+    let ended = s.end().await;
     for line in result? {
         println!("{line}");
     }
