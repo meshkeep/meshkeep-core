@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 
 use super::{Decoder, Encoder, Oti, Symbol};
 use crate::error::Error;
@@ -305,7 +306,9 @@ impl LongAssembler {
                         self.id.sequence,
                         &object,
                     );
-                    if expected == self.id.digest && object.len() == usize::from(self.f) {
+                    if bool::from(expected.ct_eq(&self.id.digest))
+                        && object.len() == usize::from(self.f)
+                    {
                         return Ok(Some(object));
                     }
                     mismatched = true;

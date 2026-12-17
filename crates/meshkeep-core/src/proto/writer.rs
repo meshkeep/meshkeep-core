@@ -159,6 +159,9 @@ impl Writer {
     /// Drops every write not yet offered (the host is wiping them all).
     pub fn clear(&mut self) {
         self.queue.clear();
+        // A write the host still holds is forgotten: its answer must not
+        // bring the pre-wipe record back.
+        self.inflight = None;
         self.retry_at = None;
         self.retry_due = false;
     }

@@ -10,9 +10,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// each round, so a round costs two SHA-256 compressions.
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     // HMAC takes a key of any length.
-    let Ok(keyed) = HmacSha256::new_from_slice(password) else {
-        return;
-    };
+    let keyed = HmacSha256::new_from_slice(password).expect("HMAC takes a key of any length");
     for (i, block) in out.chunks_mut(32).enumerate() {
         let mut mac = keyed.clone();
         mac.update(salt);

@@ -736,6 +736,24 @@ fn a_reset_answers_held_replies_locked() {
     assert!(got.contains(&(3, vec![0x50, OP_DEPOT_RESET, 7, OK], true)));
 }
 
+/// A password record still in flight when DEPOT_RESET wipes is forgotten:
+/// a failed answer afterwards must not offer the pre-wipe record again.
+#[test]
+fn a_write_in_flight_is_not_offered_again_after_a_reset() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.claim(1, t);
+    h.hello(0, 2, Transport::Ble, 173);
+    h.rx(0, 2, Transport::Ble, &chunks(OP_UNLOCK, 5, WRONG, 173)[0]);
+    let (k, _) = h.s.poll_output().expect("the guess count is in flight");
+    assert_eq!(k.class, CLASS_PASSWORD);
+    h.rx(0, 3, t, &hello(1, 173));
+    h.rx(0, 3, t, &cmd(OP_DEPOT_RESET, 7, WIPE));
+    h.s.persist_done(at(0), false);
+    h.s.tick(at(3_600_000));
+    assert!(h.s.poll_output().is_none());
+}
+
 #[test]
 fn hello_reports_the_build_version() {
     assert_eq!(parse_version("v0.3.0-2-g1234abcd"), [0, 3, 0]);
