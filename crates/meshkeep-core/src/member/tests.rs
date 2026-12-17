@@ -786,28 +786,22 @@ fn a_packet_a_depot_delivered_is_a_depot_message_with_no_meta() {
 }
 
 #[test]
-fn depot_observation_follows_announces_on_the_member() {
+fn depot_observation_on_the_member() {
     let mut h = H::new(&[D1]);
     assert_eq!(h.m.depot_observation(D2), None, "not pinned");
-    assert_eq!(h.m.depot_observation(D1).unwrap().epoch, None);
-    h.rx(&announce(D1, 1));
-    let now = h.now();
     let o = h.m.depot_observation(D1).unwrap();
-    assert_eq!(o.last_announce_unix, now.unix);
-    assert_eq!(o.last_announce_mono_ms, Some(now.mono));
-    assert_eq!(o.epoch, Some(E1));
-    assert!(o.heard_zero_hop);
-    assert!(!o.path_known, "an announce alone confirms no path");
-    assert_eq!(o.last_reply_unix, None);
-
+    assert_eq!(o.epoch, None);
+    assert_eq!(o.last_announce_mono_ms, None);
+    // An announce from an epoch not yet confirmed records nothing.
+    h.rx(&announce(D1, 1));
+    assert_eq!(h.m.depot_observation(D1).unwrap().epoch, None);
     let mut forged = announce(D1, 2);
     let n = forged.payload.len();
     forged.payload[n - 1] ^= 0xff;
-    h.mono += 5_000;
-    let now2 = h.now();
-    assert!(h.m.on_rx(now2, &forged.encode().unwrap(), &mut h.rng));
+    let now = h.now();
+    assert!(h.m.on_rx(now, &forged.encode().unwrap(), &mut h.rng));
     assert_eq!(
         h.m.depot_observation(D1).unwrap().last_announce_mono_ms,
-        Some(now.mono)
+        None
     );
 }

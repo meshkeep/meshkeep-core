@@ -18,12 +18,15 @@ pub struct DepotObservation {
     pub last_announce_mono_ms: Option<Millis>,
     /// Store epoch the last valid announce carried.
     pub epoch: Option<StoreEpoch>,
-    /// Age of the oldest packet the last announce said the depot holds, in
-    /// seconds, in 10 minute steps.
+    /// Age of the oldest packet the depot held as of the last announce, in
+    /// seconds, in 10 minute steps of the depot's own running time (time it
+    /// was powered off is not counted). Not current: it is as old as the
+    /// announce.
     pub oldest_held_s: Option<u32>,
     /// The last announce arrived with no hops.
     pub heard_zero_hop: bool,
-    /// A path to the depot is confirmed by a reply.
+    /// A path to the depot is confirmed by a reply. It has no age of its
+    /// own: `last_reply_*` is how old the confirmation can be.
     pub path_known: bool,
     /// When the last valid status or list reply arrived, Unix seconds.
     pub last_reply_unix: Option<u32>,

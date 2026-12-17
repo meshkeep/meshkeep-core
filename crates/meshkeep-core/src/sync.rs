@@ -1375,8 +1375,6 @@ impl MemberSync {
             // Replaced earlier: never go back.
             return;
         }
-        self.observed
-            .announce(now, self.wall, epoch, ann.oldest_age, ann.via.hops() == 0);
         // A replay cannot lower it: keep the largest per epoch.
         self.newest = match self.newest {
             Some((e, n)) if e == epoch => Some((e, n.max(ann.newest_index))),
@@ -1395,6 +1393,9 @@ impl MemberSync {
             return;
         }
         self.seen = Some(counter);
+        // Only an accepted announce: confirmed epoch, counter above the last.
+        self.observed
+            .announce(now, self.wall, epoch, ann.oldest_age, ann.via.hops() == 0);
         self.quiet_from = Some(now);
         out.push(SyncOutput::Announcement {
             depot: self.depot,
