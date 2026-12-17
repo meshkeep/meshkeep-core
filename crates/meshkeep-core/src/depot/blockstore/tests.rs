@@ -1716,3 +1716,37 @@ fn index_u32_max_is_held_listed_and_then_exhausted() {
     assert_eq!(put(&mut s, A, 2), Err(StoreError::IndexExhausted));
     assert_eq!(s.held(A), 1);
 }
+
+/// After an open's sync fails, its header may still land and supersede the
+/// head, so no later write may go in the old head.
+fn failed_open_then_append(provision: impl Fn(&mut Bs) -> Result<(), StoreError>) {
+    let mut s = nor();
+    s.set_max_channels(2);
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    s.add_channel(B, StoreEpoch(2)).unwrap();
+    put(&mut s, A, 1).unwrap();
+    put(&mut s, B, 2).unwrap();
+    assert!(provision(&mut s).is_err());
+    assert_eq!(put(&mut s, A, 3), Ok(2));
+    let (mut s, r) = reopen(s, 5);
+    assert_eq!(r, Recovery::Intact);
+    assert_eq!(s.contains(A, &h(3)), Ok(true));
+    assert_eq!(s.newest_index(A), 2);
+}
+
+#[test]
+fn a_failed_open_on_reset_epoch_keeps_later_appends() {
+    failed_open_then_append(|s| {
+        s.device_mut().fail_syncs = 1;
+        s.reset_epoch(B, StoreEpoch(3))
+    });
+}
+
+#[test]
+fn a_failed_open_on_add_channel_keeps_later_appends() {
+    failed_open_then_append(|s| {
+        s.remove_channel(B)?;
+        s.device_mut().fail_syncs = 1;
+        s.add_channel(2, StoreEpoch(3))
+    });
+}

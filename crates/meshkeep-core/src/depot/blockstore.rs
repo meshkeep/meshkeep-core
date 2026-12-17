@@ -826,6 +826,10 @@ pub struct BlockStore<S: Storage, R: RngCore> {
     /// is a resume checkpoint.
     resume: Option<u32>,
     pred: Pred,
+    /// An open's sync failed: its header may still reach the medium and
+    /// supersede the head, so nothing more goes in the head until an open
+    /// succeeds.
+    open_due: bool,
 }
 
 enum Found {
@@ -860,6 +864,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             last_now_s: 0,
             resume: None,
             pred: Pred::Marked,
+            open_due: false,
         };
         let r = s.run_recovery(true)?;
         Ok((s, r))
@@ -1159,6 +1164,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         }
         self.resume = Some(hscan.end);
         self.pred = pred;
+        self.open_due = false;
         Ok(())
     }
 
@@ -1221,6 +1227,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
         self.chans.clear();
         self.resume = None;
         self.pred = Pred::Marked;
+        self.open_due = false;
         if start {
             self.time_ceiling = floor;
             self.restart = floor.saturating_add(START_SKIP_S);
@@ -1427,8 +1434,12 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             // The header may still become durable, so the block stays free
             // and the next try at this sequence picks it again: one sequence
             // is never written to two blocks.
-            Err(Wf::Sync) => return Err(StoreError::Write),
+            Err(Wf::Sync) => {
+                self.open_due = true;
+                return Err(StoreError::Write);
+            }
         }
+        self.open_due = false;
         let lay = self.lay;
         self.segs.push_back(Seg {
             block,
@@ -1517,7 +1528,7 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
             let mut at = self.head().used;
             let mut gap = 0;
             let mut resumed = false;
-            let mut fresh = self.head().retired;
+            let mut fresh = self.head().retired || self.open_due;
             if let (Some(e), Wr::Checkpoint { .. }, false) = (self.resume, w, fresh) {
                 let len = lay.pad(checkpoint_bytes(self.chans.len() as u32));
                 match self.resume_offset(e, len) {
