@@ -630,8 +630,6 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
     ) -> Result<Self> {
         let invite = dir.load_invite()?;
         let mut comp = open_companion(transport, clock.clone(), Some(COMMAND_TIMEOUT_MS));
-        // A killed mkhost may have left an answer behind: drain it first.
-        comp.resync(500).await?;
         let me = comp.self_info(APP_NAME).await?;
         let mut own = [0u8; 4];
         own.copy_from_slice(&me.public_key[..4]);
@@ -1148,6 +1146,15 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
     Ok(())
 }
 
+/// A killed mkhost may have left an answer behind on the serial line: drain it
+/// before the first command. Kept out of `Client::start` so that stays usable
+/// on a simulated link.
+async fn drain_serial<T: Transport, C: Clock>(t: T, clock: C) -> Result<T> {
+    let mut comp = open_companion(t, clock, Some(COMMAND_TIMEOUT_MS));
+    comp.resync(500).await?;
+    Ok(comp.into_transport())
+}
+
 /// `mkhost client ...`: the member CLI. `args` follow the word `client`.
 pub async fn cmd_client(args: &[String]) -> Result<()> {
     let (dir, link, cmd) = parse(args.to_vec()).map_err(Error::Msg)?;
@@ -1156,7 +1163,10 @@ pub async fn cmd_client(args: &[String]) -> Result<()> {
         (Cmd::History, _) => history(&dir)?.iter().for_each(|l| println!("{l}")),
         (_, None) => return Err(Error::Msg("give --tcp HOST:PORT or --port PATH".into())),
         (_, Some(Link::Tcp(addr))) => run(meshkeep_companion::tcp(&addr).await?, dir, cmd).await?,
-        (_, Some(Link::Serial(path))) => run(meshkeep_companion::serial(&path)?, dir, cmd).await?,
+        (_, Some(Link::Serial(path))) => {
+            let t = drain_serial(meshkeep_companion::serial(&path)?, MonotonicClock::new()).await?;
+            run(t, dir, cmd).await?
+        }
     }
     Ok(())
 }

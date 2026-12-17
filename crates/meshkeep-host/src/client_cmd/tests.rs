@@ -757,6 +757,16 @@ async fn a_stale_answer_on_the_line_does_not_poison_the_start() {
         .incoming
         .push_back(vec![codes::resp::OK]);
     let time = FakeTime::new(WALL0);
+    let clock = FakeClock::new();
+    radio.0.lock().unwrap().quiet = true;
+    let (drained, ()) = tokio::join!(drain_serial(radio.clone(), clock.clone()), async {
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            clock.advance(500);
+        }
+    });
+    radio.0.lock().unwrap().quiet = false;
+    let radio = drained.expect("drains");
     start_result(&dir, &radio, &time).await.expect("starts");
     assert_eq!(radio.commands(codes::cmd::APP_START), 1);
 }
