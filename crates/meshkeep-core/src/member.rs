@@ -421,6 +421,8 @@ pub struct Member {
     /// Nothing is handed to the radio before this: `TURNAROUND` after the
     /// last packet heard.
     quiet_until: Millis,
+    /// The latest monotonic time any call reported.
+    seen: Millis,
     /// The machine whose request was last handed to the radio. While its
     /// reply is due, no other request goes.
     gate: Option<Group>,
@@ -516,6 +518,7 @@ impl Member {
             failed: Vec::new(),
             tx: VecDeque::new(),
             quiet_until: 0,
+            seen: 0,
             gate: None,
             fault: false,
             tx_dropped: 0,
@@ -695,6 +698,7 @@ impl Member {
         meta: Option<RxMeta>,
         rng: &mut impl RngCore,
     ) -> bool {
+        self.seen = self.seen.max(now.mono);
         // Turnaround: whoever sent this may send again at once, and carrier
         // sense needs time to hear it. Any packet counts, ours or not.
         self.quiet_until = self
@@ -804,6 +808,7 @@ impl Member {
 
     /// Runs every timer that is due, record retries included.
     pub fn tick(&mut self, now: Now, rng: &mut impl RngCore) {
+        self.seen = self.seen.max(now.mono);
         let mut due: Vec<Rec> = Vec::new();
         let mut i = 0;
         while i < self.failed.len() {
@@ -833,9 +838,15 @@ impl Member {
         if !self.started {
             return retries.min();
         }
-        // A packet held for the turnaround goes when it ends; one held for
-        // a reply goes at a sync deadline or on a packet heard.
-        let turnaround = (!self.tx.is_empty()).then_some(self.quiet_until);
+        // A packet held only for the turnaround goes when it ends. One held
+        // for a reply goes at a sync or outbox deadline or on a packet heard,
+        // and one blocked on a record when the host answers it: neither
+        // needs the turnaround's end, which has often passed (a deadline in
+        // the past that no tick retires would spin a host that sleeps until
+        // it). Nor does a turnaround that had ended by the last call: the
+        // host polls for transmits after every call.
+        let turnaround = (self.quiet_until > self.seen && self.tx_waits_on_turnaround())
+            .then_some(self.quiet_until);
         self.syncs
             .iter()
             .filter_map(MemberSync::next_deadline)
@@ -915,6 +926,7 @@ impl Member {
     /// request, and no resend along a path. A flood is never held for a
     /// reply. Call again at [`Member::next_deadline`].
     pub fn poll_transmit(&mut self, now: Now) -> Option<MemberTx> {
+        self.seen = self.seen.max(now.mono);
         if self.in_flight.is_some() || !self.outputs.is_empty() {
             return None;
         }
@@ -965,6 +977,14 @@ impl Member {
                 self.feed_sync(now, i, SyncInput::PathWanted, rng);
             }
         }
+    }
+
+    /// A packet waits that only the turnaround holds back.
+    fn tx_waits_on_turnaround(&self) -> bool {
+        let due = self.gate_due();
+        self.tx
+            .iter()
+            .any(|t| !self.blocked(t) && !self.held(t, due))
     }
 
     /// Is a reply to the request last handed over still due or arriving?
