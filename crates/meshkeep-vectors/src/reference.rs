@@ -144,3 +144,30 @@ pub fn link_packet(
     }
     out
 }
+
+/// PBKDF2-HMAC-SHA256, 32 bytes out (one block), from RFC 8018 section 5.2.
+pub fn pbkdf2_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut u = hmac(password, &[salt, &1u32.to_be_bytes()]);
+    let mut t = u;
+    for _ in 1..iterations {
+        u = hmac(password, &[&u]);
+        for (a, b) in t.iter_mut().zip(u.iter()) {
+            *a ^= b;
+        }
+    }
+    t
+}
+
+/// ChaCha20-Poly1305 seal: ciphertext followed by the 16-byte tag.
+pub fn aead_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    chacha20poly1305::ChaCha20Poly1305::new(key.into())
+        .encrypt(
+            nonce.into(),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .unwrap()
+}

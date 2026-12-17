@@ -655,6 +655,38 @@
         "bytes": "010300000102030405060708090a0b0c0d0e0f00d2496b00754c6b020102030405060708122372656164696e672d68616c662d6b3366390c52656164696e672048616c6606",
         "text": "MESHKEEP:AEBQAAABAIBQIBIGA4EASCQLBQGQ4DYA2JEWWADVJRVQEAICAMCAKBQHBAJCG4TFMFSGS3THFVUGC3DGFVVTGZRZBRJGKYLENFXGOICIMFWGMBQ"
       }
+    },
+    {
+      "id": "seal-plan",
+      "title": "Sealed plan file",
+      "note": "An organiser plan file (`MKPL`). The key is PBKDF2-HMAC-SHA256 of the UTF-8 bytes of the NFC passphrase, the salt and the iteration count, 32 bytes. The file is `MKPL`, format 1, iterations (u32 little-endian), salt, nonce, then ChaCha20-Poly1305 ciphertext and tag with the first 9 bytes as associated data. The same file opens with the NFD form of the passphrase (the second input), which normalises to the first. The salt and nonce are the values `seal` draws from its random source, in that order. 100000 iterations keep the vector fast; writers use 600000.",
+      "inputs": {
+        "plaintext": "{\"format\":1,\"event\":\"Reading Half\"}",
+        "passphrase_nfc": "636166c3a9206175206c616974",
+        "passphrase_nfd": "63616665cc81206175206c616974",
+        "iterations": 100000,
+        "salt": "000102030405060708090a0b0c0d0e0f",
+        "nonce": "101112131415161718191a1b"
+      },
+      "outputs": {
+        "key": "2be214390c7d678ce40b2586f23b50066da10b7935a740c404219cf064bf95f9",
+        "length": 88,
+        "file": "4d4b504c01a0860100000102030405060708090a0b0c0d0e0f101112131415161718191a1b64a248e1ebd8bec58b23db4de649af271e5614389789dc069109b339681e4eb8e648c73ee3c78d48dc3cfcfbd65dd334272bd4"
+      }
+    },
+    {
+      "id": "seal-key",
+      "title": "Sealed stored record",
+      "note": "A web console stored record (`MKSK`) under a 32-byte data key: `MKSK`, format 1, nonce, then ChaCha20-Poly1305 ciphertext and tag with the first 5 bytes as associated data. The nonce is the value `seal_with_key` draws from its random source.",
+      "inputs": {
+        "data_key": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+        "plaintext": "6368616e6e656c20736563726574207265636f7264",
+        "nonce": "303132333435363738393a3b"
+      },
+      "outputs": {
+        "length": 54,
+        "record": "4d4b534b01303132333435363738393a3b1f55802c32dcd470acaa9eeacd727fcc9cbe3b43dd1a9c422bd9a06d318e96d1d7385e504e"
+      }
     }
   ]
 }

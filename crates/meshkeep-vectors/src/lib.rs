@@ -65,6 +65,43 @@ const PATH2_LEN: u8 = 0x42;
 const REGION_EVENT: &str = "Reading Half";
 const LONG_TEXT: &str = "Net control to all stations: the bridge at mile 12 is closed, so divert via the old road. Marshals at 14 and 15 hold position until relieved. Medical moves to the village hall.";
 
+/// Hands out a fixed byte sequence, so `seal` draws a known salt and nonce.
+struct FixedBytes {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl RngCore for FixedBytes {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for d in dest {
+            *d = self.data[self.at % self.data.len()];
+            self.at += 1;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::CryptoRng for FixedBytes {}
+
+/// Passphrase "caf" + e-acute + " au lait", NFC (precomposed) and NFD (e + U+0301), as UTF-8.
+const PASS_NFC: &[u8] = b"caf\xc3\xa9 au lait";
+const PASS_NFD: &[u8] = b"cafe\xcc\x81 au lait";
+const SEAL_PLAINTEXT: &str = "{\"format\":1,\"event\":\"Reading Half\"}";
+const SEAL_ITERS: u32 = 100_000;
+
 /// Returns fixed values in turn, so `generate_region` is reproducible.
 struct FixedRng {
     values: Vec<u32>,
@@ -1544,6 +1581,104 @@ impl Gen {
     }
 }
 
+impl Gen {
+    /// Salt `00..0f`, nonce `10..1b`, as drawn by `seal`.
+    fn seal_rng() -> FixedBytes {
+        FixedBytes {
+            data: (0u8..0x1c).collect(),
+            at: 0,
+        }
+    }
+
+    fn v_seal_plan(&mut self) -> R<Vector> {
+        let pass = std::str::from_utf8(PASS_NFC).map_err(ctx("utf8"))?;
+        let pass_nfd = std::str::from_utf8(PASS_NFD).map_err(ctx("utf8"))?;
+        let file = meshkeep_core::seal::seal(
+            SEAL_PLAINTEXT.as_bytes(),
+            pass,
+            SEAL_ITERS,
+            &mut Self::seal_rng(),
+        )
+        .map_err(ctx("seal"))?;
+        // Independent build from the spec text.
+        let salt: Vec<u8> = (0u8..16).collect();
+        let nonce: [u8; 12] = core::array::from_fn(|i| 16 + i as u8);
+        let key = reference::pbkdf2_32(PASS_NFC, &salt, SEAL_ITERS);
+        let mut want = b"MKPL\x01".to_vec();
+        want.extend_from_slice(&SEAL_ITERS.to_le_bytes());
+        let body = reference::aead_seal(&key, &nonce, &want, SEAL_PLAINTEXT.as_bytes());
+        want.extend_from_slice(&salt);
+        want.extend_from_slice(&nonce);
+        want.extend_from_slice(&body);
+        ensure(file == want, "plan file matches the reference")?;
+        ensure(
+            meshkeep_core::seal::open(&file, pass).map_err(ctx("open"))?
+                == SEAL_PLAINTEXT.as_bytes(),
+            "plan file opens",
+        )?;
+        ensure(
+            meshkeep_core::seal::open(&file, pass_nfd).map_err(ctx("open nfd"))?
+                == SEAL_PLAINTEXT.as_bytes(),
+            "plan file opens with the NFD passphrase",
+        )?;
+        self.opened("seal-plan");
+        let mut inputs = Rows::new();
+        inputs
+            .str("plaintext", SEAL_PLAINTEXT)
+            .hex("passphrase_nfc", PASS_NFC)
+            .hex("passphrase_nfd", PASS_NFD)
+            .num("iterations", SEAL_ITERS.into())
+            .hex("salt", &salt)
+            .hex("nonce", &nonce);
+        let mut o = Rows::new();
+        o.hex("key", &key)
+            .num("length", file.len() as u64)
+            .hex("file", &file);
+        Ok(Vector {
+            id: "seal-plan".into(),
+            title: "Sealed plan file".into(),
+            note: "An organiser plan file (`MKPL`). The key is PBKDF2-HMAC-SHA256 of the UTF-8 bytes of the NFC passphrase, the salt and the iteration count, 32 bytes. The file is `MKPL`, format 1, iterations (u32 little-endian), salt, nonce, then ChaCha20-Poly1305 ciphertext and tag with the first 9 bytes as associated data. The same file opens with the NFD form of the passphrase (the second input), which normalises to the first. The salt and nonce are the values `seal` draws from its random source, in that order. 100000 iterations keep the vector fast; writers use 600000.".into(),
+            inputs,
+            outputs: o,
+        })
+    }
+
+    fn v_seal_key(&mut self) -> R<Vector> {
+        let key: [u8; 32] = core::array::from_fn(|i| 0xa0 + i as u8);
+        let plaintext = b"channel secret record";
+        let mut rng = FixedBytes {
+            data: (0x30u8..0x3c).collect(),
+            at: 0,
+        };
+        let sealed = meshkeep_core::seal::seal_with_key(plaintext, &key, &mut rng);
+        let nonce: [u8; 12] = core::array::from_fn(|i| 0x30 + i as u8);
+        let mut want = b"MKSK\x01".to_vec();
+        let body = reference::aead_seal(&key, &nonce, &want, plaintext);
+        want.extend_from_slice(&nonce);
+        want.extend_from_slice(&body);
+        ensure(sealed == want, "stored record matches the reference")?;
+        ensure(
+            meshkeep_core::seal::open_with_key(&sealed, &key).map_err(ctx("open"))? == plaintext,
+            "stored record opens",
+        )?;
+        self.opened("seal-key");
+        let mut inputs = Rows::new();
+        inputs
+            .hex("data_key", &key)
+            .hex("plaintext", plaintext)
+            .hex("nonce", &nonce);
+        let mut o = Rows::new();
+        o.num("length", sealed.len() as u64).hex("record", &sealed);
+        Ok(Vector {
+            id: "seal-key".into(),
+            title: "Sealed stored record".into(),
+            note: "A web console stored record (`MKSK`) under a 32-byte data key: `MKSK`, format 1, nonce, then ChaCha20-Poly1305 ciphertext and tag with the first 5 bytes as associated data. The nonce is the value `seal_with_key` draws from its random source.".into(),
+            inputs,
+            outputs: o,
+        })
+    }
+}
+
 /// Builds every vector and renders the files.
 pub fn generate() -> R<Output> {
     let mut g = Gen::new();
@@ -1624,6 +1759,8 @@ pub fn generate() -> R<Output> {
     vs.push(upd);
     vs.push(g.v_region(&m0)?);
     vs.push(g.v_invite_espnow()?);
+    vs.push(g.v_seal_plan()?);
+    vs.push(g.v_seal_key()?);
 
     let mut fixed = Rows::new();
     fixed

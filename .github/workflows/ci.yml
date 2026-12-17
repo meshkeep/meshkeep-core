@@ -14,7 +14,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.93.1
         with:
           components: rustfmt, clippy
-          targets: thumbv7em-none-eabihf
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
       - name: No real time in tests
         run: tools/check-test-clocks.sh --self-test && tools/check-test-clocks.sh
       - run: cargo fmt --check
@@ -40,3 +40,5 @@ jobs:
       - run: cargo build -p meshkeep-core --no-default-features --target thumbv7em-none-eabihf
       - run: cargo build -p meshkeep-core --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo build -p meshkeep-core --no-default-features --features raptorq --target thumbv7em-none-eabihf
+      - run: cargo build -p meshkeep-core --no-default-features --features seal --target thumbv7em-none-eabihf
+      - run: cargo build -p meshkeep-core --features seal --target wasm32-unknown-unknown
