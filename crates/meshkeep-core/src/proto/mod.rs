@@ -830,7 +830,7 @@ impl Server {
                     tag,
                     parts,
                     next: 0,
-                    data: Zeroizing::new(Vec::new()),
+                    data: Zeroizing::new(Vec::with_capacity(TRANSFER_CAP)),
                 });
             }
             Some(t) if t.op != op || t.tag != tag || t.parts != parts || t.next != part => {

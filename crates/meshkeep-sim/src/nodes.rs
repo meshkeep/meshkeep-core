@@ -260,3 +260,54 @@ impl<S: Store + 'static> SimNode for DepotNode<S> {
         self.depot.next_deadline()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use meshkeep_core::depot::store::MemStore;
+    use meshkeep_core::depot::{Omitted, Priority};
+    use meshkeep_core::{ChannelSecret, DepotId, MemberKeys};
+
+    use super::*;
+
+    fn node() -> DepotNode<MemStore> {
+        let keys = DepotChannelKeys::for_depot(
+            &MemberKeys::derive(&ChannelSecret([7; 16])),
+            DepotId([0xd1, 0x22, 0x33, 0x44]),
+        );
+        DepotNode::new(keys, Vec::new(), MemStore::new(40, 4096).unwrap(), None)
+    }
+
+    fn transmit(priority: Priority, byte: u8) -> DepotOutput {
+        DepotOutput::Transmit {
+            priority,
+            raw: heapless::Vec::from_slice(&[byte; 8]).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_omitted_output_counts_every_packet_it_stands_for() {
+        let mut n = node();
+        let mut rng = SimRng::derive(0x4d4b_5349_4d30_0273, 1);
+        let omitted = DepotOutput::Omitted {
+            what: Omitted::PushSymbols,
+            count: 5,
+            len: 200,
+            path_bytes: 32,
+        };
+        n.apply(0, &mut rng, vec![omitted]);
+        assert_eq!(n.limits.tx_too_long, 5);
+    }
+
+    #[test]
+    fn a_round_is_sent_lowest_machine_priority_first() {
+        let mut n = node();
+        let mut rng = SimRng::derive(0x4d4b_5349_4d30_0273, 2);
+        let out = vec![
+            transmit(Priority::PushSymbol, 3),
+            transmit(Priority::Status, 0),
+            transmit(Priority::Replay, 2),
+        ];
+        let sent: Vec<u8> = n.apply(0, &mut rng, out).iter().map(|t| t.raw[0]).collect();
+        assert_eq!(sent, vec![0, 2, 3]);
+    }
+}
