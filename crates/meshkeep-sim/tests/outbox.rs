@@ -130,7 +130,9 @@ fn send_and_wait(seed: u64, hops: usize, loss: f64, n: usize, horizon: Millis) -
         worst = worst.max(t - at);
     }
     let d = w.sim.node::<DepotNode<MemStore>>(w.depot);
-    assert_eq!(d.depot.store().held(d.depot.slot()) as usize, n);
+    // Two attempts of one message may both land (distinct packets, same
+    // message), so the depot can hold more records than messages.
+    assert!(d.depot.store().held(d.depot.slot()) as usize >= n);
     Some(worst)
 }
 
