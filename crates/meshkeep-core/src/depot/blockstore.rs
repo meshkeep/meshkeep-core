@@ -871,9 +871,15 @@ impl<S: Storage, R: RngCore> BlockStore<S, R> {
     }
 
     /// Limits the channels this store provisions (1 to 9, 0 meaning 9), as
-    /// `index_bound` assumes. Call before provisioning.
-    pub fn set_max_channels(&mut self, n: usize) {
-        self.max_channels = clamp_channels(n);
+    /// `index_bound` assumes. Call before provisioning. A limit below the
+    /// channels the store already holds is `ChannelLimit`.
+    pub fn set_max_channels(&mut self, n: usize) -> Result<(), StoreError> {
+        let n = clamp_channels(n);
+        if self.chans.len() > n {
+            return Err(StoreError::ChannelLimit);
+        }
+        self.max_channels = n;
+        Ok(())
     }
 
     /// Opens a new segment first if the head already holds `max_channels`
