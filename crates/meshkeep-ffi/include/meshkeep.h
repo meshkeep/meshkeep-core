@@ -585,7 +585,10 @@ int32_t mk_rx(mk_core *c,
 int32_t mk_tick(mk_core *c, mk_now n);
 
 /*
- When to call `mk_tick` next, in monotonic ms, or `MK_NO_DEADLINE`.
+ When to call `mk_tick` next, in monotonic ms, or `MK_NO_DEADLINE`. The
+ host also calls `mk_poll_tx` after every call and whenever the radio
+ becomes free; a deadline covers a transmit only while the turnaround
+ holds it back.
  */
 uint64_t mk_next_deadline(const mk_core *c);
 

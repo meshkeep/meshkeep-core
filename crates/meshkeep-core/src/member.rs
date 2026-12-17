@@ -585,6 +585,7 @@ impl Member {
     /// would write over state a newer version made (a stream record the
     /// member cannot read, for one, could make it reuse sequence numbers).
     pub fn start(&mut self, now: Now, rng: &mut impl RngCore) -> Result<(), Error> {
+        self.saw(now);
         if self.started {
             return Err(Error::Invalid("started twice"));
         }
@@ -637,6 +638,7 @@ impl Member {
         text: &str,
         rng: &mut impl RngCore,
     ) -> Result<Option<MessageId>, Error> {
+        self.saw(now);
         self.check_started()?;
         self.pending_text = Some(String::from(text));
         self.last_queued = None;
@@ -652,6 +654,7 @@ impl Member {
         message: MessageId,
         rng: &mut impl RngCore,
     ) -> Result<(), Error> {
+        self.saw(now);
         self.check_started()?;
         self.feed_outbox(now, OutboxInput::Discard { message }, rng);
         Ok(())
@@ -664,6 +667,7 @@ impl Member {
         message: MessageId,
         rng: &mut impl RngCore,
     ) -> Result<(), Error> {
+        self.saw(now);
         self.check_started()?;
         self.feed_outbox(now, OutboxInput::UserRetry { message }, rng);
         Ok(())
@@ -676,6 +680,7 @@ impl Member {
         depot: DepotId,
         rng: &mut impl RngCore,
     ) -> Result<(), Error> {
+        self.saw(now);
         self.check_started()?;
         if let Some(i) = self.sync_index(depot) {
             self.feed_sync(now, i, SyncInput::FetchOlder { depot }, rng);
@@ -698,7 +703,7 @@ impl Member {
         meta: Option<RxMeta>,
         rng: &mut impl RngCore,
     ) -> bool {
-        self.seen = self.seen.max(now.mono);
+        self.saw(now);
         // Turnaround: whoever sent this may send again at once, and carrier
         // sense needs time to hear it. Any packet counts, ours or not.
         self.quiet_until = self
@@ -741,6 +746,7 @@ impl Member {
     /// A channel record a stock companion decrypted and queued. The depot
     /// trailer is rebuilt so the packet is the one on air.
     pub fn on_channel_record(&mut self, now: Now, rec: &[u8], rng: &mut impl RngCore) {
+        self.saw(now);
         if !self.started {
             return;
         }
@@ -751,6 +757,7 @@ impl Member {
 
     /// The companion connected or rebooted.
     pub fn companion_connected(&mut self, now: Now, rng: &mut impl RngCore) {
+        self.saw(now);
         if !self.started {
             return;
         }
@@ -762,6 +769,7 @@ impl Member {
 
     /// Meshkeep firmware reports an outbox packet sent.
     pub fn transmitted(&mut self, now: Now, handle: u32, rng: &mut impl RngCore) {
+        self.saw(now);
         if !self.started {
             return;
         }
@@ -776,6 +784,7 @@ impl Member {
         terms: MemberTerms,
         rng: &mut impl RngCore,
     ) -> Result<(), Error> {
+        self.saw(now);
         self.check_started()?;
         let pinned = terms.pinned();
         self.terms = terms;
@@ -808,7 +817,7 @@ impl Member {
 
     /// Runs every timer that is due, record retries included.
     pub fn tick(&mut self, now: Now, rng: &mut impl RngCore) {
-        self.seen = self.seen.max(now.mono);
+        self.saw(now);
         let mut due: Vec<Rec> = Vec::new();
         let mut i = 0;
         while i < self.failed.len() {
@@ -832,7 +841,10 @@ impl Member {
         self.ask_for_paths(now, rng);
     }
 
-    /// The earliest monotonic time a call is needed.
+    /// The earliest monotonic time a call is needed. The host also calls
+    /// [`Member::poll_transmit`] after every call and whenever the radio
+    /// becomes free; a deadline covers a transmit only while the turnaround
+    /// holds it back.
     pub fn next_deadline(&self) -> Option<Millis> {
         let retries = self.failed.iter().map(|(_, t)| *t);
         if !self.started {
@@ -880,6 +892,7 @@ impl Member {
     /// Answers the last `Persist`: `ok` only once the record is durable.
     /// Ignored when no `Persist` is waiting for an answer.
     pub fn persist_done(&mut self, now: Now, ok: bool) {
+        self.saw(now);
         let Some(mut r) = self.in_flight.take() else {
             return;
         };
@@ -926,7 +939,7 @@ impl Member {
     /// request, and no resend along a path. A flood is never held for a
     /// reply. Call again at [`Member::next_deadline`].
     pub fn poll_transmit(&mut self, now: Now) -> Option<MemberTx> {
-        self.seen = self.seen.max(now.mono);
+        self.saw(now);
         if self.in_flight.is_some() || !self.outputs.is_empty() {
             return None;
         }
@@ -977,6 +990,11 @@ impl Member {
                 self.feed_sync(now, i, SyncInput::PathWanted, rng);
             }
         }
+    }
+
+    /// Notes the time a call reported.
+    fn saw(&mut self, now: Now) {
+        self.seen = self.seen.max(now.mono);
     }
 
     /// A packet waits that only the turnaround holds back.

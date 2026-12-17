@@ -667,7 +667,10 @@ pub unsafe extern "C" fn mk_tick(c: *mut mk_core, n: mk_now) -> i32 {
     done("mk_tick", r)
 }
 
-/// When to call `mk_tick` next, in monotonic ms, or `MK_NO_DEADLINE`.
+/// When to call `mk_tick` next, in monotonic ms, or `MK_NO_DEADLINE`. The
+/// host also calls `mk_poll_tx` after every call and whenever the radio
+/// becomes free; a deadline covers a transmit only while the turnaround
+/// holds it back.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_next_deadline(c: *const mk_core) -> u64 {
     with_core(c, |core| {
