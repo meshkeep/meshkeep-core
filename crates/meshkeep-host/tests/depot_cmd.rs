@@ -239,6 +239,18 @@ impl Rig {
             })
             .await
             .unwrap();
+        self.flush().await;
+    }
+
+    /// Runs the clock until the depot has handed over every packet waiting
+    /// its turn (turnaround and spacing).
+    async fn flush(&mut self) {
+        while self.host.depot().waiting() > 0 {
+            let now = self.clock.now_ms();
+            let d = self.host.next_deadline().expect("a deadline");
+            self.clock.advance(d.saturating_sub(now).max(1));
+            self.host.tick().await.unwrap();
+        }
     }
 
     /// Advance to the machine's next deadline and tick, until `done` or 200 steps.
@@ -386,6 +398,7 @@ async fn flooded_packet_is_stored_announced_after_hold_and_answered() {
     // Nothing is announced before HOLD.
     assert!(rig.radio.sent_raw().is_empty());
     rig.until(|r| !r.radio.sent_raw().is_empty()).await;
+    rig.flush().await;
     let sent = rig.radio.sent_packets();
     assert!(sent.iter().all(|p| kind(p) == LinkKind::Announce));
     let a = Announce::decode_body(&open_body(&keys().link, &sent[0])).unwrap();

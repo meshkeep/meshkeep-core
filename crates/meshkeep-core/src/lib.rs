@@ -29,6 +29,7 @@ pub mod outbox;
 pub mod paths;
 #[cfg(feature = "alloc")]
 pub mod proto;
+pub mod radio;
 pub mod raw;
 pub mod record;
 #[cfg(feature = "seal")]

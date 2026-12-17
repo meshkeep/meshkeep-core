@@ -3,12 +3,12 @@
 
 use meshkeep_core::depot::store::{MemStore, Store};
 use meshkeep_core::{
-    ChannelSecret, DepotChannelKeys, DepotId, MemberConfig, MemberKeys, MemberTerms,
+    ChannelSecret, DepotChannelKeys, DepotId, MemberConfig, MemberEvent, MemberKeys, MemberTerms,
 };
 use meshkeep_host::filestore::{Config, FileStore, MemDevice};
 use meshkeep_sim::{
     DepotNode, LinkCfg, MemberNode, NodeId, NodeOpts, RadioParams, RepeaterConfig, Sim, SimConfig,
-    StockRepeater,
+    StockRepeater, TraceEvent,
 };
 
 const SEED: u64 = 0x4d4b_5349_4d30_0001;
@@ -30,18 +30,9 @@ fn member(prefix: [u8; 4]) -> MemberNode {
     MemberNode::new(cfg, WALL0)
 }
 
-/// Carrier sense reports busy after 1 ms and a host answers 40 ms after the
-/// radio decodes. Deliberately optimistic: it is what lets a member's reply
-/// escape a depot's back-to-back replies. Not a measurement.
-const OPTIMISTIC: NodeOpts = NodeOpts {
-    airtime_factor: 1.0,
-    pool: 32,
-    latency_ms: 40,
-    sense_delay_ms: 1,
-};
-
-/// The engine's default carrier sense (5 symbols) and a 10 ms host round
-/// trip (a USB companion). An estimate, not a measurement.
+/// Carrier sense that hears a signal after 20 ms (5 symbols, the engine's
+/// default) and a 10 ms host round trip (a USB companion). Estimates, not
+/// measurements.
 const REALISTIC: NodeOpts = NodeOpts {
     airtime_factor: 1.0,
     pool: 32,
@@ -116,8 +107,12 @@ fn same_seed_same_run() {
     assert_eq!(run(SEED), run(SEED));
 }
 
-fn recovery(opts: NodeOpts) {
-    let mut w = world(SEED, opts);
+/// Bob misses a flood while out of range, comes back, and hears the depot
+/// for the first time in its second announcement of the packet. Returns how
+/// long after that announcement he has the message, if he gets it before the
+/// depot's next (idle) announcement.
+fn recovery(seed: u64, opts: NodeOpts) -> Option<u64> {
+    let mut w = world(seed, opts);
     w.sim.run_until(5_000).unwrap();
     // Bob is out of range of everything while Alice sends.
     let (alice, bob, rep, depot) = (w.alice, w.bob, w.rep, w.depot);
@@ -134,16 +129,25 @@ fn recovery(opts: NodeOpts) {
     }
     w.sim.with_node::<MemberNode, _>(bob, |m, now, rng| {
         ((), {
-            let n = meshkeep_core::Now::new(now, Some(1_800_000_000 + (now / 1000) as u32));
+            let n = meshkeep_core::Now::new(now, Some(WALL0 + (now / 1000) as u32));
             m.member.companion_connected(n, rng);
             Vec::new()
         })
     });
+    // The first announcement Bob can hear.
+    let heard = w.sim.trace().len();
     w.sim.run_until(1_800_000).unwrap();
-    assert_eq!(
-        w.sim.node::<MemberNode>(bob).texts(),
-        vec!["route closed at the bridge".to_string()]
-    );
+    let announced = w.sim.trace()[heard..].iter().find_map(|e| match e {
+        TraceEvent::Rx { at, node, .. } if *node == bob => Some(*at),
+        _ => None,
+    })?;
+    let b = w.sim.node::<MemberNode>(bob);
+    b.events.iter().find_map(|(t, e)| match e {
+        MemberEvent::Message { text, .. } if text == "route closed at the bridge" => {
+            Some(t - announced)
+        }
+        _ => None,
+    })
 }
 
 #[test]
@@ -186,16 +190,39 @@ fn the_host_file_store_runs_in_the_simulation_too() {
     assert_eq!(d.depot.store().held(d.depot.slot()), 1);
 }
 
+/// meshkeep-spec#202 and #203. Carrier sense that hears a signal after 20 or
+/// 30 ms (5 to 7 symbols) and a host round trip of 5, 10 or 20 ms (USB to
+/// BLE): estimates, not measurements. Seeds 0 to 200, fixed before the run.
+/// Every one recovers; the worst of the 201 is 68 s after the announcement
+/// that told Bob of the depot (the review's 4001 seeds also reached 68 s),
+/// and 2 minutes is asserted as a ceiling. Undisturbed it takes a confirming list, a list page and a get,
+/// each after `FETCH_BACKOFF` (2 to 10 s), so up to about 40 s; Alice is
+/// hidden from Bob and answers the same announcement, so a request of his can
+/// collide with hers at the repeater and go again after `REQ_WAIT` and
+/// `RETRY` (40 to 50 s).
 #[test]
-fn a_member_who_missed_the_flood_gets_it_back_from_the_depot_at_optimistic_settings() {
-    recovery(OPTIMISTIC);
-}
-
-/// Fails at realistic settings: meshkeep-spec#202 (a member's reply collides
-/// with the depot's back-to-back replies) and meshkeep-spec#203 (one lost sync
-/// reply leaves a member idle until the next depot beacon). Not tuned away.
-#[test]
-#[ignore = "meshkeep-spec#202 and meshkeep-spec#203"]
 fn a_member_who_missed_the_flood_gets_it_back_from_the_depot() {
-    recovery(REALISTIC);
+    for sense_delay_ms in [20, 30] {
+        for latency_ms in [5, 10, 20] {
+            let opts = NodeOpts {
+                latency_ms,
+                sense_delay_ms,
+                ..REALISTIC
+            };
+            let mut worst = 0;
+            for seed in 0..=200 {
+                let took = recovery(seed, opts).unwrap_or_else(|| {
+                    panic!("seed {seed}, sense {sense_delay_ms} ms, latency {latency_ms} ms: no recovery")
+                });
+                worst = worst.max(took);
+            }
+            println!(
+                "sense {sense_delay_ms} ms, latency {latency_ms} ms: 201 of 201, worst {worst} ms"
+            );
+            assert!(
+                worst <= 120_000,
+                "sense {sense_delay_ms} ms, latency {latency_ms} ms: {worst} ms"
+            );
+        }
+    }
 }

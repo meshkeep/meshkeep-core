@@ -70,7 +70,7 @@ fn mem() -> MemStore {
 
 /// A started depot whose first epoch is durable, at local time 0.
 fn running<S: Store>(store: S, rng: &mut Xorshift) -> Depot<S> {
-    let mut d = Depot::with_slot(keys(), vec![], store, 0);
+    let mut d = Depot::with_slot(keys(), vec![], store, 0).unpaced();
     let out = d.on_tick(0, rng);
     assert_eq!(out, vec![DepotOutput::Persist]);
     assert_eq!(d.epoch(), None);
@@ -508,7 +508,7 @@ fn a_pending_epoch_saved_during_a_fault_is_applied_after_a_new_log() {
     store.set_fail_writes(true);
     assert!(store.raise_ceilings(true, None).is_err());
     assert!(store.fault().is_some());
-    let mut d = Depot::with_slot(keys(), vec![], store, 0);
+    let mut d = Depot::with_slot(keys(), vec![], store, 0).unpaced();
     assert!(d.on_tick(0, &mut rng).contains(&DepotOutput::Persist));
     d.persist_done(0, true, &mut rng);
     assert_eq!(d.epoch(), None);
@@ -869,7 +869,7 @@ fn restart_resumes_above_the_restart_point_with_counters_ahead() {
     assert_eq!(store.restart(), Recovery::Intact);
     let r = store.restart_point();
     assert_eq!(r, ceiling + START_SKIP_S);
-    let mut d = Depot::new(keys(), vec![], store, Some(persisted));
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted)).unpaced();
 
     // Same epoch, no record written, and a start that reports nothing
     // writes nothing.
@@ -910,7 +910,7 @@ fn new_epoch_after(
     rng: &mut Xorshift,
 ) -> Depot<MemStore> {
     assert!(matches!(store.restart(), Recovery::NewLog(_)));
-    let mut d = Depot::new(keys(), vec![], store, Some(persisted));
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted)).unpaced();
     // The new epoch is persisted before anything is stored or sent.
     assert_eq!(d.on_tick(0, rng), vec![DepotOutput::Persist]);
     assert_eq!(d.epoch(), None);
@@ -1143,7 +1143,8 @@ fn a_lost_shared_log_moves_every_channel_to_a_new_epoch() {
         vec![],
         Shared(log.clone()),
         1,
-    );
+    )
+    .unpaced();
     assert_eq!(b.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
     b.persist_done(0, true, &mut rng);
     let (old_a, old_b) = (a.epoch().unwrap(), b.epoch().unwrap());
@@ -1294,7 +1295,7 @@ fn a_push_that_cannot_fit_is_neither_charged_nor_cached() {
 #[test]
 fn a_failed_record_write_is_retried_and_nothing_is_used_until_durable() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     assert_eq!(d.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
     let mut now = 0;
     for wait in [S, 10 * S, MIN, 10 * MIN, 10 * MIN] {
@@ -1328,7 +1329,7 @@ fn provisioning_bytes_and_revocation_by_invite_version() {
     assert_eq!(back.keys.depot_id, ID);
     assert!(Provisioning::from_bytes(&bytes[..bytes.len() - 1]).is_err());
 
-    let mut d = Depot::with_slot(back.keys, back.area_paths, mem(), 0);
+    let mut d = Depot::with_slot(back.keys, back.area_paths, mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     let epoch = d.epoch().unwrap();
@@ -1376,7 +1377,8 @@ fn provisioning_bytes_and_revocation_by_invite_version() {
         vec![],
         store,
         0,
-    );
+    )
+    .unpaced();
     d.on_tick(now, &mut rng);
     d.persist_done(now, true, &mut rng);
     assert_ne!(d.epoch(), Some(epoch));
@@ -1629,7 +1631,7 @@ fn an_announcement_round_is_not_lost_to_a_failed_counter_raise() {
 #[test]
 fn a_record_replaced_during_its_write_is_written_again_before_use() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     assert_eq!(d.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
     let first = d.persist().unwrap().epoch;
     // A second new epoch while the first record's write is unanswered (a
@@ -1654,7 +1656,7 @@ fn a_record_replaced_during_its_write_is_written_again_before_use() {
 #[test]
 fn a_replaced_record_whose_write_failed_is_retried() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     let mut out = Vec::new();
     d.new_epoch(&mut rng, &mut out);
@@ -1727,7 +1729,7 @@ fn without_raptorq_a_push_gets_a_code_0_status_and_a_need_nothing() {
 #[test]
 fn announcement_log_keeps_the_newest_eight_first() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     // Idle announcements: each is zero-hop plus area path 1.
@@ -1773,7 +1775,7 @@ fn replacing_area_paths_keeps_epoch_and_store() {
 #[test]
 fn a_new_epoch_arms_the_idle_deadline_at_once() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     assert!(d.epoch().is_some());
@@ -1783,7 +1785,7 @@ fn a_new_epoch_arms_the_idle_deadline_at_once() {
 #[test]
 fn the_announcement_log_holds_the_running_time_that_was_sent() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     let out = advance(&mut d, &mut rng, S, 31 * MIN);
@@ -1799,4 +1801,157 @@ fn the_announcement_log_holds_the_running_time_that_was_sent() {
     assert!(logged[0] >= START_SKIP_S);
     // The last tick was a minute after the announcement.
     assert_eq!(d.running_secs(), logged[0] + 60);
+}
+
+// ---- sharing the channel ----
+
+/// Hands the depot its deadlines until nothing waits for the radio; returns
+/// when each packet was handed over and its raw length.
+fn paced_out(
+    d: &mut Depot<MemStore>,
+    rng: &mut Xorshift,
+    first: Vec<DepotOutput>,
+    now: Millis,
+) -> Vec<(Millis, usize, RawPacket)> {
+    let mut sent: Vec<(Millis, usize, RawPacket)> = Vec::new();
+    let mut take = |at: Millis, out: &[DepotOutput]| {
+        for o in out {
+            if let DepotOutput::Transmit { raw, .. } = o {
+                sent.push((at, raw.len(), RawPacket::decode(raw).unwrap()));
+            }
+        }
+    };
+    take(now, &first);
+    let mut guard = 0;
+    while d.waiting() > 0 {
+        guard += 1;
+        assert!(guard < 1000, "the queue does not drain");
+        let at = d.next_deadline().expect("a deadline while packets wait");
+        let out = d.on_tick(at, rng);
+        take(at, &out);
+    }
+    sent
+}
+
+#[test]
+fn replies_wait_out_the_turnaround_and_are_spaced_for_the_path() {
+    let mut rng = rng();
+    let (mut d, pkts) = with_three(&mut rng);
+    // The announcements of the three are over.
+    d.on_tick(30 * S, &mut rng);
+    d.on_tick(100 * S, &mut rng);
+    d.paced = true;
+    let epoch = d.epoch().unwrap();
+    let want: Vec<Prefix> = pkts.iter().map(|p| hash_of(p).prefix()).collect();
+    let radio = RadioParams::UK_NARROW;
+    for (reply, hops) in [
+        (Path::empty(2), 0usize),
+        (path(&[0xa1, 0xa2]), 1),
+        (path(&[0xa1, 0xa2, 0xb1, 0xb2]), 2),
+        (path(&[0xa1, 0xa2, 0xb1, 0xb2, 0xc1, 0xc2]), 3),
+    ] {
+        let now = (200 + 100 * hops as Millis) * S;
+        let prefixes = heapless::Vec::from_slice(&want).unwrap();
+        let req = request(
+            10 + hops as u32,
+            stamp(now),
+            epoch,
+            Op::Get { prefixes },
+            &reply,
+        );
+        let out = d.on_raw(now, &req, &mut rng);
+        assert!(
+            txs(&out).is_empty(),
+            "nothing within TURNAROUND of a packet"
+        );
+        let sent = paced_out(&mut d, &mut rng, out, now);
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|(_, _, p)| kind(p) == LinkKind::Replay));
+        assert_eq!(sent[0].0, now + TURNAROUND);
+        for k in 1..3 {
+            // The airtime of the one before, then BURST_GAP zero-hop, or
+            // the time for the first two repeaters to pass it on.
+            let len = sent[k - 1].1;
+            let gap = match hops {
+                0 => crate::radio::BURST_GAP,
+                1 => radio.forward_ms(len),
+                _ => 2 * radio.forward_ms(len),
+            };
+            assert_eq!(sent[k].0 - sent[k - 1].0, radio.airtime_ms(len) + gap);
+        }
+    }
+}
+
+#[test]
+fn a_packet_heard_while_packets_wait_puts_the_next_one_back() {
+    let mut rng = rng();
+    let (mut d, pkts) = with_three(&mut rng);
+    d.on_tick(30 * S, &mut rng);
+    d.on_tick(100 * S, &mut rng);
+    d.paced = true;
+    let epoch = d.epoch().unwrap();
+    let now = 200 * S;
+    let prefixes =
+        heapless::Vec::from_slice(&[hash_of(&pkts[0]).prefix(), hash_of(&pkts[1]).prefix()])
+            .unwrap();
+    let req = request(1, stamp(now), epoch, Op::Get { prefixes }, &Path::empty(2));
+    d.on_raw(now, &req, &mut rng);
+    let first = d.on_tick(now + TURNAROUND, &mut rng);
+    assert_eq!(txs(&first).len(), 1);
+    let due = d.next_deadline().unwrap();
+    // Something is heard just before the second replay is due.
+    let out = d.on_raw(due - 1, &grp(9, &Path::empty(2)), &mut rng);
+    assert!(txs(&out).is_empty());
+    assert!(txs(&d.on_tick(due, &mut rng)).is_empty());
+    assert_eq!(d.next_deadline(), Some(due - 1 + TURNAROUND));
+    assert_eq!(txs(&d.on_tick(due - 1 + TURNAROUND, &mut rng)).len(), 1);
+}
+
+#[test]
+fn a_status_goes_ahead_of_replays_already_waiting() {
+    let mut rng = rng();
+    let (mut d, pkts) = with_three(&mut rng);
+    d.on_tick(30 * S, &mut rng);
+    d.on_tick(100 * S, &mut rng);
+    d.paced = true;
+    let epoch = d.epoch().unwrap();
+    let now = 200 * S;
+    let want: Vec<Prefix> = pkts.iter().map(|p| hash_of(p).prefix()).collect();
+    let prefixes = heapless::Vec::from_slice(&want).unwrap();
+    let get = request(1, stamp(now), epoch, Op::Get { prefixes }, &Path::empty(2));
+    let out = d.on_raw(now, &get, &mut rng);
+    let hashes = heapless::Vec::from_slice(&[hash_of(&pkts[0])]).unwrap();
+    let check = request(
+        2,
+        stamp(now),
+        epoch,
+        Op::Check { hashes },
+        &path(&[0xa1, 0xa2]),
+    );
+    let more = d.on_raw(now + 50, &check, &mut rng);
+    assert!(txs(&more).is_empty());
+    let sent = paced_out(&mut d, &mut rng, out, now);
+    let kinds: Vec<LinkKind> = sent.iter().map(|(_, _, p)| kind(p)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            LinkKind::Status,
+            LinkKind::Replay,
+            LinkKind::Replay,
+            LinkKind::Replay
+        ]
+    );
+}
+
+#[test]
+fn hops_are_read_past_transport_codes_and_only_for_direct_packets() {
+    // Direct, two hops of two bytes.
+    assert_eq!(hops_of(&[0x3e, 0x42, 1, 2, 3, 4, 0x6b]), 2);
+    // Zero-hop.
+    assert_eq!(hops_of(&[0x3e, 0x00, 0x6b]), 0);
+    // Direct with transport codes: path_len follows the four code bytes.
+    assert_eq!(hops_of(&[0x3f, 0xaa, 0xbb, 0xcc, 0xdd, 0x41, 1, 2]), 1);
+    // A flood, scoped or not, has no hops to wait for.
+    assert_eq!(hops_of(&[0x19, 0x42, 1, 2, 3, 4]), 0);
+    assert_eq!(hops_of(&[0x18, 0x42, 0xbb, 0xcc, 0xdd, 0x41, 1, 2]), 0);
 }

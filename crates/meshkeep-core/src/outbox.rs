@@ -486,6 +486,10 @@ struct Check {
     purpose: Purpose,
     entries: heapless::Vec<Entry, MAX_CHECK_HASHES>,
     refreshed: bool,
+    /// The handle of its packet.
+    handle: u32,
+    /// The host said its packet was handed to the radio.
+    on_air: bool,
 }
 
 /// The sender's outbox for one channel.
@@ -594,6 +598,28 @@ impl Outbox {
             next_handle: 0,
             window_at: None,
         }
+    }
+
+    /// The host is holding the check with this handle back from the radio
+    /// (state machines, "Sharing the channel"): `REQ_WAIT` has not begun.
+    pub fn request_held(&mut self, now: Millis, handle: u32) {
+        if let Some(c) = self.checks.iter_mut().find(|c| c.handle == handle) {
+            c.deadline = now.saturating_add(self.timers.req_wait);
+        }
+    }
+
+    /// The host handed the check with this handle to the radio: `REQ_WAIT`
+    /// runs from now.
+    pub fn request_sent(&mut self, now: Millis, handle: u32) {
+        if let Some(c) = self.checks.iter_mut().find(|c| c.handle == handle) {
+            c.deadline = now.saturating_add(self.timers.req_wait);
+            c.on_air = true;
+        }
+    }
+
+    /// True while a check handed to the radio is unanswered.
+    pub fn reply_due(&self) -> bool {
+        self.checks.iter().any(|c| c.on_air)
     }
 
     /// The sender stream, for the host to persist.
@@ -1810,9 +1836,9 @@ impl Outbox {
             path: path.clone(),
             payload,
         };
-        if self.transmit(&raw, out).is_none() {
+        let Some(handle) = self.transmit(&raw, out) else {
             return false;
-        }
+        };
         if let Purpose::Custody(id) = purpose {
             self.checks.retain(|c| c.purpose != Purpose::Custody(id));
         }
@@ -1825,6 +1851,8 @@ impl Outbox {
             purpose,
             entries,
             refreshed,
+            handle,
+            on_air: false,
         });
         true
     }
@@ -2303,6 +2331,9 @@ impl Outbox {
                 purpose,
                 entries,
                 refreshed,
+                // Its packet went in an earlier run.
+                handle: u32::MAX,
+                on_air: false,
             });
         }
         r.end()?;

@@ -54,6 +54,7 @@ use crate::error::Error;
 use crate::identity::{canonicalize, content_hash};
 use crate::keys::DepotChannelKeys;
 use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode};
+use crate::radio::{RadioParams, TURNAROUND};
 use crate::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 use crate::time::Millis;
 use crate::types::{DepotId, Path, Prefix, StoreEpoch};
@@ -96,6 +97,10 @@ const MAX_STORED: usize = link::replay::MAX_PAYLOAD;
 const MAX_ANNOUNCE_PLANS: u32 = 1 + announcer::MAX_PREFIXES as u32;
 /// Running time units of the oldest held age.
 const AGE_UNIT_MS: Millis = 600_000;
+/// Most packets waiting their turn for the radio. A request is answered with
+/// at most 17 and an announcement round is at most 17 more; beyond this the
+/// newest of the lowest priority is dropped and the member asks again.
+pub const MAX_WAITING: usize = 64;
 
 /// Transmit order: lower sends first.
 #[repr(u8)]
@@ -272,6 +277,21 @@ pub struct Depot<S: Store> {
     last_run: Millis,
     #[cfg(feature = "raptorq")]
     batches: VecDeque<PushBatch>,
+    radio: RadioParams,
+    /// Packets waiting their turn for the radio, in transmit order.
+    waiting: VecDeque<Waiting>,
+    /// Nothing is handed to the radio before this.
+    send_at: Millis,
+    /// Packets are spaced. Off only for scenario tests that read everything
+    /// a call produced at once ([`Self::unpaced`]).
+    paced: bool,
+    waiting_dropped: u64,
+}
+
+/// A packet waiting its turn for the radio.
+struct Waiting {
+    priority: Priority,
+    raw: heapless::Vec<u8, 256>,
 }
 
 impl<S: Store> Depot<S> {
@@ -326,7 +346,37 @@ impl<S: Store> Depot<S> {
             last_run: 0,
             #[cfg(feature = "raptorq")]
             batches: VecDeque::new(),
+            radio: RadioParams::default(),
+            waiting: VecDeque::new(),
+            send_at: 0,
+            paced: true,
+            waiting_dropped: 0,
         }
+    }
+
+    /// For scenario tests that read every packet of a call at once: no
+    /// turnaround and no spacing. The spacing has its own tests.
+    #[cfg(test)]
+    pub(crate) fn unpaced(mut self) -> Self {
+        self.paced = false;
+        self
+    }
+
+    /// The radio's modulation settings, for packet spacing. UK/EU Narrow
+    /// until set.
+    pub fn set_radio(&mut self, radio: RadioParams) {
+        self.radio = radio;
+    }
+
+    /// Packets waiting their turn for the radio.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// Packets dropped because [`MAX_WAITING`] were already waiting for the
+    /// radio.
+    pub fn waiting_dropped(&self) -> u64 {
+        self.waiting_dropped
     }
 
     pub fn depot_id(&self) -> DepotId {
@@ -455,7 +505,7 @@ impl<S: Store> Depot<S> {
                 self.persist_retry_at = Some(now.saturating_add(PERSIST_RETRY[0]));
                 self.persist_failures = 1;
             }
-            return finish(out);
+            return self.pace(now, out);
         }
         if ok {
             self.persist_failures = 0;
@@ -470,7 +520,7 @@ impl<S: Store> Depot<S> {
             let wait = PERSIST_RETRY.get(i).copied().unwrap_or(PERSIST_RETRY_LATER);
             self.persist_retry_at = Some(now.saturating_add(wait));
         }
-        finish(out)
+        self.pace(now, out)
     }
 
     /// A raw packet the radio heard.
@@ -481,6 +531,9 @@ impl<S: Store> Depot<S> {
         rng: &mut impl RngCore,
     ) -> Vec<DepotOutput> {
         let mut out = Vec::new();
+        // Turnaround: whoever sent this may send again at once, and carrier
+        // sense needs time to hear it.
+        self.send_at = self.send_at.max(now.saturating_add(TURNAROUND));
         self.begin(now, rng, &mut out);
         self.follow_log(rng, &mut out);
         match raw.payload_type {
@@ -489,7 +542,7 @@ impl<S: Store> Depot<S> {
             _ => {}
         }
         self.recover_if_due(now, rng, &mut out);
-        finish(out)
+        self.pace(now, out)
     }
 
     /// Timers: record retries, recovery, the time ceiling, announcements.
@@ -519,7 +572,7 @@ impl<S: Store> Depot<S> {
         }
         self.announce(now, &mut out);
         self.recover_if_due(now, rng, &mut out);
-        finish(out)
+        self.pace(now, out)
     }
 
     /// When to call [`Self::on_tick`] next, in local time. Calling early is
@@ -541,6 +594,9 @@ impl<S: Store> Depot<S> {
             && let Some(t) = self.stuck_retry_at
         {
             take(t);
+        }
+        if !self.waiting.is_empty() {
+            take(self.send_at);
         }
         if self.epoch.is_some() && self.state != DepotState::Stuck {
             if let Some(a) = self.announcer.next_deadline() {
@@ -1547,16 +1603,71 @@ fn transmit(out: &mut Vec<DepotOutput>, priority: Priority, path: Path, payload:
     }
 }
 
-/// Records and state changes first, in order; then transmits in transmit
-/// order, keeping the order within a priority.
-fn finish(out: Vec<DepotOutput>) -> Vec<DepotOutput> {
-    let (mut tx, mut rest): (Vec<DepotOutput>, Vec<DepotOutput>) = out
-        .into_iter()
-        .partition(|o| matches!(o, DepotOutput::Transmit { .. }));
-    tx.sort_by_key(|o| match o {
-        DepotOutput::Transmit { priority, .. } => *priority,
-        _ => Priority::PushSymbol,
-    });
-    rest.extend(tx);
-    rest
+/// Repeaters still to pass on an encoded raw packet: the hops of a direct
+/// packet's path. A flood's path is where it has been, so it counts none. A
+/// route with transport codes carries four bytes of them before `path_len`.
+fn hops_of(raw: &[u8]) -> usize {
+    let Some(route) = raw.first().map(|h| h & 0x03) else {
+        return 0;
+    };
+    let (direct, at) = match route {
+        0x02 => (true, 1),
+        0x03 => (true, 5),
+        _ => (false, 1),
+    };
+    if !direct {
+        return 0;
+    }
+    raw.get(at).map_or(0, |b| usize::from(b & 0x3f))
+}
+
+impl<S: Store> Depot<S> {
+    /// Records and state changes go out at once, in order. Transmits join
+    /// the packets waiting for the radio, in transmit order (the order
+    /// within a priority kept), and at most one is handed over per call:
+    /// none within `TURNAROUND` of a packet heard, and none until the last
+    /// one handed over has had its airtime and its gap
+    /// ([`RadioParams::burst_spacing_ms`]).
+    fn pace(&mut self, now: Millis, out: Vec<DepotOutput>) -> Vec<DepotOutput> {
+        let mut rest = Vec::with_capacity(out.len());
+        for o in out {
+            let DepotOutput::Transmit { priority, raw } = o else {
+                rest.push(o);
+                continue;
+            };
+            if self.waiting.len() >= MAX_WAITING {
+                self.waiting_dropped = self.waiting_dropped.saturating_add(1);
+                match self.waiting.back() {
+                    Some(last) if last.priority > priority => {
+                        self.waiting.pop_back();
+                    }
+                    _ => continue,
+                }
+            }
+            let at = self
+                .waiting
+                .iter()
+                .position(|w| w.priority > priority)
+                .unwrap_or(self.waiting.len());
+            self.waiting.insert(at, Waiting { priority, raw });
+        }
+        if !self.paced {
+            rest.extend(self.waiting.drain(..).map(|w| DepotOutput::Transmit {
+                priority: w.priority,
+                raw: w.raw,
+            }));
+            return rest;
+        }
+        if now >= self.send_at
+            && let Some(w) = self.waiting.pop_front()
+        {
+            let spacing = self.radio.burst_spacing_ms(w.raw.len(), hops_of(&w.raw));
+            self.send_at = now.saturating_add(spacing);
+            rest.push(DepotOutput::Transmit {
+                priority: w.priority,
+                raw: w.raw,
+            });
+        }
+        rest
+    }
 }
