@@ -33,8 +33,6 @@
 //! refuses (newer version, damaged) is kept by the host and reported to the
 //! user; the message is not in the outbox. The app sets the radio's clock
 //! from the phone; with no wall clock the validity window is advisory.
-//! [`Outbox::snapshot`] is the whole in-memory state, timers included, for a
-//! simulator to fork a run.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -76,7 +74,6 @@ const MAX_TEXT: usize = MAX_SINGLE_TEXT;
 /// Floods and zero-hop sends carry 2-byte path hashes (ADR 0009).
 const HASH_SIZE: u8 = 2;
 const RECORD_VERSION: u8 = 1;
-const SNAPSHOT_VERSION: u8 = 1;
 /// Oldest held age is in 10-minute units.
 const AGE_UNIT_S: u64 = 600;
 /// Inner record version and kinds (wire format section 3).
@@ -2326,176 +2323,6 @@ impl Outbox {
         self.run(now, wall, false, paths, rng, &mut out);
         out
     }
-
-    /// The whole in-memory state, timers included. Restore with
-    /// [`Outbox::from_snapshot`] in the same boot.
-    pub fn snapshot(&self) -> Vec<u8> {
-        let mut w = Vec::new();
-        w.push(SNAPSHOT_VERSION);
-        w.extend_from_slice(&self.sender_prefix);
-        put_u16(&mut w, self.stream.epoch);
-        put_u32(&mut w, self.stream.next_sequence);
-        put_u32(&mut w, self.valid_from);
-        put_u32(&mut w, self.valid_until);
-        match &self.region {
-            Some(k) => {
-                w.push(1);
-                w.extend_from_slice(k);
-            }
-            None => w.push(0),
-        }
-        put_u32(&mut w, self.next_handle);
-        put_opt_u64(&mut w, self.window_at);
-        w.push(self.depots.len() as u8);
-        for d in &self.depots {
-            w.extend_from_slice(&d.id.0);
-            w.push(d.epochs.len() as u8);
-            for e in &d.epochs {
-                put_u16(&mut w, e.0);
-            }
-            put_opt_u32(&mut w, d.seen);
-            put_opt_u32(&mut w, d.time.parts().map(|t| t.0));
-            put_opt_u64(&mut w, d.time.parts().map(|t| t.1));
-            w.push(u8::from(d.faulty));
-            put_opt_u64(&mut w, d.release_at);
-        }
-        put_u16(&mut w, self.messages.len() as u16);
-        for m in &self.messages {
-            let rec = encode_record(m);
-            put_u16(&mut w, rec.len() as u16);
-            w.extend_from_slice(&rec);
-            encode_runtime(&mut w, m);
-        }
-        put_u16(&mut w, self.checks.len() as u16);
-        for c in &self.checks {
-            w.extend_from_slice(&c.tag);
-            w.extend_from_slice(&c.depot.0);
-            put_u16(&mut w, c.epoch.0);
-            w.push(c.path.path_len_byte());
-            w.extend_from_slice(c.path.bytes());
-            put_u64(&mut w, c.deadline);
-            match c.purpose {
-                Purpose::Release => w.push(0),
-                Purpose::Custody(id) => {
-                    w.push(1);
-                    put_id(&mut w, &id);
-                }
-            }
-            w.push(u8::from(c.refreshed));
-            w.push(c.entries.len() as u8);
-            for e in &c.entries {
-                put_id(&mut w, &e.message);
-                w.push(e.piece);
-                w.push(e.attempt);
-            }
-        }
-        w
-    }
-
-    /// Rebuilds an outbox from [`Outbox::snapshot`].
-    pub fn from_snapshot(
-        keys: MemberKeys,
-        timers: OutboxTimers,
-        bytes: &[u8],
-    ) -> Result<Self, Error> {
-        let mut r = Reader::new(bytes);
-        let version = r.u8()?;
-        if version != SNAPSHOT_VERSION {
-            return Err(Error::UnknownVersion);
-        }
-        let sender_prefix = r.arr4()?;
-        let stream = SenderStream {
-            epoch: r.u16()?,
-            next_sequence: r.u32()?,
-        };
-        let mut ob = Outbox::new(keys, sender_prefix, stream, InviteTerms::open(&[]), timers);
-        ob.valid_from = r.u32()?;
-        ob.valid_until = r.u32()?;
-        ob.region = match r.u8()? {
-            0 => None,
-            1 => {
-                let mut k = [0u8; 16];
-                k.copy_from_slice(r.take(16)?);
-                Some(k)
-            }
-            _ => return Err(Error::Invalid("region")),
-        };
-        ob.next_handle = r.u32()?;
-        ob.window_at = r.opt_u64()?;
-        let nd = r.u8()?;
-        for _ in 0..nd {
-            let mut d = DepotState::new(DepotId(r.arr4()?));
-            let ne = r.u8()?;
-            for _ in 0..ne {
-                d.epochs
-                    .push(StoreEpoch(r.u16()?))
-                    .map_err(|_| Error::Invalid("epochs"))?;
-            }
-            d.seen = r.opt_u32()?;
-            let value = r.opt_u32()?;
-            let at = r.opt_u64()?;
-            d.time = DepotTime::from_parts(value.zip(at));
-            d.faulty = r.u8()? != 0;
-            d.noticed = d.faulty;
-            d.release_at = r.opt_u64()?;
-            ob.depots.push(d).map_err(|_| Error::Invalid("depots"))?;
-        }
-        let nm = r.u16()?;
-        if usize::from(nm) > MAX_MESSAGES {
-            return Err(Error::Invalid("messages"));
-        }
-        for _ in 0..nm {
-            let len = usize::from(r.u16()?);
-            let rec = r.take(len)?;
-            let mut rr = Reader::new(rec);
-            let mut m = decode_record(&ob.keys, &mut rr)?;
-            rr.end()?;
-            decode_runtime(&mut r, &mut m)?;
-            ob.messages.push(m);
-        }
-        let nc = r.u16()?;
-        if usize::from(nc) > MAX_MESSAGES + MAX_PINNED {
-            return Err(Error::Invalid("checks"));
-        }
-        for _ in 0..nc {
-            let tag = r.arr4()?;
-            let depot = DepotId(r.arr4()?);
-            let epoch = StoreEpoch(r.u16()?);
-            let path = read_path(&mut r)?;
-            let deadline = r.u64()?;
-            let purpose = match r.u8()? {
-                0 => Purpose::Release,
-                1 => Purpose::Custody(get_id(&mut r)?),
-                _ => return Err(Error::Invalid("check purpose")),
-            };
-            let refreshed = r.u8()? != 0;
-            let ne = r.u8()?;
-            let mut entries = heapless::Vec::new();
-            for _ in 0..ne {
-                let e = Entry {
-                    message: get_id(&mut r)?,
-                    piece: r.u8()?,
-                    attempt: r.u8()?,
-                };
-                entries.push(e).map_err(|_| Error::Invalid("entries"))?;
-            }
-            ob.checks.push(Check {
-                tag,
-                depot,
-                epoch,
-                path,
-                deadline,
-                purpose,
-                entries,
-                refreshed,
-                // Its packet went in an earlier run.
-                handle: u32::MAX,
-                on_air: false,
-            });
-        }
-        r.end()?;
-        Ok(ob)
-    }
 }
 
 /// Called after a piece was marked echoed, with `was` the message's
@@ -2556,27 +2383,6 @@ fn put_u16(w: &mut Vec<u8>, v: u16) {
 fn put_u32(w: &mut Vec<u8>, v: u32) {
     w.extend_from_slice(&v.to_le_bytes());
 }
-fn put_u64(w: &mut Vec<u8>, v: u64) {
-    w.extend_from_slice(&v.to_le_bytes());
-}
-fn put_opt_u64(w: &mut Vec<u8>, v: Option<u64>) {
-    match v {
-        Some(v) => {
-            w.push(1);
-            put_u64(w, v);
-        }
-        None => w.push(0),
-    }
-}
-fn put_opt_u32(w: &mut Vec<u8>, v: Option<u32>) {
-    match v {
-        Some(v) => {
-            w.push(1);
-            put_u32(w, v);
-        }
-        None => w.push(0),
-    }
-}
 fn put_id(w: &mut Vec<u8>, id: &MessageId) {
     w.extend_from_slice(&id.sender_prefix);
     put_u16(w, id.sender_epoch);
@@ -2610,29 +2416,9 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.arr4()?))
     }
-    fn u64(&mut self) -> Result<u64, Error> {
-        let s = self.take(8)?;
-        let mut a = [0u8; 8];
-        a.copy_from_slice(s);
-        Ok(u64::from_le_bytes(a))
-    }
     fn arr4(&mut self) -> Result<[u8; 4], Error> {
         let s = self.take(4)?;
         Ok([s[0], s[1], s[2], s[3]])
-    }
-    fn opt_u64(&mut self) -> Result<Option<u64>, Error> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.u64()?)),
-            _ => Err(Error::Invalid("option tag")),
-        }
-    }
-    fn opt_u32(&mut self) -> Result<Option<u32>, Error> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.u32()?)),
-            _ => Err(Error::Invalid("option tag")),
-        }
     }
     fn end(&self) -> Result<(), Error> {
         if self.b.is_empty() {
@@ -2656,14 +2442,6 @@ fn get_id(r: &mut Reader) -> Result<MessageId, Error> {
         sequence,
         digest,
     })
-}
-
-fn read_path(r: &mut Reader) -> Result<Path, Error> {
-    let len = r.u8()?;
-    let hash_size = usize::from((len >> 6) + 1);
-    let n = usize::from(len & 0x3f) * hash_size;
-    let bytes = r.take(n)?;
-    Path::from_wire(len, bytes)
 }
 
 fn encode_record(m: &Message) -> Vec<u8> {
@@ -2811,180 +2589,6 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         };
     }
     Ok(m)
-}
-
-fn phase_byte(p: Phase) -> u8 {
-    match p {
-        Phase::Queued => 0,
-        Phase::Sent => 1,
-        Phase::Waiting => 2,
-        Phase::Checking => 3,
-        Phase::Held => 4,
-        Phase::Stored => 5,
-    }
-}
-
-fn phase_from(b: u8) -> Result<Phase, Error> {
-    Ok(match b {
-        0 => Phase::Queued,
-        1 => Phase::Sent,
-        2 => Phase::Waiting,
-        3 => Phase::Checking,
-        4 => Phase::Held,
-        5 => Phase::Stored,
-        _ => return Err(Error::Invalid("phase")),
-    })
-}
-
-fn encode_runtime(w: &mut Vec<u8>, m: &Message) {
-    w.push(phase_byte(m.phase));
-    match m.shown {
-        None => w.push(0),
-        Some(OutboxState::Stored(n)) => {
-            w.push(1);
-            w.push(n);
-        }
-        Some(OutboxState::Retired { expired }) => {
-            w.push(2);
-            w.push(u8::from(expired));
-        }
-        Some(s) => {
-            w.push(3);
-            w.push(match s {
-                OutboxState::Queued => 0,
-                OutboxState::Sent => 1,
-                OutboxState::Waiting => 2,
-                OutboxState::Checking => 3,
-                OutboxState::Discarded => 5,
-                _ => 4,
-            });
-        }
-    }
-    put_opt_u64(w, m.timer);
-    put_opt_u64(w, m.no_depot_at);
-    put_u64(w, m.backoff);
-    put_opt_u64(w, m.next_allowed);
-    w.push(m.rounds);
-    match m.target {
-        Some(d) => {
-            w.push(1);
-            w.extend_from_slice(&d.0);
-        }
-        None => w.push(0),
-    }
-    put_opt_u64(w, m.last_zero_hop);
-    put_u64(w, m.keep_at);
-    put_u64(w, m.armed_at);
-    w.push(u8::from(m.armed));
-    for p in &m.pieces {
-        w.push(p.sent());
-        w.push(u8::from(p.echoed));
-        put_opt_u32(w, p.flood_handle);
-        w.push(p.reuse);
-        w.push(p.confirmed.len() as u8);
-        for (d, n) in &p.confirmed {
-            w.extend_from_slice(&d.0);
-            w.push(*n);
-        }
-        // Custody is in the record only for a persisted message; the
-        // snapshot keeps the in-memory set, which can differ.
-        w.push(p.custody.len() as u8);
-        for c in &p.custody {
-            w.extend_from_slice(&c.depot.0);
-            put_u16(w, c.epoch.0);
-            w.push(c.attempt);
-            w.push(u8::from(c.evicted));
-        }
-    }
-    w.push(m.pending.len() as u8);
-    for r in &m.pending {
-        put_u32(w, r.handle);
-        w.extend_from_slice(&r.hash.0);
-        w.extend_from_slice(&r.depot.0);
-        w.push(r.piece);
-        w.push(r.hops);
-    }
-}
-
-fn decode_runtime(r: &mut Reader, m: &mut Message) -> Result<(), Error> {
-    m.phase = phase_from(r.u8()?)?;
-    m.shown = match r.u8()? {
-        0 => None,
-        1 => Some(OutboxState::Stored(r.u8()?)),
-        2 => Some(OutboxState::Retired {
-            expired: r.u8()? != 0,
-        }),
-        3 => Some(match r.u8()? {
-            0 => OutboxState::Queued,
-            1 => OutboxState::Sent,
-            2 => OutboxState::Waiting,
-            3 => OutboxState::Checking,
-            4 => OutboxState::Held,
-            5 => OutboxState::Discarded,
-            _ => return Err(Error::Invalid("state")),
-        }),
-        _ => return Err(Error::Invalid("state")),
-    };
-    m.timer = r.opt_u64()?;
-    m.no_depot_at = r.opt_u64()?;
-    m.backoff = r.u64()?;
-    m.next_allowed = r.opt_u64()?;
-    m.rounds = r.u8()?;
-    m.target = match r.u8()? {
-        0 => None,
-        1 => Some(DepotId(r.arr4()?)),
-        _ => return Err(Error::Invalid("target")),
-    };
-    m.last_zero_hop = r.opt_u64()?;
-    m.keep_at = r.u64()?;
-    m.armed_at = r.u64()?;
-    m.armed = r.u8()? != 0;
-    for p in &mut m.pieces {
-        let sent = usize::from(r.u8()?);
-        if sent > p.hashes.len() {
-            return Err(Error::Invalid("attempts sent"));
-        }
-        p.hashes.truncate(sent);
-        p.echoed = r.u8()? != 0;
-        p.flood_handle = r.opt_u32()?;
-        p.reuse = r.u8()?;
-        p.confirmed.clear();
-        let nc = r.u8()?;
-        for _ in 0..nc {
-            let d = DepotId(r.arr4()?);
-            let n = r.u8()?;
-            p.confirmed
-                .push((d, n))
-                .map_err(|_| Error::Invalid("confirmed"))?;
-        }
-        p.custody.clear();
-        let nk = r.u8()?;
-        for _ in 0..nk {
-            let c = Custody {
-                depot: DepotId(r.arr4()?),
-                epoch: StoreEpoch(r.u16()?),
-                attempt: r.u8()?,
-                evicted: r.u8()? != 0,
-            };
-            p.custody.push(c).map_err(|_| Error::Invalid("custody"))?;
-        }
-    }
-    let np = r.u8()?;
-    for _ in 0..np {
-        let handle = r.u32()?;
-        let h = r.take(8)?;
-        let mut hash = [0u8; 8];
-        hash.copy_from_slice(h);
-        let res = Resend {
-            handle,
-            hash: PacketHash(hash),
-            depot: DepotId(r.arr4()?),
-            piece: r.u8()?,
-            hops: r.u8()?,
-        };
-        m.pending.push(res).map_err(|_| Error::Invalid("pending"))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

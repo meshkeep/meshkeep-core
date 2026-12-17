@@ -221,15 +221,6 @@ impl DepotTime {
             _ => 0,
         }
     }
-
-    /// The value and when it was learned, for a simulator snapshot.
-    pub fn parts(&self) -> Option<(u32, Millis)> {
-        self.value
-    }
-
-    pub fn from_parts(value: Option<(u32, Millis)>) -> Self {
-        Self { value }
-    }
 }
 
 /// What member sync is told.

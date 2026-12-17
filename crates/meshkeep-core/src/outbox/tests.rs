@@ -1106,15 +1106,6 @@ fn a_new_epoch_replaces_a_larger_time() {
 }
 
 #[test]
-fn depot_time_survives_a_snapshot() {
-    let (h, d, _) = timed_setup(5000);
-    let snap = h.ob.snapshot();
-    let ob = Outbox::from_snapshot(keys(), h.timers, &snap).unwrap();
-    assert_eq!(ob.snapshot(), snap);
-    let _ = d;
-}
-
-#[test]
 fn over_limit_backs_off() {
     let (mut h, d, _, out) = checking_setup();
     let st = d.answer(&out, StatusCode::OverLimit).unwrap();
@@ -1464,7 +1455,7 @@ fn long_message_is_stored_only_when_every_piece_is_held() {
     assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(2)));
 }
 
-// ---- Power loss, restart, snapshot ----
+// ---- Power loss and restart ----
 
 #[test]
 fn restart_keeps_stored_message() {
@@ -1557,62 +1548,7 @@ fn restore_rejects_bad_records() {
         let mut b = vec![0u8; n];
         rng.fill_bytes(&mut b);
         let _ = h.ob.restore(&b);
-        let _ = Outbox::from_snapshot(keys(), OutboxTimers::default(), &b);
     }
-}
-
-#[test]
-fn snapshot_mid_scenario_continues_identically() {
-    let (mut h, d, _, out) = checking_setup();
-    let st = d.answer(&out, StatusCode::Done).unwrap();
-    let out = h.heard(&st);
-    let r = resends(&out);
-    // Mid-scenario: a resend unconfirmed, a check pending.
-    let snap = h.ob.snapshot();
-    let mut twin = Outbox::from_snapshot(keys(), h.timers, &snap).unwrap();
-    assert_eq!(twin.snapshot(), snap);
-    let mut paths2 = h.paths.clone();
-    let mut rng2 = h.rng.clone();
-    let mut d2 = Depot::new(D1, E1);
-    d2.counter = d.counter;
-    let script = |ob: &mut Outbox, paths: &mut PathBook, rng: &mut Xorshift| {
-        let mut log = Vec::new();
-        let mut now = h.now;
-        let wall = |n: Millis| WALL0 + (n / 1000) as u32;
-        log.extend(ob.handle(
-            now,
-            wall(now),
-            OutboxInput::RawHeard {
-                raw: &pass_on(&r[0]),
-            },
-            paths,
-            rng,
-        ));
-        for _ in 0..6 {
-            let Some(t) = ob.next_deadline() else { break };
-            now = t;
-            let o = ob.handle(now, wall(now), OutboxInput::Tick, paths, rng);
-            if let Some(st) = d2.answer(&o, StatusCode::Done) {
-                log.extend(o);
-                log.extend(ob.handle(
-                    now,
-                    wall(now),
-                    OutboxInput::RawHeard { raw: &st },
-                    paths,
-                    rng,
-                ));
-            } else {
-                log.extend(o);
-            }
-        }
-        log
-    };
-    let a = script(&mut h.ob, &mut h.paths, &mut h.rng);
-    let b = script(&mut twin, &mut paths2, &mut rng2);
-    assert!(!a.is_empty());
-    assert_eq!(a, b);
-    assert_eq!(h.ob.snapshot(), twin.snapshot());
-    h.observe(&a);
 }
 
 // ---- Bounds and hostile input ----
