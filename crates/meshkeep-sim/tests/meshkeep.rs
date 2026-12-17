@@ -193,8 +193,9 @@ fn the_host_file_store_runs_in_the_simulation_too() {
 /// meshkeep-spec#202 and #203. Carrier sense that hears a signal after 20 or
 /// 30 ms (5 to 7 symbols) and a host round trip of 5, 10 or 20 ms (USB to
 /// BLE): estimates, not measurements. Seeds 0 to 200, fixed before the run.
-/// Every one recovers, within 2 minutes of the announcement that told Bob of
-/// the depot. Undisturbed it takes a confirming list, a list page and a get,
+/// Every one recovers; the worst of the 201 is 68 s after the announcement
+/// that told Bob of the depot (the review's 4001 seeds also reached 68 s),
+/// and 2 minutes is asserted as a ceiling. Undisturbed it takes a confirming list, a list page and a get,
 /// each after `FETCH_BACKOFF` (2 to 10 s), so up to about 40 s; Alice is
 /// hidden from Bob and answers the same announcement, so a request of his can
 /// collide with hers at the repeater and go again after `REQ_WAIT` and

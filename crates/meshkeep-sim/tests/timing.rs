@@ -4,9 +4,11 @@
 //! alone or several at once that cannot hear one another, on clean and on
 //! lossy links.
 //!
-//! Every scenario runs seeds 0 to 200, fixed before the first run. The
-//! bounds asserted are stated in each test; the `sweep` test prints the
-//! whole table.
+//! Every scenario runs seeds 0 to 200, fixed before the first run. What is
+//! asserted is that all 201 recover, and a ceiling above the worst of those
+//! 201 runs as a regression guard. The ceilings are not bounds on recovery:
+//! under loss the time has a long tail. The `sweep` test prints the whole
+//! table with percentiles.
 
 use meshkeep_core::depot::store::{MemStore, Store};
 use meshkeep_core::{
@@ -278,62 +280,71 @@ fn case(hops: usize, missed: usize, members: usize, loss: f64) -> Case {
     }
 }
 
-/// Every seed recovers, the slowest within `bound_s` of the return.
-fn assert_bound(c: Case, bound_s: u64) {
+/// Every one of the 201 seeds recovers, the slowest within `ceiling_s` of the
+/// return. The ceiling is a regression guard set above the worst of these 201
+/// runs. It is not a bound on recovery: the time has a long tail, and more
+/// seeds find slower runs (each test says how much slower).
+fn assert_worst_of_201(c: Case, ceiling_s: u64) {
     let s = summarise(c);
     assert_eq!(
         s.recovered,
         SEEDS.count(),
         "{c:?}: not every seed recovered"
     );
-    assert!(s.max() <= bound_s, "{c:?}: slowest {} s", s.max());
+    assert!(s.max() <= ceiling_s, "{c:?}: slowest {} s", s.max());
 }
 
 /// Clean links. A member back in range lists after `RECONNECT_WAIT` (2 min),
 /// then gets up to 8 packets, or asks for a push of more. With nothing lost
-/// that is a few packets each way, spaced for the repeaters on the path: the
-/// bound is 5 minutes from the return, 2 of them the reconnect wait
-/// (slowest measured: 212 s, 12 packets through two repeaters).
+/// that is a few packets each way, spaced for the repeaters on the path.
+/// Worst of 201 seeds: 212 s from the return (12 packets through two
+/// repeaters), 120 s of it the reconnect wait. The review's 4001 seeds
+/// reached 213 s, so 5 minutes is close to a true bound here.
 #[test]
-fn clean_links_recover_within_5_minutes_of_the_return() {
+fn clean_links_worst_of_201_seeds_is_under_5_minutes() {
     for hops in [0, 1, 2] {
         for missed in [1, 12] {
-            assert_bound(case(hops, missed, 1, 0.0), 300);
+            assert_worst_of_201(case(hops, missed, 1, 0.0), 300);
         }
     }
 }
 
 /// Four members come back at the same moment and none hears another, so
 /// their first requests collide at the repeater. Each asks again after
-/// `REQ_WAIT` and a `RETRY` drawn from 10 to 20 s, which parts them. Bound:
-/// 15 minutes from the return on clean links (slowest measured: 647 s).
+/// `REQ_WAIT` and a `RETRY` drawn from 10 to 20 s, which parts them. 5
+/// packets missed, clean links. Worst of 201 seeds: 369 s direct, 625 s and
+/// 647 s through one and two repeaters. Not a bound: the review's 4001 seeds
+/// reached 983 s.
 #[test]
-fn hidden_members_returning_together_recover_within_15_minutes() {
+fn four_hidden_members_5_missed_worst_of_201_seeds_is_under_15_minutes() {
     for hops in [0, 1, 2] {
-        assert_bound(case(hops, 5, 4, 0.0), 900);
+        assert_worst_of_201(case(hops, 5, 4, 0.0), 900);
     }
 }
 
-/// One packet in ten lost on every link, each way. Bounds from the return:
-/// 15 minutes direct, 30 minutes through one repeater, 1 hour through two
-/// (slowest measured: 341 s, 870 s and 2907 s).
+/// One packet in ten lost on every link, each way, 12 packets missed. Worst
+/// of 201 seeds from the return: 341 s direct, 875 s through one repeater,
+/// 2907 s through two (p99 328 s, 813 s, 1614 s). Not bounds: the review's
+/// 4001 seeds reached 2287 s through one repeater and 5772 s through two.
 #[test]
-fn ten_percent_loss_recovers_within_the_stated_bounds() {
-    assert_bound(case(0, 12, 1, 0.1), 15 * 60);
-    assert_bound(case(1, 12, 1, 0.1), 30 * 60);
-    assert_bound(case(2, 12, 1, 0.1), 60 * 60);
+fn ten_percent_loss_12_missed_worst_of_201_seeds() {
+    assert_worst_of_201(case(0, 12, 1, 0.1), 15 * 60);
+    assert_worst_of_201(case(1, 12, 1, 0.1), 30 * 60);
+    assert_worst_of_201(case(2, 12, 1, 0.1), 60 * 60);
 }
 
-/// One packet in five lost on every link, each way: a request and its reply
-/// through one repeater both arrive 41 times in 100. Bounds from the return:
-/// 15 minutes direct, 2 hours through one repeater (slowest measured: 481 s
-/// and 6034 s; 9 in 10 through one repeater are done in 16 minutes). Nothing
-/// is claimed through two repeaters, where an exchange succeeds 26 times in
-/// 100: the `sweep` table has those rows.
+/// One packet in five lost on every link, each way, 12 packets missed: a
+/// request and its reply through one repeater both arrive 41 times in 100.
+/// Worst of 201 seeds from the return: 482 s direct, 6034 s through one
+/// repeater (p90 371 s and 959 s, p99 466 s and 2957 s). Not bounds: the
+/// review's 4001 seeds reached 1029 s direct and 13204 s through one
+/// repeater, and 24 missed takes longer (the `sweep` table). Through two
+/// repeaters, where an exchange succeeds 26 times in 100, nothing is
+/// asserted.
 #[test]
-fn twenty_percent_loss_recovers_within_the_stated_bounds() {
-    assert_bound(case(0, 12, 1, 0.2), 15 * 60);
-    assert_bound(case(1, 12, 1, 0.2), 2 * 3600);
+fn twenty_percent_loss_12_missed_worst_of_201_seeds() {
+    assert_worst_of_201(case(0, 12, 1, 0.2), 15 * 60);
+    assert_worst_of_201(case(1, 12, 1, 0.2), 2 * 3600);
 }
 
 /// Prints the table for the pull request:

@@ -173,7 +173,7 @@ impl Default for SyncTimers {
             backoff_max: 1_800_000,
             confirm_gap: 600_000,
             quiet: 1_800_000,
-            push_quiet: 15_000,
+            push_quiet: 20_000,
             need_min: 2_000,
             need_max: 10_000,
             announce_wait: 1_800_000,
@@ -338,8 +338,10 @@ struct Pending {
     /// Some reply (a replay, or a status with replays to follow) came back
     /// for it.
     answered: bool,
-    /// A status said the depot holds what is still to come.
-    statused: bool,
+    /// A status marked every prefix of the get as held. A depot sends a
+    /// status to a get only when something asked for is not replayed, so
+    /// this one means a replay does not fit the path.
+    omitted: bool,
     /// The phase when it was sent. A confirming list that changes nothing
     /// returns to it, deadline and all.
     prior: Phase,
@@ -362,8 +364,11 @@ struct Lack {
     index: Option<u32>,
     /// `FETCH_BACKOFF`: no get before this.
     due: Millis,
-    /// Gets answered without it.
+    /// Gets for it alone that the depot answered with a status saying it
+    /// holds it, and no replay.
     tries: u8,
+    /// A get with it was answered that way: ask for it alone.
+    alone: bool,
 }
 
 #[cfg(feature = "raptorq")]
@@ -866,13 +871,22 @@ impl MemberSync {
         if p.answered {
             // Some replays came: the path works. What did not arrive is
             // lacking again, after a fresh backoff.
-            // A replay the depot said it holds and did not send (it does
-            // not fit the path) is given up after `MAX_GET_TRIES`; one that
-            // may simply have been lost is not counted.
-            if let (true, Op::Get { prefixes }) = (p.statused, &p.op) {
+            // The depot held everything asked and still sent a status: some
+            // replay does not fit the path. Which one is known only for a get
+            // of one prefix, so what still lacks is asked for alone from now
+            // on, and a get for it alone answered that way counts towards
+            // `MAX_GET_TRIES`. A replay lost on air is never counted: a get
+            // for one packet that fits is answered by the replay with no
+            // status.
+            if let (true, Op::Get { prefixes }) = (p.omitted, &p.op) {
+                let single = prefixes.len() == 1;
                 for l in &mut self.lacking {
                     if prefixes.contains(&l.prefix) {
-                        l.tries = l.tries.saturating_add(1);
+                        if single {
+                            l.tries = l.tries.saturating_add(1);
+                        } else {
+                            l.alone = true;
+                        }
                     }
                 }
             }
@@ -1091,7 +1105,7 @@ impl MemberSync {
             stamp,
             refreshed,
             answered: false,
-            statused: false,
+            omitted: false,
             prior: self.phase,
         });
         true
@@ -1237,11 +1251,17 @@ impl MemberSync {
         self.lacking.retain(|l| l.tries < MAX_GET_TRIES);
         let mut prefixes: heapless::Vec<Prefix, MAX_GET_PREFIXES> = heapless::Vec::new();
         // Once a get is due it asks for everything lacking that fits: the
-        // request costs the same.
-        for l in &self.lacking {
+        // request costs the same. Packets whose replay may not fit the path
+        // wait for the rest, then go one to a get.
+        for l in self.lacking.iter().filter(|l| !l.alone) {
             if prefixes.push(l.prefix).is_err() {
                 break;
             }
+        }
+        if prefixes.is_empty()
+            && let Some(l) = self.lacking.first()
+        {
+            let _ = prefixes.push(l.prefix);
         }
         if prefixes.is_empty() {
             self.settle(now, paths, rng, out);
@@ -1409,6 +1429,7 @@ impl MemberSync {
             index,
             due,
             tries: 0,
+            alone: false,
         });
         true
     }
@@ -1758,7 +1779,10 @@ impl MemberSync {
                 self.backoff = 0;
                 self.retry = 0;
                 let mut due = false;
+                let mut all_held = false;
                 if let Op::Get { prefixes } = &p.op {
+                    all_held = (0..prefixes.len())
+                        .all(|i| i < usize::from(status.n) && status.bitmap & (1 << i) != 0);
                     for (i, pre) in prefixes.iter().enumerate() {
                         let held = i < usize::from(status.n) && status.bitmap & (1 << i) != 0;
                         if !held {
@@ -1775,7 +1799,7 @@ impl MemberSync {
                     // not over, and nothing else is asked meanwhile.
                     let mut p = p;
                     p.answered = true;
-                    p.statused = true;
+                    p.omitted = all_held;
                     p.wait_from = now;
                     self.pending = Some(p);
                     return;

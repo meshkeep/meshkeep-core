@@ -1507,9 +1507,9 @@ mod push {
     fn a_need_follows_2_to_10_seconds_after_the_batch_goes_quiet() {
         let (mut h, d, _, batch, at) = short_batch();
         // PUSH_QUIET after the last of the batch heard, then 2 to 10 s.
-        assert_eq!(d.requests_in(&h.run_until(at + 17 * S - 1)), 0);
+        assert_eq!(d.requests_in(&h.run_until(at + 22 * S - 1)), 0);
         let (out, when) = h.next_request(&d);
-        assert!(when <= at + 25 * S);
+        assert!(when <= at + 30 * S);
         let (_, req, _) = d.request_in(&out).unwrap();
         let Op::Need {
             batch_id, count, ..
@@ -1525,12 +1525,12 @@ mod push {
     fn a_need_is_suppressed_by_another_at_least_as_large() {
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_from_other(&d, batch.batch_id, 6));
-        let out = h.run_until(at + 25 * S);
+        let out = h.run_until(at + 30 * S);
         assert_eq!(d.requests_in(&out), 0, "suppressed");
         // A smaller one does not suppress.
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_from_other(&d, batch.batch_id, 5));
-        let out = h.run_until(at + 25 * S);
+        let out = h.run_until(at + 30 * S);
         assert_eq!(d.requests_in(&out), 1);
     }
 
@@ -1540,14 +1540,14 @@ mod push {
         // some of them gets only those from the depot: ours still goes.
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_naming(&d, batch.batch_id, 32, 0x001));
-        let out = h.run_until(at + 25 * S);
+        let out = h.run_until(at + 30 * S);
         assert_eq!(d.requests_in(&out), 1);
         let (_, req, _) = d.request_in(&out).unwrap();
         assert!(matches!(req.op, Op::Need { missing: 0x3ff, .. }));
         // A need naming every source symbol we miss serves us.
         let (mut h, d, _, batch, at) = short_batch();
         h.heard(&need_naming(&d, batch.batch_id, 1, 0x7ff));
-        let out = h.run_until(at + 25 * S);
+        let out = h.run_until(at + 30 * S);
         assert_eq!(d.requests_in(&out), 0, "suppressed");
     }
 
@@ -2134,4 +2134,68 @@ fn replays_lost_from_a_reply_are_asked_for_again_together_and_never_given_up() {
     }
     assert_eq!(h.ms.lacking().count(), 0);
     assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+/// The request in `out` as a get: its tag and prefixes.
+fn get_in(d: &Depot, out: &[SyncOutput]) -> ([u8; 4], Vec<Prefix>) {
+    let (_, req, _) = d.request_in(out).expect("a request");
+    let Op::Get { prefixes } = &req.op else {
+        panic!("a get");
+    };
+    (req.tag, prefixes.to_vec())
+}
+
+#[test]
+fn a_replay_that_does_not_fit_is_asked_for_alone_and_given_up_after_3_gets() {
+    let (mut h, d, _) = two_lacking();
+    let (out, _) = h.next_request(&d);
+    let (tag, asked) = get_in(&d, &out);
+    assert_eq!(asked.len(), 2);
+    // The depot holds both, but the second replay does not fit the path: it
+    // sends a status marking both held, and the first replay.
+    let replies = d.answer(&out);
+    h.heard(&d.status(tag, StatusCode::Done, 2, 0b11));
+    let out = h.heard(&replies[0]);
+    assert_eq!(delivered(&out).len(), 1);
+    assert!(h.ms.reply_due(), "the other replay is waited for");
+    // Three gets for it alone, each answered by a status and no replay.
+    for _ in 0..3 {
+        let (out, _) = h.next_request(&d);
+        let (tag, asked) = get_in(&d, &out);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(h.ms.lacking().count(), 1);
+        h.heard(&d.status(tag, StatusCode::Done, 1, 0b1));
+    }
+    h.advance(60 * S);
+    assert_eq!(h.ms.lacking().count(), 0, "given up");
+    assert_eq!(h.ms.state(), SyncState::Idle);
+}
+
+#[test]
+fn a_replay_lost_on_air_never_counts_towards_giving_up() {
+    let (mut h, mut d) = synced(10);
+    d.fill(10, 13);
+    let out = h.heard(&d.announce(0));
+    h.heard_all(&d.answer(&out));
+    assert_eq!(h.ms.lacking().count(), 3);
+    // One of the three is evicted, so the first get is answered with a
+    // status (one not held) and two replays, and every replay is lost, then
+    // and after.
+    let gone = prefix_of(&d.store[12]);
+    d.store.truncate(12);
+    for round in 0..8 {
+        let (out, _) = h.next_request(&d);
+        let (tag, asked) = get_in(&d, &out);
+        if round == 0 {
+            let bitmap = asked
+                .iter()
+                .enumerate()
+                .fold(0u16, |b, (i, p)| if *p == gone { b } else { b | 1 << i });
+            h.heard(&d.status(tag, StatusCode::Done, 3, bitmap));
+        }
+        if round > 0 {
+            assert_eq!(asked.len(), 2, "round {round}: both asked together");
+        }
+        assert_eq!(h.ms.lacking().count(), 2, "round {round}: neither given up");
+    }
 }

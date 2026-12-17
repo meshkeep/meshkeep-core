@@ -70,7 +70,7 @@ fn mem() -> MemStore {
 
 /// A started depot whose first epoch is durable, at local time 0.
 fn running<S: Store>(store: S, rng: &mut Xorshift) -> Depot<S> {
-    let mut d = Depot::with_slot(keys(), vec![], store, 0);
+    let mut d = Depot::with_slot(keys(), vec![], store, 0).unpaced();
     let out = d.on_tick(0, rng);
     assert_eq!(out, vec![DepotOutput::Persist]);
     assert_eq!(d.epoch(), None);
@@ -508,7 +508,7 @@ fn a_pending_epoch_saved_during_a_fault_is_applied_after_a_new_log() {
     store.set_fail_writes(true);
     assert!(store.raise_ceilings(true, None).is_err());
     assert!(store.fault().is_some());
-    let mut d = Depot::with_slot(keys(), vec![], store, 0);
+    let mut d = Depot::with_slot(keys(), vec![], store, 0).unpaced();
     assert!(d.on_tick(0, &mut rng).contains(&DepotOutput::Persist));
     d.persist_done(0, true, &mut rng);
     assert_eq!(d.epoch(), None);
@@ -869,7 +869,7 @@ fn restart_resumes_above_the_restart_point_with_counters_ahead() {
     assert_eq!(store.restart(), Recovery::Intact);
     let r = store.restart_point();
     assert_eq!(r, ceiling + START_SKIP_S);
-    let mut d = Depot::new(keys(), vec![], store, Some(persisted));
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted)).unpaced();
 
     // Same epoch, no record written, and a start that reports nothing
     // writes nothing.
@@ -910,7 +910,7 @@ fn new_epoch_after(
     rng: &mut Xorshift,
 ) -> Depot<MemStore> {
     assert!(matches!(store.restart(), Recovery::NewLog(_)));
-    let mut d = Depot::new(keys(), vec![], store, Some(persisted));
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted)).unpaced();
     // The new epoch is persisted before anything is stored or sent.
     assert_eq!(d.on_tick(0, rng), vec![DepotOutput::Persist]);
     assert_eq!(d.epoch(), None);
@@ -1143,7 +1143,8 @@ fn a_lost_shared_log_moves_every_channel_to_a_new_epoch() {
         vec![],
         Shared(log.clone()),
         1,
-    );
+    )
+    .unpaced();
     assert_eq!(b.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
     b.persist_done(0, true, &mut rng);
     let (old_a, old_b) = (a.epoch().unwrap(), b.epoch().unwrap());
@@ -1294,7 +1295,7 @@ fn a_push_that_cannot_fit_is_neither_charged_nor_cached() {
 #[test]
 fn a_failed_record_write_is_retried_and_nothing_is_used_until_durable() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     assert_eq!(d.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
     let mut now = 0;
     for wait in [S, 10 * S, MIN, 10 * MIN, 10 * MIN] {
@@ -1328,7 +1329,7 @@ fn provisioning_bytes_and_revocation_by_invite_version() {
     assert_eq!(back.keys.depot_id, ID);
     assert!(Provisioning::from_bytes(&bytes[..bytes.len() - 1]).is_err());
 
-    let mut d = Depot::with_slot(back.keys, back.area_paths, mem(), 0);
+    let mut d = Depot::with_slot(back.keys, back.area_paths, mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     let epoch = d.epoch().unwrap();
@@ -1376,7 +1377,8 @@ fn provisioning_bytes_and_revocation_by_invite_version() {
         vec![],
         store,
         0,
-    );
+    )
+    .unpaced();
     d.on_tick(now, &mut rng);
     d.persist_done(now, true, &mut rng);
     assert_ne!(d.epoch(), Some(epoch));
@@ -1629,7 +1631,7 @@ fn an_announcement_round_is_not_lost_to_a_failed_counter_raise() {
 #[test]
 fn a_record_replaced_during_its_write_is_written_again_before_use() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     assert_eq!(d.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
     let first = d.persist().unwrap().epoch;
     // A second new epoch while the first record's write is unanswered (a
@@ -1654,7 +1656,7 @@ fn a_record_replaced_during_its_write_is_written_again_before_use() {
 #[test]
 fn a_replaced_record_whose_write_failed_is_retried() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     let mut out = Vec::new();
     d.new_epoch(&mut rng, &mut out);
@@ -1727,7 +1729,7 @@ fn without_raptorq_a_push_gets_a_code_0_status_and_a_need_nothing() {
 #[test]
 fn announcement_log_keeps_the_newest_eight_first() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     // Idle announcements: each is zero-hop plus area path 1.
@@ -1773,7 +1775,7 @@ fn replacing_area_paths_keeps_epoch_and_store() {
 #[test]
 fn a_new_epoch_arms_the_idle_deadline_at_once() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     assert!(d.epoch().is_some());
@@ -1783,7 +1785,7 @@ fn a_new_epoch_arms_the_idle_deadline_at_once() {
 #[test]
 fn the_announcement_log_holds_the_running_time_that_was_sent() {
     let mut rng = rng();
-    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0);
+    let mut d = Depot::with_slot(keys(), vec![path(&[0xa1, 0xa2])], mem(), 0).unpaced();
     d.on_tick(0, &mut rng);
     d.persist_done(0, true, &mut rng);
     let out = advance(&mut d, &mut rng, S, 31 * MIN);
@@ -1939,4 +1941,17 @@ fn a_status_goes_ahead_of_replays_already_waiting() {
             LinkKind::Replay
         ]
     );
+}
+
+#[test]
+fn hops_are_read_past_transport_codes_and_only_for_direct_packets() {
+    // Direct, two hops of two bytes.
+    assert_eq!(hops_of(&[0x3e, 0x42, 1, 2, 3, 4, 0x6b]), 2);
+    // Zero-hop.
+    assert_eq!(hops_of(&[0x3e, 0x00, 0x6b]), 0);
+    // Direct with transport codes: path_len follows the four code bytes.
+    assert_eq!(hops_of(&[0x3f, 0xaa, 0xbb, 0xcc, 0xdd, 0x41, 1, 2]), 1);
+    // A flood, scoped or not, has no hops to wait for.
+    assert_eq!(hops_of(&[0x19, 0x42, 1, 2, 3, 4]), 0);
+    assert_eq!(hops_of(&[0x18, 0x42, 0xbb, 0xcc, 0xdd, 0x41, 1, 2]), 0);
 }

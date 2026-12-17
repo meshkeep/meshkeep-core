@@ -16,8 +16,8 @@
 //! timer back while an event is handled (and runs due timers first) to stay repeatable.
 //!
 //! The seeds are fixed here, chosen before the first run, and never changed to make a test pass.
-//! The simulator's node settings are the optimistic ones of the simulator's own tests; the
-//! realistic variant is ignored until meshkeep-spec#202 and meshkeep-spec#203 are fixed.
+//! Most scenarios keep the optimistic node settings they were written with; the recovery
+//! scenario also runs at the realistic ones (meshkeep-spec#202, meshkeep-spec#203).
 
 // Members are indexed 0 to 2 across parallel arrays (names, nodes, directories).
 #![allow(clippy::needless_range_loop)]
@@ -64,7 +64,7 @@ const SEEDS: [u64; 4] = [
 ];
 
 /// Carrier sense reports busy after 1 ms and a host answers 40 ms after the radio decodes.
-/// Deliberately optimistic, as in the simulator's own tests. Not a measurement.
+/// Deliberately optimistic. Not a measurement.
 const OPTIMISTIC: NodeOpts = NodeOpts {
     airtime_factor: 1.0,
     pool: 32,
@@ -1218,11 +1218,10 @@ fn same_seed_same_trace() {
     }
 }
 
-/// Members a repeater away from the depot. With the optimistic settings and nothing else
-/// changed from the passing tests, the recovering member (bob near r2) does not catch up within
-/// an hour. meshkeep-spec#218.
+/// Members a repeater away from the depot: the recovering member (bob near r2) catches up.
+/// It did not before the depot spaced its replies and the member asked again on its own timer
+/// (meshkeep-spec#202, #203, #218).
 #[test]
-#[ignore = "meshkeep-spec#218"]
 fn a_member_a_repeater_away_catches_up_from_the_depot() {
     for seed in SEEDS {
         recovery_in(seed, OPTIMISTIC, Topology::Far);
@@ -1239,11 +1238,10 @@ fn a_sender_a_repeater_away_reaches_stored() {
     }
 }
 
-/// Fails at realistic settings: meshkeep-spec#202 (a member's reply collides with the depot's
-/// back-to-back replies) and meshkeep-spec#203 (one lost sync reply leaves a member idle until
-/// the next depot beacon). Not tuned away.
+/// The recovery scenario at realistic carrier sense and host latency: meshkeep-spec#202 (a
+/// member's reply collided with the depot's back-to-back replies) and meshkeep-spec#203 (one
+/// lost sync reply left a member idle until the next depot beacon).
 #[test]
-#[ignore = "meshkeep-spec#202 and meshkeep-spec#203"]
 fn a_member_who_was_unplugged_catches_up_from_the_depot_at_realistic_settings() {
     for seed in SEEDS {
         recovery(seed, REALISTIC);

@@ -29,6 +29,7 @@ use meshkeep_core::depot::store::Recovery;
 use meshkeep_core::depot::{
     Depot, DepotOutput, DepotPersist, DepotState, MAX_AREA_PATHS, Omitted, Priority, Provisioning,
 };
+use meshkeep_core::radio::RadioParams;
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, Invite, MAX_APP_RX_LOG, MAX_APP_TX, MemberKeys, Path,
     RawPacket,
@@ -735,11 +736,18 @@ impl Transport for Link {
     }
 }
 
+/// The modulation settings a companion reported at `app_start`, for the
+/// depot's packet spacing.
+pub fn radio_params(me: &meshkeep_companion::SelfInfo) -> RadioParams {
+    RadioParams::from_companion(me.sf, me.bw_hz, me.cr)
+}
+
 /// A serial path starts with `/`; anything else with a colon is `host:port`.
+/// Returns the companion and the radio settings it reported.
 async fn connect(
     radio: &str,
     clock: MonotonicClock,
-) -> Result<Companion<Link, MonotonicClock>, CmdError> {
+) -> Result<(Companion<Link, MonotonicClock>, RadioParams), CmdError> {
     let link = if !radio.starts_with('/') && radio.contains(':') {
         Link::Tcp(meshkeep_companion::tcp(radio).await?)
     } else {
@@ -748,8 +756,8 @@ async fn connect(
     let mut comp = Companion::with_clock(link, clock, Some(5000));
     comp.resync(500).await?;
     comp.device_query(3).await?;
-    comp.app_start("mkhost").await?;
-    Ok(comp)
+    let me = comp.app_start("mkhost").await?;
+    Ok((comp, radio_params(&me)))
 }
 
 /// The line `mkhost --version` prints and the depot logs first on start.
@@ -784,7 +792,7 @@ pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
     reconnect_loop(
         &clock,
         || connect(&radio, clock),
-        async |comp| {
+        async |(comp, radio)| {
             let h = match host.take() {
                 Some(mut h) => {
                     DepotHost::set_companion(&mut h, comp);
@@ -801,7 +809,12 @@ pub async fn cmd_depot(args: &[String]) -> Result<(), CmdError> {
                 )?,
             };
             let h = host.insert(h);
-            println!("radio connected");
+            // The depot spaces its packets by this radio's airtime.
+            h.depot_mut().set_radio(radio);
+            println!(
+                "radio connected sf={} bw={} cr={} preamble={}",
+                radio.sf, radio.bw_hz, radio.cr, radio.preamble
+            );
             if let Err(e) = h.run().await {
                 println!("radio lost: {e}");
             }

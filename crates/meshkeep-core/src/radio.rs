@@ -42,6 +42,19 @@ impl RadioParams {
         preamble: 32,
     };
 
+    /// The settings a companion reports at `app_start`: spreading factor,
+    /// bandwidth in Hz and coding rate (5 to 8). The preamble follows the
+    /// firmware: 32 symbols at SF8 and below, 16 above
+    /// (`RadioLibWrappers.h` `preambleLengthForSF`).
+    pub fn from_companion(sf: u8, bw_hz: u32, cr: u8) -> Self {
+        Self {
+            sf,
+            bw_hz,
+            cr,
+            preamble: if sf <= 8 { 32 } else { 16 },
+        }
+    }
+
     /// Time on air for `len` raw bytes, in microseconds (SX126x, explicit
     /// header, CRC on; meshkeep-spec `docs/airtime.md`).
     pub fn airtime_us(&self, len: usize) -> u64 {
@@ -110,6 +123,15 @@ mod tests {
             (4 * u64::from(r.preamble) + 17) * (1_000_000u64 << r.sf) / u64::from(r.bw_hz) / 4;
         assert_eq!(preamble_us, 148_480);
         assert!(TURNAROUND * 1000 > preamble_us);
+    }
+
+    #[test]
+    fn companion_settings_take_the_firmware_preamble() {
+        assert_eq!(
+            RadioParams::from_companion(8, 62_500, 8),
+            RadioParams::UK_NARROW
+        );
+        assert_eq!(RadioParams::from_companion(9, 125_000, 5).preamble, 16);
     }
 
     #[test]

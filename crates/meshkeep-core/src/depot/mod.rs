@@ -282,8 +282,8 @@ pub struct Depot<S: Store> {
     waiting: VecDeque<Waiting>,
     /// Nothing is handed to the radio before this.
     send_at: Millis,
-    /// Packets are spaced. Off only in this module's scenario tests, which
-    /// read everything a call produced at once; the spacing has its own.
+    /// Packets are spaced. Off only for scenario tests that read everything
+    /// a call produced at once ([`Self::unpaced`]).
     paced: bool,
     waiting_dropped: u64,
 }
@@ -349,9 +349,17 @@ impl<S: Store> Depot<S> {
             radio: RadioParams::default(),
             waiting: VecDeque::new(),
             send_at: 0,
-            paced: !cfg!(test),
+            paced: true,
             waiting_dropped: 0,
         }
+    }
+
+    /// For scenario tests that read every packet of a call at once: no
+    /// turnaround and no spacing. The spacing has its own tests.
+    #[cfg(test)]
+    pub(crate) fn unpaced(mut self) -> Self {
+        self.paced = false;
+        self
     }
 
     /// The radio's modulation settings, for packet spacing. UK/EU Narrow
@@ -1595,9 +1603,22 @@ fn transmit(out: &mut Vec<DepotOutput>, priority: Priority, path: Path, payload:
     }
 }
 
-/// Hops in an encoded raw packet's path.
+/// Repeaters still to pass on an encoded raw packet: the hops of a direct
+/// packet's path. A flood's path is where it has been, so it counts none. A
+/// route with transport codes carries four bytes of them before `path_len`.
 fn hops_of(raw: &[u8]) -> usize {
-    raw.get(1).map_or(0, |b| usize::from(b & 0x3f))
+    let Some(route) = raw.first().map(|h| h & 0x03) else {
+        return 0;
+    };
+    let (direct, at) = match route {
+        0x02 => (true, 1),
+        0x03 => (true, 5),
+        _ => (false, 1),
+    };
+    if !direct {
+        return 0;
+    }
+    raw.get(at).map_or(0, |b| usize::from(b & 0x3f))
 }
 
 impl<S: Store> Depot<S> {
