@@ -33,6 +33,8 @@ struct Shared {
     slots: Vec<[u8; 16]>,
     /// Frames for `sync_next_message`, as a companion's offline queue holds them.
     queued: VecDeque<Vec<u8>>,
+    /// An empty queue waits instead of failing, as a quiet serial line does.
+    quiet: bool,
 }
 
 /// A companion that answers commands the way the firmware does and lets the test inject pushes.
@@ -135,12 +137,15 @@ impl Transport for ScriptRadio {
     }
 
     async fn recv(&mut self) -> io::Result<Vec<u8>> {
-        self.0
-            .lock()
-            .unwrap()
-            .incoming
-            .pop_front()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+        let (frame, quiet) = {
+            let mut s = self.0.lock().unwrap();
+            (s.incoming.pop_front(), s.quiet)
+        };
+        match frame {
+            Some(f) => Ok(f),
+            None if quiet => std::future::pending().await,
+            None => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+        }
     }
 }
 
@@ -284,15 +289,35 @@ async fn start(
     radio: &ScriptRadio,
     time: &FakeTime,
 ) -> Client<ScriptRadio, FakeClock, Xorshift> {
-    Client::start(
-        StateDir::new(dir.root()),
-        radio.clone(),
-        FakeClock::new(),
-        Box::new(time.clone()),
-        Xorshift(0x5eed_0001_d00d_beef),
-    )
-    .await
-    .unwrap()
+    start_result(dir, radio, time).await.unwrap()
+}
+
+/// `Client::start` with the line quiet while it drains, and the fake clock moved on so
+/// the drain ends.
+async fn start_result(
+    dir: &StateDir,
+    radio: &ScriptRadio,
+    time: &FakeTime,
+) -> Result<Client<ScriptRadio, FakeClock, Xorshift>> {
+    let clock = FakeClock::new();
+    radio.0.lock().unwrap().quiet = true;
+    let (r, ()) = tokio::join!(
+        Client::start(
+            StateDir::new(dir.root()),
+            radio.clone(),
+            clock.clone(),
+            Box::new(time.clone()),
+            Xorshift(0x5eed_0001_d00d_beef),
+        ),
+        async {
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+                clock.advance(500);
+            }
+        }
+    );
+    radio.0.lock().unwrap().quiet = false;
+    r
 }
 
 fn empty_path() -> Path {
@@ -713,16 +738,36 @@ async fn state_from_a_newer_version_is_refused_and_left_alone() {
     dir.write("stream", &newer).unwrap();
     let radio = ScriptRadio::new();
     let time = FakeTime::new(WALL0);
-    let r = Client::start(
-        StateDir::new(dir.root()),
-        radio.clone(),
-        FakeClock::new(),
-        Box::new(time.clone()),
-        Xorshift(1),
-    )
-    .await;
+    let r = start_result(&dir, &radio, &time).await;
     let e = r.err().expect("refused").to_string();
     assert_eq!(e, "refused: state was written by a newer mkhost; update it");
     assert_eq!(dir.read("stream").unwrap(), newer);
     assert!(radio.raw_sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_answer_on_the_line_does_not_poison_the_start() {
+    let dir = joined("stale");
+    let radio = ScriptRadio::new();
+    // What a killed mkhost left behind: the answer to its last command.
+    radio
+        .0
+        .lock()
+        .unwrap()
+        .incoming
+        .push_back(vec![codes::resp::OK]);
+    let time = FakeTime::new(WALL0);
+    start_result(&dir, &radio, &time).await.expect("starts");
+    assert_eq!(radio.commands(codes::cmd::APP_START), 1);
+}
+
+#[test]
+fn send_joins_its_words() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let (_, _, cmd) = parse(args(&["send", "hello", "world", "--wait", "5"])).unwrap();
+    let Cmd::Send { text, wait_s } = cmd else {
+        panic!("not a send");
+    };
+    assert_eq!((text.as_str(), wait_s), ("hello world", 5));
+    assert!(parse(args(&["send"])).is_err());
 }

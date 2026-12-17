@@ -630,6 +630,8 @@ impl<T: Transport, C: Clock, R: RngCore> Client<T, C, R> {
     ) -> Result<Self> {
         let invite = dir.load_invite()?;
         let mut comp = open_companion(transport, clock.clone(), Some(COMMAND_TIMEOUT_MS));
+        // A killed mkhost may have left an answer behind: drain it first.
+        comp.resync(500).await?;
         let me = comp.self_info(APP_NAME).await?;
         let mut own = [0u8; 4];
         own.copy_from_slice(&me.public_key[..4]);
@@ -1077,7 +1079,7 @@ fn parse(args: Vec<String>) -> std::result::Result<(StateDir, Option<Link>, Cmd)
     let cmd = match r.next().as_deref() {
         Some("join") => Cmd::Join(r.next().ok_or(CLIENT_USAGE)?),
         Some("send") => {
-            let mut text = None;
+            let mut words: Vec<String> = Vec::new();
             let mut wait_s = 20;
             while let Some(a) = r.next() {
                 if a == "--wait" {
@@ -1086,11 +1088,15 @@ fn parse(args: Vec<String>) -> std::result::Result<(StateDir, Option<Link>, Cmd)
                         .and_then(|v| v.parse().ok())
                         .ok_or("--wait needs seconds")?;
                 } else {
-                    text = Some(a);
+                    words.push(a);
                 }
             }
             Cmd::Send {
-                text: text.ok_or(CLIENT_USAGE)?,
+                text: if words.is_empty() {
+                    return Err(CLIENT_USAGE.into());
+                } else {
+                    words.join(" ")
+                },
                 wait_s,
             }
         }
@@ -1148,13 +1154,9 @@ pub async fn cmd_client(args: &[String]) -> Result<()> {
     match (&cmd, link) {
         (Cmd::Status, _) => status(&dir)?.iter().for_each(|l| println!("{l}")),
         (Cmd::History, _) => history(&dir)?.iter().for_each(|l| println!("{l}")),
-        (_, None) => return Err(Error::Msg("give --tcp HOST:PORT or --serial PATH".into())),
+        (_, None) => return Err(Error::Msg("give --tcp HOST:PORT or --port PATH".into())),
         (_, Some(Link::Tcp(addr))) => run(meshkeep_companion::tcp(&addr).await?, dir, cmd).await?,
-        (_, Some(Link::Serial(path))) => {
-            let mut t = meshkeep_companion::serial(&path)?;
-            let _ = t.resync().await;
-            run(t, dir, cmd).await?
-        }
+        (_, Some(Link::Serial(path))) => run(meshkeep_companion::serial(&path)?, dir, cmd).await?,
     }
     Ok(())
 }
