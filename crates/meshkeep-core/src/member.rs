@@ -276,6 +276,8 @@ pub enum MemberEvent {
     Refused { reason: Refusal },
     /// Show "Depot D is not storing".
     DepotNotStoring { depot: DepotId },
+    /// Withdraw "Depot D is not storing".
+    DepotStoring { depot: DepotId },
     /// A channel packet of this channel, heard for the first time. The host
     /// may keep it for history and give it back with
     /// [`Member::replay_heard`].
@@ -709,12 +711,25 @@ impl Member {
             self.on_channel_payload(now, &raw.payload, ReceiveSource::Live, meta, rng);
         }
         self.feed_outbox(now, OutboxInput::RawHeard { raw: &raw }, rng);
+        let reachable = |m: &Self| {
+            m.syncs
+                .iter()
+                .filter(|s| m.paths.has_any(s.depot()))
+                .count()
+        };
+        let before = reachable(self);
         for i in 0..self.syncs.len() {
             self.feed_sync(now, i, SyncInput::RawHeard { raw: &raw }, rng);
         }
-        // A reply to a sync request may have confirmed a path the outbox
-        // is waiting for.
-        self.feed_outbox(now, OutboxInput::Tick, rng);
+        // A reply to a sync request may have confirmed a path the outbox is
+        // waiting for, or restored one to a depot that had none left: the
+        // outbox takes that as a path learned, and leaves Held for it.
+        let input = if reachable(self) > before {
+            OutboxInput::PathLearned
+        } else {
+            OutboxInput::Tick
+        };
+        self.feed_outbox(now, input, rng);
         true
     }
 
@@ -1128,6 +1143,9 @@ impl Member {
                 }
                 OutboxOutput::DepotNotStoring { depot } => {
                     self.emit(MemberEvent::DepotNotStoring { depot });
+                }
+                OutboxOutput::DepotStoring { depot } => {
+                    self.emit(MemberEvent::DepotStoring { depot });
                 }
                 OutboxOutput::Persist { message, value } => {
                     self.persist(RecordKey::message(&message), value, Group::Outbox);

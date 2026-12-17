@@ -158,7 +158,8 @@ const _: () = assert!(
 /// Events: queued `id, sender_ts (4), text`; state `id, state (1), arg (1)`
 /// (0 queued, 1 sent, 2 waiting, 3 checking, 4 held, 5 stored with the depot
 /// count in arg, 6 retired with arg 1 if expired, 7 discarded); refused
-/// `reason (1)`; depot not storing `depot (4)`; heard `received (4), payload`;
+/// `reason (1)`; depot not storing and depot storing `depot (4)`; heard
+/// `received (4), payload`;
 /// message `id, sender_ts (4), source (1), has_rx (1), snr_x4 (1), rssi (1),
 /// text`; gap `sender prefix (4), epoch (2), sequence (4)`; invite update
 /// `version (2), valid_until (4), n (1), n depots (4 each)`; checked at
@@ -202,6 +203,8 @@ pub const MK_EV_STORAGE_FAULT: u8 = 10;
 pub const MK_EV_STORAGE_RECOVERED: u8 = 11;
 /// Event kind.
 pub const MK_EV_DEPOT_STATE: u8 = 12;
+/// Event kind: withdraw "depot not storing". Body `depot (4)`.
+pub const MK_EV_DEPOT_STORING: u8 = 13;
 
 /// Time, passed on every stateful call.
 #[repr(C)]

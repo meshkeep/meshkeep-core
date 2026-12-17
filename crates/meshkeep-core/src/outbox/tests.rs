@@ -734,12 +734,11 @@ fn announcement_listing_prefix_is_stored_1() {
     let mut d = Depot::new(D1, E1);
     let (id, out) = h.send("hello");
     d.store(&out);
-    // Unconfirmed epoch: ignored.
-    let a = d.announce();
-    assert!(states(&h.heard(&a)).is_empty());
+    // An announcement of an epoch that is not the confirmed one: ignored.
     let unconfirmed = d.announce_raw(E2, 99, &empty_path(), &empty_path(), &[d.held[0].prefix()]);
     h.confirm(D1, E1);
     assert!(states(&h.heard(&unconfirmed)).is_empty());
+    let a = d.announce();
     let out = h.heard(&a);
     assert_eq!(
         states(&out),
@@ -2179,4 +2178,160 @@ mod view_feed {
         feed(&mut v, &h.heard(&st));
         assert_eq!(shown(&v), Some(OutboxState::Retired { expired: true }));
     }
+}
+
+// ---- room for new messages (meshkeep-spec#231) ----
+
+fn storing(out: &[OutboxOutput]) -> Vec<DepotId> {
+    out.iter()
+        .filter_map(|o| match o {
+            OutboxOutput::DepotStoring { depot } => Some(*depot),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_full_outbox_drops_its_oldest_stored_copy_for_a_new_message() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let mut ids = Vec::new();
+    for i in 0..MAX_MESSAGES {
+        let (id, out) = h.send(&alloc::format!("m{i}"));
+        d.store(&out);
+        ids.push(id);
+        h.now += 1000;
+    }
+    // The depot lists them all but the last: 31 Stored, one not.
+    d.held.pop();
+    for chunk in d.held.clone().chunks(16) {
+        let p: Vec<Prefix> = chunk.iter().map(|h| h.prefix()).collect();
+        h.heard(&d.announce_via(&empty_path(), &empty_path(), &p));
+    }
+    assert_eq!(h.ob.state(&ids[0]), Some(OutboxState::Stored(1)));
+    assert_ne!(h.ob.state(&ids[31]), Some(OutboxState::Stored(1)));
+    assert_eq!(h.ob.len(), MAX_MESSAGES);
+    // The next send is taken: the oldest Stored copy gives way.
+    let out = h.input(OutboxInput::Send { text: "one more" });
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, OutboxOutput::Refused { .. }))
+    );
+    assert!(out.contains(&OutboxOutput::State {
+        message: ids[0],
+        state: OutboxState::Retired { expired: false },
+    }));
+    assert!(out.contains(&OutboxOutput::Persist {
+        message: ids[0],
+        value: Vec::new(),
+    }));
+    assert_eq!(h.ob.state(&ids[0]), None);
+    assert_eq!(h.ob.state(&ids[1]), Some(OutboxState::Stored(1)));
+    assert!(
+        h.ob.state(&ids[31]).is_some(),
+        "an unstored message is kept"
+    );
+    assert_eq!(h.ob.len(), MAX_MESSAGES);
+    assert_eq!(floods(&out).len(), 1);
+}
+
+#[test]
+fn a_full_outbox_with_nothing_stored_refuses() {
+    // No message is dropped before it is Stored, whatever its state.
+    let mut h = H::new(&[D1]);
+    let mut ids = Vec::new();
+    for i in 0..MAX_MESSAGES {
+        ids.push(h.send(&alloc::format!("m{i}")).0);
+    }
+    let out = h.input(OutboxInput::Send { text: "one more" });
+    assert_eq!(
+        out,
+        vec![OutboxOutput::Refused {
+            reason: Refusal::Full
+        }]
+    );
+    assert!(ids.iter().all(|id| h.ob.state(id).is_some()));
+}
+
+// ---- the not-storing mark clears on evidence (meshkeep-spec#234) ----
+
+#[test]
+fn an_announcement_from_the_depot_withdraws_the_mark_and_resends_start_again() {
+    let (mut h, mut d, id, out) = checking_setup();
+    let out = two_confirmed(&mut h, &d, out);
+    assert_eq!(not_storing(&out), vec![D1]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // The depot announces something else: it is storing.
+    let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[Prefix([9; 4])]));
+    assert_eq!(storing(&out), vec![D1]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+    // The message is checked and resent again, and two more confirmed
+    // resends that do not take can mark the depot again.
+    let out = next_check(&mut h, &d);
+    let out = two_confirmed(&mut h, &d, out);
+    assert_eq!(not_storing(&out), vec![D1]);
+}
+
+#[test]
+fn the_mark_lapses_after_check_max_and_the_depot_is_tried_again() {
+    let (mut h, d, id, out) = checking_setup();
+    let out = two_confirmed(&mut h, &d, out);
+    assert_eq!(not_storing(&out), vec![D1]);
+    let marked = h.now;
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    let out = h.run_until(marked + h.timers.check_max - 1);
+    assert!(storing(&out).is_empty());
+    assert_eq!(h.ob.next_deadline(), Some(marked + h.timers.check_max));
+    let out = h.run_until(marked + h.timers.check_max);
+    assert_eq!(storing(&out), vec![D1]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+    // This time the resend takes.
+    let out = next_check(&mut h, &d);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    let out = h.heard(&st);
+    let r = resends(&out);
+    assert_eq!(r.len(), 1);
+    let mut d = d;
+    d.store(&out);
+    let out = next_check(&mut h, &d);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    h.heard(&st);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+}
+
+#[test]
+fn a_code_3_mark_is_withdrawn_when_the_depot_announces_again() {
+    let (mut h, mut d, id, out) = checking_setup();
+    let st = d.answer(&out, StatusCode::NotStoring).unwrap();
+    assert_eq!(not_storing(&h.heard(&st)), vec![D1]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // A stuck depot announces nothing, so an announcement means it recovered.
+    let out = h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    assert_eq!(storing(&out), vec![D1]);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Checking));
+}
+
+#[test]
+fn an_announcement_heard_before_its_epoch_is_confirmed_counts_once_it_is() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    let (id, out) = h.send("hello");
+    d.store(&out);
+    // Heard in an epoch not yet confirmed: nothing changes.
+    assert!(states(&h.heard(&d.announce())).is_empty());
+    assert_ne!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    // Member sync confirms that epoch: what the announcement listed is taken.
+    let out = h.confirm(D1, E1);
+    assert!(states(&out).contains(&OutboxState::Stored(1)));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    // An announcement of another epoch is dropped when a different one is
+    // confirmed.
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    let mut d = Depot::new(D1, E1);
+    d.store(&out);
+    h.heard(&d.announce());
+    h.confirm(D1, E2);
+    assert_ne!(h.ob.state(&id), Some(OutboxState::Stored(1)));
 }

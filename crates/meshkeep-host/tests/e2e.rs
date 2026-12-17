@@ -83,7 +83,7 @@ const REALISTIC: NodeOpts = NodeOpts {
 /// The longest a member who was away waits to hear of the depot's store: two idle announcements.
 const CATCH_UP_MS: Millis = 3_600_000;
 /// Where the stations stand.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Topology {
     /// What the passing tests use.
     Near,
@@ -706,7 +706,8 @@ impl Field {
             // CONCESSIONS. Every scenario here fails without them, as tried:
             // - A member that needs the depot's replies (alice for Stored, bob to catch up) near
             //   r2 while the depot is near r1: alice's message never got past Sent, and bob did
-            //   not catch up within an hour (see the ignored `far` tests, meshkeep-spec#218).
+            //   not catch up within an hour (meshkeep-spec#218, since fixed: see the `far`
+            //   tests, which run without this concession).
             //   So alice, bob and the depot are all near r1; only carol, who needs no replies
             //   because she hears the flood, is near r2.
             // - Co-located stations without direct links to each other are hidden from each
@@ -723,8 +724,7 @@ impl Field {
                 sim.link_both(clients[0], depot, LinkCfg::perfect());
                 sim.link_both(clients[1], depot, LinkCfg::perfect());
             }
-            // The topologies the issue asks for, with none of the concessions above. Used by the
-            // ignored tests only.
+            // The topologies the issue asks for, with none of the concessions above.
             Topology::Far => {
                 for n in [clients[0], depot] {
                     sim.link_both(n, r1, LinkCfg::perfect());
@@ -893,7 +893,20 @@ fn basic(seed: u64, opts: NodeOpts) -> u64 {
 fn basic_in(seed: u64, opts: NodeOpts, topology: Topology) -> u64 {
     let mut f = Field::with(seed, opts, topology);
     f.say(0, "checkpoint 3 clear");
-    f.run_for(120_000);
+    // Near the depot the first announcement (HOLD, 20 s) or the second (ANN_GAP later) shows
+    // it Stored. Two repeaters out the sender has first to confirm the depot's epoch through a
+    // repeater that cannot hear the depot, so a confirming list or its reply can collide there
+    // and go again after REQ_WAIT and RETRY (40 to 50 s a time): room for three.
+    let wait = match topology {
+        Topology::Behind => 300_000,
+        _ => 120_000,
+    };
+    let mut waited = 0;
+    while waited < wait && f.outbox(0, 0) != Some(OutboxState::Stored(1)) {
+        f.run_for(5_000);
+        waited += 5_000;
+    }
+    f.run_for(wait - waited);
     assert_eq!(
         f.outbox(0, 0),
         Some(OutboxState::Stored(1)),
@@ -1228,10 +1241,10 @@ fn a_member_a_repeater_away_catches_up_from_the_depot() {
     }
 }
 
-/// A sender a repeater away from the depot (alice near r2): her message never gets past Sent.
-/// meshkeep-spec#218.
+/// A sender two repeaters from the depot (alice near r2), on her first contact with it: her
+/// message reaches Stored (meshkeep-spec#218). She has to confirm the depot's epoch first; the
+/// announcement she heard before that counts once she has.
 #[test]
-#[ignore = "meshkeep-spec#218"]
 fn a_sender_a_repeater_away_reaches_stored() {
     for seed in SEEDS {
         basic_in(seed, OPTIMISTIC, Topology::Behind);
