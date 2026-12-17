@@ -1086,7 +1086,7 @@ fn parse(args: Vec<String>) -> std::result::Result<(StateDir, Option<Link>, Cmd)
     let cmd = match r.next().as_deref() {
         Some("join") => Cmd::Join(r.next().ok_or(CLIENT_USAGE)?),
         Some("send") => {
-            let mut text = None;
+            let mut words: Vec<String> = Vec::new();
             let mut wait_s = 20;
             while let Some(a) = r.next() {
                 if a == "--wait" {
@@ -1095,11 +1095,15 @@ fn parse(args: Vec<String>) -> std::result::Result<(StateDir, Option<Link>, Cmd)
                         .and_then(|v| v.parse().ok())
                         .ok_or("--wait needs seconds")?;
                 } else {
-                    text = Some(a);
+                    words.push(a);
                 }
             }
             Cmd::Send {
-                text: text.ok_or(CLIENT_USAGE)?,
+                text: if words.is_empty() {
+                    return Err(CLIENT_USAGE.into());
+                } else {
+                    words.join(" ")
+                },
                 wait_s,
             }
         }
@@ -1151,17 +1155,25 @@ async fn run<T: Transport>(t: T, dir: StateDir, cmd: Cmd) -> Result<()> {
     Ok(())
 }
 
+/// A killed mkhost may have left an answer behind on the serial line: drain it
+/// before the first command. Kept out of `Client::start` so that stays usable
+/// on a simulated link.
+async fn drain_serial<T: Transport, C: Clock>(t: T, clock: C) -> Result<T> {
+    let mut comp = open_companion(t, clock, Some(COMMAND_TIMEOUT_MS));
+    comp.resync(500).await?;
+    Ok(comp.into_transport())
+}
+
 /// `mkhost client ...`: the member CLI. `args` follow the word `client`.
 pub async fn cmd_client(args: &[String]) -> Result<()> {
     let (dir, link, cmd) = parse(args.to_vec()).map_err(Error::Msg)?;
     match (&cmd, link) {
         (Cmd::Status, _) => status(&dir)?.iter().for_each(|l| println!("{l}")),
         (Cmd::History, _) => history(&dir)?.iter().for_each(|l| println!("{l}")),
-        (_, None) => return Err(Error::Msg("give --tcp HOST:PORT or --serial PATH".into())),
+        (_, None) => return Err(Error::Msg("give --tcp HOST:PORT or --port PATH".into())),
         (_, Some(Link::Tcp(addr))) => run(meshkeep_companion::tcp(&addr).await?, dir, cmd).await?,
         (_, Some(Link::Serial(path))) => {
-            let mut t = meshkeep_companion::serial(&path)?;
-            let _ = t.resync().await;
+            let t = drain_serial(meshkeep_companion::serial(&path)?, MonotonicClock::new()).await?;
             run(t, dir, cmd).await?
         }
     }
