@@ -484,7 +484,14 @@ pub async fn join<T: Transport, C: Clock>(
     dir.write("invite.txt", invite.to_text().as_bytes())?;
     dir.write("meta", format!("slot={slot}\n").as_bytes())?;
     if dir.read("stream").is_none() {
-        let s = SenderStream::new(rng, &[]);
+        // Never reuse the epoch of a message still in the outbox.
+        let avoid: Vec<u16> = dir
+            .list("outbox")
+            .iter()
+            .filter_map(|n| key_of(CLASS_MESSAGE, n))
+            .map(|k| u16::from_le_bytes([k.id[0], k.id[1]]))
+            .collect();
+        let s = SenderStream::new(rng, &avoid);
         write_stream(dir, s)?;
     }
     let _ = time;

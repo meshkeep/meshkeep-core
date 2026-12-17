@@ -399,6 +399,8 @@ pub struct Member {
     outbox: Outbox,
     restored_stream: Option<SenderStream>,
     restored_messages: Vec<Vec<u8>>,
+    /// Sender epochs of the restored messages: a new stream avoids them.
+    restored_epochs: Vec<u16>,
     stale: Vec<RecordKey>,
     /// Records refused as a newer format. Never written or deleted.
     newer: Vec<RecordKey>,
@@ -499,6 +501,7 @@ impl Member {
             outbox: scratch,
             restored_stream: None,
             restored_messages: Vec::new(),
+            restored_epochs: Vec::new(),
             stale: Vec::new(),
             newer: Vec::new(),
             syncs,
@@ -552,8 +555,9 @@ impl Member {
                 Ok(())
             }
             CLASS_MESSAGE => {
-                self.outbox.restore(value)?;
+                let id = self.outbox.restore(value)?;
                 self.restored_messages.push(value.to_vec());
+                self.restored_epochs.push(id.sender_epoch);
                 Ok(())
             }
             CLASS_SYNC => {
@@ -577,8 +581,8 @@ impl Member {
     }
 
     /// Starts the machines from the restored records and arms every timer
-    /// from `now`. With no stream record a new sender stream is made and
-    /// persisted.
+    /// from `now`. With no stream record a new sender stream, on an epoch
+    /// no restored message uses, is made and persisted.
     ///
     /// Refused with `UnknownVersion`, writing nothing, when any record given
     /// to [`Member::restore`] was of a newer format: running without it
@@ -595,7 +599,7 @@ impl Member {
         let stream = match self.restored_stream {
             Some(s) => s,
             None => {
-                let s = SenderStream::new(rng, &[]);
+                let s = SenderStream::new(rng, &self.restored_epochs);
                 self.persist(RecordKey::stream(), encode_stream(s), Group::Outbox);
                 s
             }
@@ -607,6 +611,7 @@ impl Member {
             self.terms.as_terms(),
             self.outbox_timers,
         );
+        self.restored_epochs = Vec::new();
         for v in core::mem::take(&mut self.restored_messages) {
             // Each was checked by the scratch outbox.
             let _ = outbox.restore(&v);
