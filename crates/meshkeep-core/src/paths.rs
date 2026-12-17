@@ -195,6 +195,14 @@ impl PathBook {
             .map(|e| e.path.clone())
     }
 
+    /// A path to the depot has been confirmed by a reply.
+    pub fn has_confirmed(&self, depot: DepotId) -> bool {
+        self.depots
+            .iter()
+            .find(|d| d.id == depot)
+            .is_some_and(|d| d.entries.iter().any(|e| e.confirmed))
+    }
+
     /// Every known path to the depot has been dropped as stale and none learned since.
     pub fn all_stale(&self, depot: DepotId) -> bool {
         self.depots

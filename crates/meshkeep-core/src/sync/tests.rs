@@ -1889,3 +1889,130 @@ fn an_announcement_inside_the_30_minutes_ends_the_wait() {
     let (_, req, _) = d.request_in(&out).unwrap();
     assert!(matches!(req.op, Op::List { since: 128, .. }));
 }
+
+// ---- observations for the dashboard ----
+
+const WALL0: u32 = 1_800_000_000;
+
+/// An announce in `epoch` over `via` with the given counter and oldest age.
+fn announce_with(
+    d: &Depot,
+    epoch: StoreEpoch,
+    counter: u32,
+    oldest_age: u16,
+    via: &Path,
+) -> RawPacket {
+    let ann = Announce {
+        depot_time: d.time,
+        oldest_age,
+        held: d.store.len() as u16,
+        newest_index: d.newest(),
+        fingerprint: 0,
+        via: via.clone(),
+        prefixes: heapless::Vec::new(),
+    };
+    d.sealed(
+        LinkKind::Announce,
+        epoch,
+        counter.to_le_bytes(),
+        &ann.encode_body(),
+    )
+}
+
+#[test]
+fn an_accepted_announce_sets_the_observation_and_a_later_one_updates_it() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    // The first announce is from an epoch not yet confirmed: nothing recorded.
+    h.ms.set_wall(Some(WALL0));
+    let out = h.heard(&d.announce(0));
+    assert_eq!(h.ms.observed().view(false).epoch, None);
+    let _ = converse(&mut h, &d, out);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+
+    h.now += 90_000;
+    h.ms.set_wall(Some(WALL0 + 90));
+    let first = d.counter + 1;
+    let _ = h.heard(&announce_with(&d, E1, first, 0, &empty_path()));
+    let o = h.ms.observed().view(false);
+    assert_eq!(o.last_announce_mono_ms, Some(h.now));
+    assert_eq!(o.last_announce_unix, Some(WALL0 + 90));
+    assert_eq!(o.epoch, Some(E1));
+    assert_eq!(o.oldest_held_s, Some(0));
+    assert!(o.heard_zero_hop);
+
+    // A later one over two hops, with no clock then.
+    h.now += 60_000;
+    h.ms.set_wall(None);
+    let _ = h.heard(&announce_with(&d, E1, first + 1, 3, &two_hop(7)));
+    let o = h.ms.observed().view(true);
+    assert_eq!(o.last_announce_mono_ms, Some(h.now));
+    assert_eq!(o.last_announce_unix, None);
+    assert_eq!(o.oldest_held_s, Some(1800));
+    assert!(!o.heard_zero_hop);
+    assert!(o.path_known, "the confirming list came back along a path");
+}
+
+#[test]
+fn a_replayed_or_unconfirmed_epoch_announce_changes_nothing() {
+    let (mut h, d) = synced(3);
+    h.now += 60_000;
+    h.ms.set_wall(Some(WALL0));
+    let c = d.counter + 1;
+    let _ = h.heard(&announce_with(&d, E1, c, 1, &empty_path()));
+    let seen = h.ms.observed().view(false);
+    assert_eq!(seen.last_announce_mono_ms, Some(h.now));
+
+    h.now += 60_000;
+    h.ms.set_wall(Some(WALL0 + 60));
+    // The same announce again, and an older counter.
+    let _ = h.heard(&announce_with(&d, E1, c, 5, &two_hop(7)));
+    let _ = h.heard(&announce_with(&d, E1, c - 1, 5, &two_hop(7)));
+    assert_eq!(h.ms.observed().view(false), seen, "replay");
+    // An epoch this member never confirmed.
+    let _ = h.heard(&announce_with(&d, E2, c + 10, 5, &two_hop(7)));
+    assert_eq!(h.ms.observed().view(false), seen, "unconfirmed epoch");
+}
+
+#[test]
+fn a_forged_announce_changes_nothing() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 3);
+    let mut r = d.announce(0);
+    let n = r.payload.len();
+    r.payload[n - 1] ^= 0xff;
+    let _ = h.heard(&r);
+    let mut other = Depot::new(E1);
+    other.id = D2;
+    let _ = h.heard(&other.announce(0));
+    assert_eq!(h.ms.observed().view(false).last_announce_mono_ms, None);
+    assert_eq!(h.ms.observed().view(false).epoch, None);
+}
+
+#[test]
+fn a_reply_to_our_request_sets_last_reply() {
+    let (mut h, mut d) = synced(5);
+    let before = h.ms.observed().view(false).last_reply_mono_ms;
+    assert!(before.is_some(), "the confirming list was a reply");
+    h.now += 30_000;
+    h.ms.set_wall(Some(WALL0 + 30));
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, req, _) = d.request_in(&out).unwrap();
+    // A reply with the wrong tag is not ours.
+    let _ = h.heard(&d.status(
+        [req.tag[0] ^ 1, req.tag[1], req.tag[2], req.tag[3]],
+        StatusCode::Done,
+        0,
+        0,
+    ));
+    assert_eq!(h.ms.observed().view(false).last_reply_mono_ms, before);
+    d.time += 30;
+    let _ = h.heard(&d.status(req.tag, StatusCode::Done, 0, 0));
+    let o = h.ms.observed().view(false);
+    assert_eq!(o.last_reply_mono_ms, Some(h.now));
+    assert_eq!(o.last_reply_unix, Some(WALL0 + 30));
+}

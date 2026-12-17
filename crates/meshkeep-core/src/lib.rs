@@ -22,6 +22,8 @@ pub mod member;
 #[cfg(feature = "alloc")]
 pub mod message;
 #[cfg(feature = "alloc")]
+pub mod observe;
+#[cfg(feature = "alloc")]
 pub mod outbox;
 #[cfg(feature = "alloc")]
 pub mod paths;
@@ -63,6 +65,8 @@ pub use member::{
 pub use message::{
     GapChange, MessageId, MessageIndex, Seen, SenderStream, StreamGaps, attempt, attempt_prefixes,
 };
+#[cfg(feature = "alloc")]
+pub use observe::DepotObservation;
 #[cfg(feature = "alloc")]
 pub use paths::PathBook;
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};

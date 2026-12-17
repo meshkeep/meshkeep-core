@@ -784,3 +784,24 @@ fn a_packet_a_depot_delivered_is_a_depot_message_with_no_meta() {
     h.drain_ok();
     assert_eq!(first_message(&h), (ReceiveSource::Depot, None));
 }
+
+#[test]
+fn depot_observation_on_the_member() {
+    let mut h = H::new(&[D1]);
+    assert_eq!(h.m.depot_observation(D2), None, "not pinned");
+    let o = h.m.depot_observation(D1).unwrap();
+    assert_eq!(o.epoch, None);
+    assert_eq!(o.last_announce_mono_ms, None);
+    // An announce from an epoch not yet confirmed records nothing.
+    h.rx(&announce(D1, 1));
+    assert_eq!(h.m.depot_observation(D1).unwrap().epoch, None);
+    let mut forged = announce(D1, 2);
+    let n = forged.payload.len();
+    forged.payload[n - 1] ^= 0xff;
+    let now = h.now();
+    assert!(h.m.on_rx(now, &forged.encode().unwrap(), &mut h.rng));
+    assert_eq!(
+        h.m.depot_observation(D1).unwrap().last_announce_mono_ms,
+        None
+    );
+}
