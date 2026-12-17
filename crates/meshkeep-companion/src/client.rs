@@ -39,7 +39,8 @@ pub enum Event {
 pub struct SelfInfo {
     pub adv_type: u8,
     pub tx_power_dbm: i8,
-    pub max_tx_power_dbm: u8,
+    /// Signed, like `tx_power_dbm`: the bench builds set -9 and send it as 0xF7.
+    pub max_tx_power_dbm: i8,
     pub public_key: [u8; 32],
     /// Degrees times 1e6.
     pub lat_micro: i32,
@@ -555,7 +556,7 @@ fn parse_self_info(f: &[u8]) -> Result<SelfInfo> {
     Ok(SelfInfo {
         adv_type: f[1],
         tx_power_dbm: f[2] as i8,
-        max_tx_power_dbm: f[3],
+        max_tx_power_dbm: f[3] as i8,
         public_key,
         lat_micro: u32le(&f[36..40]) as i32,
         lon_micro: u32le(&f[40..44]) as i32,
