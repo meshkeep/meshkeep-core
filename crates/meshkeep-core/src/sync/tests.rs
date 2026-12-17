@@ -787,6 +787,24 @@ fn earlier(out: &[SyncOutput]) -> Vec<bool> {
 }
 
 #[test]
+fn a_new_epoch_withdraws_earlier_messages() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 100);
+    let out = h.heard(&d.announce(0));
+    assert_eq!(earlier(&converse(&mut h, &d, out)), vec![true]);
+    d.epoch = E2;
+    d.store.clear();
+    d.fill(0, 3);
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let out = h.heard_all(&d.answer(&out));
+    assert_eq!(confirmed(&out), vec![E2]);
+    assert_eq!(earlier(&out), vec![false]);
+}
+
+#[test]
 fn a_short_history_has_nothing_earlier() {
     let mut h = H::new();
     let mut d = Depot::new(E1);
@@ -1916,6 +1934,36 @@ fn an_old_epoch_announcement_does_not_delay_catch_up() {
         when - at < 60 * S,
         "listed at once, not after announce_wait"
     );
+}
+
+#[test]
+fn a_new_epoch_announced_before_a_status_confirms_it_lists_inside_the_window() {
+    let (mut h, mut d) = synced(5);
+    d.epoch = E2;
+    d.time = 40;
+    d.store.clear();
+    d.fill(1000, 1200);
+    let at = h.now;
+    h.heard(&d.announce(0));
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let mut out = h.heard_all(&d.answer(&out));
+    let mut first = None;
+    for _ in 0..20 {
+        if let Some((hdr, req, _)) = d.request_in(&out)
+            && hdr.epoch == E2
+            && let Op::List { since, .. } = req.op
+        {
+            first = Some((since, h.now));
+            break;
+        }
+        let (o, _) = h.next_request(&d);
+        out = o;
+    }
+    let (since, when) = first.expect("a list in E2");
+    assert!(since >= 128, "inside the window: {since}");
+    assert!(when - at < 2 * MIN, "listed at once: {}", when - at);
 }
 
 #[test]

@@ -415,6 +415,8 @@ pub struct MemberSync {
     cursor: u32,
     /// Newest index of the last MAC-verified announcement, with its epoch.
     newest: Option<(StoreEpoch, u32)>,
+    /// The newest index announced in an epoch not confirmed yet.
+    newest_next: Option<(StoreEpoch, u32)>,
     confirm_at: Option<Millis>,
     /// Start of the quiet period: the last accepted announcement, or the
     /// last list it triggered.
@@ -532,6 +534,7 @@ impl MemberSync {
             time: DepotTime::default(),
             cursor: 0,
             newest: None,
+            newest_next: None,
             confirm_at: None,
             quiet_from: None,
             pending: None,
@@ -1345,6 +1348,13 @@ impl MemberSync {
         // Room was made above.
         let _ = self.epochs.push(epoch);
         self.seen = None;
+        if let Some((e, n)) = self.newest_next
+            && e == epoch
+        {
+            self.newest = Some((e, n));
+            self.newest_next = None;
+        }
+        self.tell_earlier(false, out);
         self.time.replace(now, depot_time);
         self.cursor = 0;
         self.list_pos = 0;
@@ -1590,11 +1600,16 @@ impl MemberSync {
             // Replaced earlier: never go back.
             return;
         }
-        // A replay cannot lower it: keep the largest per epoch. Another
-        // epoch's never replaces the current confirmed epoch's.
-        self.newest = match self.newest {
+        // A replay cannot lower it: keep the largest per epoch. An epoch not
+        // yet confirmed keeps its own, taken up if it is confirmed, so a
+        // replayed old announcement never replaces the current epoch's.
+        let slot = if self.current() == Some(epoch) {
+            &mut self.newest
+        } else {
+            &mut self.newest_next
+        };
+        *slot = match *slot {
             Some((e, n)) if e == epoch => Some((e, n.max(ann.newest_index))),
-            Some((e, n)) if self.current() == Some(e) => Some((e, n)),
             _ => Some((epoch, ann.newest_index)),
         };
         if self.current() != Some(epoch) {
