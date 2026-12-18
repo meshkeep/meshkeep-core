@@ -1429,6 +1429,45 @@ fn garbage_never_panics_and_memory_stays_bounded() {
 }
 
 #[test]
+fn smaller_known_never_refetches_a_held_packet_in_the_catch_up_window() {
+    // The radio profile's known is 256, well above 2 * CATCHUP_LORA. Even a
+    // configured known below that floor is raised, so every held packet in
+    // the newest 64 is still remembered as held.
+    for known in [256usize, 8] {
+        let limits = SyncLimits {
+            known,
+            attempts: 256,
+            lacking: 64,
+        };
+        let mut h = H::with(MemberSync::with_limits(keys(), D, prompt(), limits));
+        let mut d = Depot::new(E1);
+        d.fill(0, 500);
+        // Hold every packet of the newest 64 (indices 437 to 500).
+        for p in &d.store[436..500] {
+            h.heard(&flood(p));
+        }
+        assert_eq!(h.ms.known.len(), 64, "one entry per held attempt-0 packet");
+        let out = h.heard(&d.announce(0));
+        let (_, req, _) = d.request_in(&out).expect("a confirming list");
+        assert!(matches!(req.op, Op::List { since: 432, .. }));
+        let all = converse(&mut h, &d, out);
+        for o in &all {
+            if let Some((_, req, _)) = d.request_in(core::slice::from_ref(o)) {
+                assert!(
+                    !matches!(req.op, Op::Get { .. }),
+                    "known {known}: fetched a held packet: {:?}",
+                    req.op
+                );
+            }
+        }
+        assert_eq!(delivered(&all).len(), 0);
+        assert_eq!(h.ms.lacking().count(), 0);
+        assert_eq!(h.ms.cursor(), 500);
+        assert_eq!(h.ms.state(), SyncState::Idle);
+    }
+}
+
+#[test]
 fn deadlines_always_move_forward() {
     let (mut h, mut d) = synced(5);
     d.fill(5, 40);

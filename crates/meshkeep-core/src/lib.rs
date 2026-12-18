@@ -60,8 +60,8 @@ pub use invite::{Invite, InviteUpdate, generate_region, validate_region};
 pub use keys::{ChannelSecret, DepotChannelKeys, LinkKeys, MemberKeys, channel_hash};
 #[cfg(feature = "alloc")]
 pub use member::{
-    Member, MemberConfig, MemberEvent, MemberOutput, MemberTerms, MemberTx, ReceiveSource,
-    RecordKey, RxMeta,
+    Member, MemberConfig, MemberEvent, MemberLimits, MemberOutput, MemberTerms, MemberTx,
+    ReceiveSource, RecordKey, RxMeta,
 };
 #[cfg(feature = "alloc")]
 pub use message::{

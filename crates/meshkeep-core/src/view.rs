@@ -13,11 +13,13 @@
 //! repeated, listed by a depot or reported transmitted by Meshkeep firmware;
 //! the outbox's timers never move what is shown on their own.
 //!
-//! Memory. The view keeps at most [`MAX_SLOTS`] sequences. Past that it drops
-//! the oldest by first receipt, never a message still live in the outbox,
-//! raises the stream's floor so no false gap appears below it, and shows
-//! "earlier messages on the depot", which then stays on. A missing
-//! sequence dropped this way is kept as one "messages missing" marker.
+//! Memory. The view keeps at most [`MAX_SLOTS`] sequences, or the limit given
+//! to [`ChannelView::with_limit`]. Past that it drops the oldest by first
+//! receipt, never a message still live in the outbox, raises the stream's
+//! floor so no false gap appears below it, and shows "earlier messages on the
+//! depot", which then stays on. A missing sequence dropped this way is kept as
+//! one "messages missing" marker. A limit of 0 disables the view entirely: it
+//! keeps no items and allocates nothing.
 //!
 //! Ordering. Each stream is shown in sequence order from 0, a missing
 //! sequence as a gap marker. Across streams an item sorts by its sender
@@ -169,11 +171,17 @@ impl ChannelView {
     }
 
     /// A view that keeps at most `limit` sequences instead of [`MAX_SLOTS`].
+    /// A limit of 0 keeps no view items at all.
     pub fn with_limit(limit: usize) -> Self {
         Self {
             limit: Some(limit),
             ..Self::default()
         }
+    }
+
+    /// True when the view is configured to keep no items.
+    fn disabled(&self) -> bool {
+        self.limit == Some(0)
     }
 
     /// Adds a record opened from a packet, first received at `received`
@@ -182,6 +190,9 @@ impl ChannelView {
     /// version or kind is shown as unreadable; an invite update takes its
     /// slot without showing. A repeat keeps the first receive time.
     pub fn insert_record(&mut self, opened: &Opened, received: u32) {
+        if self.disabled() {
+            return;
+        }
         match opened {
             Opened::Known { hdr, content, tag } => match content {
                 Content::Text(text) => {
@@ -212,6 +223,9 @@ impl ChannelView {
         text: &str,
         received: u32,
     ) {
+        if self.disabled() {
+            return;
+        }
         self.add_message(hdr, digest, text, received, None);
     }
 
@@ -219,6 +233,9 @@ impl ChannelView {
     /// before it is heard back. `hdr` has the sender's prefix, epoch,
     /// sequence and clock; `digest` is the message digest (the tag).
     pub fn insert_own(&mut self, id: &MessageId, sender_ts: u32, text: &str, received: u32) {
+        if self.disabled() {
+            return;
+        }
         let hdr = RecordHeader {
             version: 1,
             kind: 1,
@@ -242,12 +259,18 @@ impl ChannelView {
     /// Marks gaps of `stream` that end at or below `through` as expired. The
     /// caller judges the conditions; the mark is kept.
     pub fn mark_expired(&mut self, stream: StreamKey, through: u32) {
+        if self.disabled() {
+            return;
+        }
         let s = self.streams.entry(stream).or_default();
         s.expired_through = Some(s.expired_through.map_or(through, |t| t.max(through)));
     }
 
     /// Shows or hides the "earlier messages on the depot" line.
     pub fn set_earlier_on_depot(&mut self, earlier: bool) {
+        if self.disabled() {
+            return;
+        }
         self.earlier_on_depot = earlier;
     }
 
@@ -261,6 +284,9 @@ impl ChannelView {
 
     /// The channel in display order.
     pub fn items(&self) -> Vec<ViewItem> {
+        if self.disabled() {
+            return Vec::new();
+        }
         // (key, stream, order within stream, item)
         let mut all: Vec<(u32, StreamKey, usize, ViewItem)> = Vec::new();
         for (&stream, s) in &self.streams {
@@ -396,6 +422,9 @@ impl ChannelView {
     }
 
     fn entry_mut(&mut self, id: &MessageId) -> Option<&mut Entry> {
+        if self.disabled() {
+            return None;
+        }
         self.streams
             .get_mut(&(id.sender_prefix, id.sender_epoch))?
             .slots
@@ -426,6 +455,9 @@ impl ChannelView {
     /// Drops the oldest sequences once over the limit, keeping any message
     /// still live in the outbox.
     fn trim(&mut self) {
+        if self.disabled() {
+            return;
+        }
         let limit = self.limit.unwrap_or(MAX_SLOTS);
         let total: usize = self.streams.values().map(|s| s.slots.len()).sum();
         if total <= limit {
@@ -806,6 +838,37 @@ mod tests {
         // A late copy of a dropped sequence is ignored.
         v.insert_record(&text(A, 0, 100, 0, "m"), 999);
         assert_eq!(v.items().len(), items.len());
+    }
+
+    #[test]
+    fn zero_limit_keeps_no_items() {
+        let mut v = ChannelView::with_limit(0);
+        v.insert_record(&text(A, 0, 100, 0, "a"), 100);
+        v.insert_record(&text(A, 2, 100, 2, "c"), 100);
+        v.insert_own(
+            &MessageId {
+                sender_prefix: B,
+                sender_epoch: 7,
+                sequence: 0,
+                digest: [1; 8],
+            },
+            100,
+            "mine",
+            100,
+        );
+        v.insert_decoded(&hdr(A, 0, 100), [9; 8], "long", 100);
+        v.mark_expired((A, 7), 3);
+        v.set_earlier_on_depot(true);
+        v.set_state(
+            &MessageId {
+                sender_prefix: A,
+                sender_epoch: 7,
+                sequence: 0,
+                digest: [0; 8],
+            },
+            Some(OutboxState::Sent),
+        );
+        assert!(v.items().is_empty());
     }
 
     #[test]

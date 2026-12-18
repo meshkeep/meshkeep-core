@@ -54,9 +54,10 @@
 //! Bounds: at most [`MAX_TX`] transmits and [`MAX_OUTPUTS`] outputs queued
 //! (the oldest transmit or event is dropped past that and counted in
 //! [`MemberStatus`]; records are never dropped, and at most one write per
-//! record waits), [`MAX_STREAMS`] streams tracked for gaps,
-//! [`MAX_LONG`] long messages assembling, and [`MAX_HEARD`] content hashes
-//! remembered for [`MemberEvent::Heard`].
+//! record waits), [`MAX_STREAMS`] streams tracked for gaps, and the view,
+//! heard-hash, long-assembly and per-sync limits in [`MemberLimits`].
+//! [`MemberLimits::default`] holds today's constants; the radio profile keeps
+//! no view items and smaller tables.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -75,10 +76,13 @@ use crate::outbox::{
 use crate::paths::PathBook;
 use crate::raw::{PT_GRP_DATA, RawPacket};
 use crate::record::{self, Content, Opened};
-use crate::sync::{MemberSync, SyncInput, SyncOutput, SyncState, SyncTimers};
+use crate::sync::{
+    MAX_ATTEMPTS, MAX_KNOWN, MAX_LACKING, MemberSync, SyncInput, SyncLimits, SyncOutput, SyncState,
+    SyncTimers,
+};
 use crate::time::{Millis, Now};
 use crate::types::{DepotId, Path, StoreEpoch};
-use crate::view::{ChannelView, StreamKey};
+use crate::view::{ChannelView, MAX_SLOTS, StreamKey};
 
 /// Most transmits queued.
 pub const MAX_TX: usize = 64;
@@ -90,6 +94,52 @@ pub const MAX_STREAMS: usize = 256;
 pub const MAX_LONG: usize = 16;
 /// Content hashes remembered to report each channel packet heard once.
 pub const MAX_HEARD: usize = 1024;
+
+/// Memory limits for one member. [`Default`] gives today's constants for the
+/// app; [`MemberLimits::radio`] is the companion radio profile (D8).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MemberLimits {
+    /// Most view sequences kept; 0 keeps no view items at all.
+    pub view_slots: usize,
+    /// Content hashes remembered for `Heard`.
+    pub heard: usize,
+    /// Held packet prefixes remembered per depot sync.
+    pub known: usize,
+    /// Attempt prefixes remembered per depot sync.
+    pub attempts: usize,
+    /// Most lacking prefixes per depot sync.
+    pub lacking: usize,
+    /// Long messages assembling at once.
+    pub long: usize,
+}
+
+impl Default for MemberLimits {
+    fn default() -> Self {
+        Self {
+            view_slots: MAX_SLOTS,
+            heard: MAX_HEARD,
+            known: MAX_KNOWN,
+            attempts: MAX_ATTEMPTS,
+            lacking: MAX_LACKING,
+            long: MAX_LONG,
+        }
+    }
+}
+
+impl MemberLimits {
+    /// The companion radio profile: no view, heard 256, known 256, attempts
+    /// 256, lacking 64, long 2.
+    pub const fn radio() -> Self {
+        Self {
+            view_slots: 0,
+            heard: 256,
+            known: 256,
+            attempts: 256,
+            lacking: 64,
+            long: 2,
+        }
+    }
+}
 
 /// Record class of the sender stream.
 pub const CLASS_STREAM: u8 = 1;
@@ -217,10 +267,11 @@ pub struct MemberConfig {
     pub outbox_timers: OutboxTimers,
     pub sync_timers: SyncTimers,
     pub persist_timers: PersistTimers,
+    pub limits: MemberLimits,
 }
 
 impl MemberConfig {
-    /// Spec timer values.
+    /// Spec timer values and default (app) limits.
     pub fn new(keys: MemberKeys, sender_prefix: [u8; 4], terms: MemberTerms) -> Self {
         Self {
             keys,
@@ -229,6 +280,7 @@ impl MemberConfig {
             outbox_timers: OutboxTimers::default(),
             sync_timers: SyncTimers::default(),
             persist_timers: PersistTimers::default(),
+            limits: MemberLimits::default(),
         }
     }
 }
@@ -397,6 +449,10 @@ pub struct Member {
     outbox_timers: OutboxTimers,
     sync_timers: SyncTimers,
     persist_timers: PersistTimers,
+    sync_limits: SyncLimits,
+    heard_limit: usize,
+    #[cfg(feature = "raptorq")]
+    long_limit: usize,
     started: bool,
     /// Before `start`, a scratch outbox that checks restored records.
     outbox: Outbox,
@@ -412,7 +468,10 @@ pub struct Member {
     view: ChannelView,
     /// Depots with earlier messages not fetched.
     earlier: Vec<DepotId>,
-    index: MessageIndex,
+    /// Message identity index. None with view_slots 0: the view keeps
+    /// nothing, so Message events dedupe on the remembered content hashes
+    /// instead and no per-message entry is kept.
+    index: Option<MessageIndex>,
     gaps: BTreeMap<StreamKey, StreamGaps>,
     #[cfg(feature = "raptorq")]
     long: Vec<(MessageId, crate::fec::coded::LongAssembler)>,
@@ -481,9 +540,14 @@ impl Member {
     /// [`Member::start`].
     pub fn new(cfg: MemberConfig) -> Self {
         let pinned = cfg.terms.pinned();
+        let sync_limits = SyncLimits {
+            known: cfg.limits.known,
+            attempts: cfg.limits.attempts,
+            lacking: cfg.limits.lacking,
+        };
         let syncs = pinned
             .iter()
-            .map(|d| MemberSync::new(cfg.keys.clone(), *d, cfg.sync_timers))
+            .map(|d| MemberSync::with_limits(cfg.keys.clone(), *d, cfg.sync_timers, sync_limits))
             .collect();
         let scratch = Outbox::new(
             cfg.keys.clone(),
@@ -502,6 +566,10 @@ impl Member {
             outbox_timers: cfg.outbox_timers,
             sync_timers: cfg.sync_timers,
             persist_timers: cfg.persist_timers,
+            sync_limits,
+            heard_limit: cfg.limits.heard,
+            #[cfg(feature = "raptorq")]
+            long_limit: cfg.limits.long,
             started: false,
             outbox: scratch,
             restored_stream: None,
@@ -511,9 +579,9 @@ impl Member {
             newer: Vec::new(),
             syncs,
             paths: PathBook::new(),
-            view: ChannelView::new(),
+            view: ChannelView::with_limit(cfg.limits.view_slots),
             earlier: Vec::new(),
-            index: MessageIndex::new(),
+            index: (cfg.limits.view_slots > 0).then(MessageIndex::new),
             gaps: BTreeMap::new(),
             #[cfg(feature = "raptorq")]
             long: Vec::new(),
@@ -570,8 +638,13 @@ impl Member {
                 let depot = key.depot();
                 match self.syncs.iter().position(|s| s.depot() == depot) {
                     Some(i) => {
-                        let s =
-                            MemberSync::restore(self.keys.clone(), depot, self.sync_timers, value)?;
+                        let s = MemberSync::restore_with_limits(
+                            self.keys.clone(),
+                            depot,
+                            self.sync_timers,
+                            self.sync_limits,
+                            value,
+                        )?;
                         self.syncs[i] = s;
                     }
                     None => {
@@ -826,8 +899,12 @@ impl Member {
         }
         for d in &pinned {
             if self.sync_index(*d).is_none() {
-                self.syncs
-                    .push(MemberSync::new(self.keys.clone(), *d, self.sync_timers));
+                self.syncs.push(MemberSync::with_limits(
+                    self.keys.clone(),
+                    *d,
+                    self.sync_timers,
+                    self.sync_limits,
+                ));
             }
         }
         let terms = self.terms.clone();
@@ -1315,7 +1392,8 @@ impl Member {
             self.feed_sync(now, i, SyncInput::PacketHeld { hash }, rng);
         }
         let (heard, gaps) = self.hear(&rec, &opened, wall);
-        if self.remember_heard(hash.0) {
+        let fresh_hash = self.remember_heard(hash.0);
+        if fresh_hash {
             let mut p = heapless::Vec::new();
             if p.extend_from_slice(payload).is_ok() {
                 self.emit(MemberEvent::Heard {
@@ -1327,7 +1405,7 @@ impl Member {
         if let Opened::Known { hdr, content, tag } = &opened {
             let from_other = hdr.sender_prefix != self.own;
             match (heard, content) {
-                (Heard::New, Content::Text(t)) if from_other => {
+                (Heard::New, Content::Text(t)) if from_other && fresh_hash => {
                     self.emit(MemberEvent::Message {
                         id: MessageId::from_header(hdr, *tag),
                         sender_ts: hdr.timestamp,
@@ -1336,7 +1414,7 @@ impl Member {
                         rx: meta,
                     });
                 }
-                (Heard::Long(t), Content::Coded { digest, .. }) if from_other => {
+                (Heard::Long(t), Content::Coded { digest, .. }) if from_other && fresh_hash => {
                     self.emit(MemberEvent::Message {
                         id: MessageId::from_header(hdr, *digest),
                         sender_ts: hdr.timestamp,
@@ -1345,7 +1423,7 @@ impl Member {
                         rx: meta,
                     });
                 }
-                (Heard::New, Content::InviteUpdate(u)) => {
+                (Heard::New, Content::InviteUpdate(u)) if fresh_hash => {
                     self.emit(MemberEvent::InviteUpdate(u.clone()));
                 }
                 _ => {}
@@ -1366,7 +1444,10 @@ impl Member {
         if self.heard.contains(&h) {
             return false;
         }
-        if self.heard.len() >= MAX_HEARD {
+        if self.heard_limit == 0 {
+            return true;
+        }
+        if self.heard.len() >= self.heard_limit {
             self.heard.pop_front();
         }
         self.heard.push_back(h);
@@ -1390,7 +1471,9 @@ impl Member {
     }
 
     fn add_own(&mut self, id: &MessageId, sender_ts: u32, text: &str, received: u32) {
-        self.index.insert(*id);
+        if let Some(index) = &mut self.index {
+            index.insert(*id);
+        }
         self.view.insert_own(id, sender_ts, text, received);
         let _ = self.track_gap((id.sender_prefix, id.sender_epoch), id.sequence);
     }
@@ -1411,7 +1494,10 @@ impl Member {
             Opened::Unreadable { hdr } => (hdr, [0u8; 8]),
         };
         let id = MessageId::from_header(hdr, digest);
-        let first = self.index.insert(id) != Seen::Duplicate;
+        let first = match &mut self.index {
+            Some(index) => index.insert(id) != Seen::Duplicate,
+            None => true,
+        };
         let mut gaps = Vec::new();
         if first {
             self.view.insert_record(opened, received);
@@ -1423,12 +1509,13 @@ impl Member {
             ..
         } = opened
             && !self.shown.contains(&id)
+            && self.long_limit > 0
         {
             use crate::fec::coded::{LONG_T, LongAssembler};
             let at = match self.long.iter().position(|(m, _)| *m == id) {
                 Some(i) => i,
                 None => {
-                    if self.long.len() >= MAX_LONG {
+                    if self.long.len() >= self.long_limit {
                         self.long.remove(0);
                     }
                     let k = usize::from(*f).div_ceil(LONG_T) as u8;
@@ -1438,7 +1525,7 @@ impl Member {
             };
             if let Ok(Some(text)) = self.long[at].1.add(&self.keys, rec) {
                 self.long.remove(at);
-                if self.shown.len() >= MAX_LONG {
+                if self.shown.len() >= self.long_limit {
                     self.shown.pop_front();
                 }
                 self.shown.push_back(id);
