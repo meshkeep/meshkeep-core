@@ -8,12 +8,16 @@
 pub mod reference;
 pub mod val;
 
+use meshkeep_core::api::{Command, Event, FORMAT_2};
+use meshkeep_core::depot::DepotState;
 use meshkeep_core::fec::coded::{LongAssembler, encode_long};
 use meshkeep_core::fec::push::{BatchDecoder, BatchEncoder, push_symbol};
 use meshkeep_core::link::{
     self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode,
 };
+use meshkeep_core::member::{ReceiveSource, RxMeta};
 use meshkeep_core::message::{MessageId, attempt, attempt_prefixes};
+use meshkeep_core::outbox::{OutboxState, Refusal};
 use meshkeep_core::record::{self, Content, InviteUpdate, Opened, RecordHeader};
 use meshkeep_core::{
     ChannelSecret, DepotId, Invite, MemberKeys, PT_GRP_DATA, PT_RAW_CUSTOM, Path, Prefix,
@@ -1677,6 +1681,278 @@ impl Gen {
             outputs: o,
         })
     }
+
+    fn api_vectors(&mut self) -> R<Vec<Vector>> {
+        let id = MessageId {
+            sender_prefix: SENDER,
+            sender_epoch: SENDER_EPOCH,
+            sequence: 5,
+            digest: [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17],
+        };
+        let reference: [u8; 12] = core::array::from_fn(|i| 0x21 + i as u8);
+        let depots: Vec<DepotId> = vec![DepotId(DEPOT), DepotId(OTHER_DEPOT)];
+        let commands: Vec<(&str, u8, Command<'static>)> = vec![
+            (
+                "send",
+                1,
+                Command::Send {
+                    channel: Some(0xbe),
+                    reference,
+                    text: "Checkpoint 4 clear",
+                },
+            ),
+            (
+                "discard",
+                2,
+                Command::Discard {
+                    channel: Some(0xbe),
+                    id,
+                },
+            ),
+            (
+                "try-again",
+                3,
+                Command::TryAgain {
+                    channel: Some(0xbe),
+                    id,
+                },
+            ),
+            (
+                "fetch-history",
+                4,
+                Command::FetchHistory {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "transmitted",
+                5,
+                Command::Transmitted {
+                    handle: 0x0102_0304,
+                },
+            ),
+            (
+                "report-state",
+                6,
+                Command::ReportState {
+                    all: false,
+                    channel: Some(0xbe),
+                },
+            ),
+        ];
+        let events: Vec<(&str, u8, Event)> = vec![
+            (
+                "queued",
+                1,
+                Event::Queued {
+                    channel: Some(0xbe),
+                    id,
+                    reference,
+                    sender_ts: T0,
+                    text: "Checkpoint 4 clear".into(),
+                },
+            ),
+            (
+                "state",
+                2,
+                Event::State {
+                    channel: Some(0xbe),
+                    id,
+                    state: OutboxState::Stored(2),
+                },
+            ),
+            (
+                "refused",
+                3,
+                Event::Refused {
+                    channel: Some(0xbe),
+                    reference,
+                    reason: Refusal::TooLong,
+                },
+            ),
+            (
+                "depot-not-storing",
+                4,
+                Event::DepotNotStoring {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "heard",
+                5,
+                Event::Heard {
+                    channel: Some(0xbe),
+                    received: T0,
+                    payload: vec![0xde, 0xad, 0xbe, 0xef],
+                },
+            ),
+            (
+                "message",
+                6,
+                Event::Message {
+                    channel: Some(0xbe),
+                    id,
+                    sender_ts: T0,
+                    source: ReceiveSource::Live,
+                    rx: Some(RxMeta {
+                        snr_x4: -12,
+                        rssi: -80,
+                    }),
+                    text: "Checkpoint 4 clear".into(),
+                },
+            ),
+            (
+                "gap",
+                7,
+                Event::Gap {
+                    channel: Some(0xbe),
+                    sender_prefix: SENDER,
+                    epoch: SENDER_EPOCH,
+                    sequence: 9,
+                },
+            ),
+            (
+                "invite-update",
+                8,
+                Event::InviteUpdate {
+                    channel: Some(0xbe),
+                    version: 4,
+                    valid_until: T0 + 259_200,
+                    depots: depots.clone(),
+                },
+            ),
+            (
+                "checked-at",
+                9,
+                Event::CheckedAt {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                    unix: Some(T0),
+                },
+            ),
+            ("storage-fault", 10, Event::StorageFault),
+            ("storage-recovered", 11, Event::StorageRecovered),
+            (
+                "depot-state",
+                12,
+                Event::DepotState {
+                    channel: Some(0xbe),
+                    state: DepotState::Running,
+                },
+            ),
+            (
+                "depot-storing",
+                13,
+                Event::DepotStoring {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "earlier-on-depot",
+                14,
+                Event::EarlierOnDepot {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                    earlier: true,
+                },
+            ),
+            (
+                "channel",
+                15,
+                Event::Channel {
+                    channel: Some(0xbe),
+                    invite_version: 3,
+                    valid_from: T0,
+                    valid_until: T0 + 172_800,
+                    depots: depots.clone(),
+                    name: REGION_EVENT.into(),
+                },
+            ),
+            (
+                "channel-removed",
+                16,
+                Event::ChannelRemoved {
+                    channel: Some(0xbe),
+                },
+            ),
+            (
+                "references",
+                17,
+                Event::References {
+                    channel: Some(0xbe),
+                    references: vec![(reference, id)],
+                },
+            ),
+            (
+                "report-done",
+                18,
+                Event::ReportDone {
+                    all: true,
+                    channel: Some(0xbe),
+                },
+            ),
+        ];
+
+        let mut out = Vec::new();
+        for (name, kind, cmd) in commands {
+            let bytes = cmd.encode(FORMAT_2).map_err(ctx("command encode"))?;
+            ensure(bytes[0] == FORMAT_2, "command format")?;
+            ensure(
+                Command::decode(&bytes).map_err(ctx("command decode"))? == cmd,
+                "command round trip",
+            )?;
+            let vid = format!("api-command-{name}");
+            self.opened(&vid);
+            let mut inputs = Rows::new();
+            inputs
+                .str("kind", "command")
+                .str("name", name)
+                .num("command_kind", u64::from(kind))
+                .num("format", u64::from(FORMAT_2));
+            let mut o = Rows::new();
+            o.hex("bytes", &bytes).bool("round_trip", true);
+            out.push(Vector {
+                id: vid,
+                title: format!("Command {name}"),
+                note: format!(
+                    "Format 2 command `{name}` (kind {kind}): `format || kind || fields` as in D1 of the companion firmware plan."
+                ),
+                inputs,
+                outputs: o,
+            });
+        }
+        for (name, kind, event) in events {
+            let bytes = event.encode();
+            ensure(bytes[0] == FORMAT_2, "event format")?;
+            ensure(
+                Event::decode(&bytes).map_err(ctx("event decode"))? == Some(event),
+                "event round trip",
+            )?;
+            let vid = format!("api-event-{name}");
+            self.opened(&vid);
+            let mut inputs = Rows::new();
+            inputs
+                .str("kind", "event")
+                .str("name", name)
+                .num("event_kind", u64::from(kind))
+                .num("format", u64::from(FORMAT_2));
+            let mut o = Rows::new();
+            o.hex("bytes", &bytes).bool("round_trip", true);
+            out.push(Vector {
+                id: vid,
+                title: format!("Event {name}"),
+                note: format!(
+                    "Format 2 event `{name}` (kind {kind}): `format || kind || fields` as in D1 of the companion firmware plan."
+                ),
+                inputs,
+                outputs: o,
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// Builds every vector and renders the files.
@@ -1761,6 +2037,7 @@ pub fn generate() -> R<Output> {
     vs.push(g.v_invite_espnow()?);
     vs.push(g.v_seal_plan()?);
     vs.push(g.v_seal_key()?);
+    vs.extend(g.api_vectors()?);
 
     let mut fixed = Rows::new();
     fixed

@@ -7,6 +7,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(feature = "alloc")]
+pub mod api;
 pub mod channel;
 #[cfg(feature = "alloc")]
 pub mod depot;

@@ -221,27 +221,37 @@ typedef struct mk_core mk_core;
 #define MK_FEATURE_ESPNOW 1
 
 /*
- The format byte of the hand-written command and event encoding. It is
+ The first format byte of the format 1 command and event encoding. It is
  outside the range 1 to 0x7f that the core's future `postcard` encodings
  will use as format versions, so the two cannot be confused. Any other
- first byte is refused with `MK_ERR_VERSION`.
+ first byte is refused with `MK_ERR_VERSION`. Format 2 (`MK_FORMAT_2`) adds
+ a channel hash to every member command and event and a client reference
+ to `Send`, `Queued` and `Refused`. The core defines both in
+ `meshkeep_core::api`.
 
  Commands and events are `format (1) || kind (1) || fields`, integers
  little-endian. A message id is 18 bytes: sender prefix (4), sender epoch
- (2), sequence (4), digest (8). Commands: send `text` (UTF-8 to the end);
- discard and retry `id`; fetch older `depot (4)`; transmitted `handle (4)`.
- Events: queued `id, sender_ts (4), text`; state `id, state (1), arg (1)`
- (0 queued, 1 sent, 2 waiting, 3 checking, 4 held, 5 stored with the depot
- count in arg, 6 retired with arg 1 if expired, 7 discarded); refused
- `reason (1)`; depot not storing and depot storing `depot (4)`; heard
- `received (4), payload`;
- message `id, sender_ts (4), source (1), has_rx (1), snr_x4 (1), rssi (1),
- text`; gap `sender prefix (4), epoch (2), sequence (4)`; invite update
- `version (2), valid_until (4), n (1), n depots (4 each)`; checked at
- `depot (4), unix (4)`; depot state `channel hash (1), state (1)` (0 running,
- 1 full, 2 stuck). Readers skip kinds they do not know.
+ (2), sequence (4), digest (8). Format 1 commands: send `text` (UTF-8 to
+ the end); discard and retry `id`; fetch older `depot (4)`; transmitted
+ `handle (4)`. Format 1 events: queued `id, sender_ts (4), text`; state
+ `id, state (1), arg (1)` (0 queued, 1 sent, 2 waiting, 3 checking, 4 held,
+ 5 stored with the depot count in arg, 6 retired with arg 1 if expired, 7
+ discarded); refused `reason (1)`; depot not storing and depot storing
+ `depot (4)`; heard `received (4), payload`; message `id, sender_ts (4),
+ source (1), has_rx (1), snr_x4 (1), rssi (1), text`; gap `sender prefix
+ (4), epoch (2), sequence (4)`; invite update `version (2), valid_until
+ (4), n (1), n depots (4 each)`; checked at `depot (4), unix (4)`; depot
+ state `channel hash (1), state (1)` (0 running, 1 full, 2 stuck). Readers
+ skip kinds they do not know.
  */
 #define MK_FORMAT 129
+
+/*
+ The first format byte of the format 2 command and event encoding. A
+ format 2 member command and event carry the channel hash after the kind.
+ The node still emits format 1 events until it takes the member role.
+ */
+#define MK_FORMAT_2 130
 
 /*
  Command kind: send a text.
@@ -268,6 +278,11 @@ typedef struct mk_core mk_core;
  `mk_last_tx_handle`.
  */
 #define MK_CMD_TRANSMITTED 5
+
+/*
+ Command kind, format 2 only: re-emit current state, one channel or all.
+ */
+#define MK_CMD_REPORT_STATE 6
 
 /*
  Event kind.
@@ -341,6 +356,29 @@ typedef struct mk_core mk_core;
  at start for a depot that still has them after a restart.
  */
 #define MK_EV_EARLIER_ON_DEPOT 14
+
+/*
+ Event kind, format 2: a channel was joined or updated. Body `ch, invite
+ version (2), valid_from (4), valid_until (4), n (1), n depots (4 each),
+ name`.
+ */
+#define MK_EV_CHANNEL 15
+
+/*
+ Event kind, format 2: a channel was removed. Body `ch`.
+ */
+#define MK_EV_CHANNEL_REMOVED 16
+
+/*
+ Event kind, format 2: client references held for a channel. Body `ch, n
+ (1), n x (ref (12), id (18))`, at most 32 entries.
+ */
+#define MK_EV_REFERENCES 17
+
+/*
+ Event kind, format 2: closes one `ReportState`. Body `all (1), ch`.
+ */
+#define MK_EV_REPORT_DONE 18
 
 /*
  The depot log as a block device (depot-store.md). With all four callbacks
@@ -605,7 +643,8 @@ int32_t mk_start(mk_core *c, mk_now n);
 int32_t mk_configure(mk_core *c, mk_now n, uint8_t kind, const uint8_t *bytes, size_t len);
 
 /*
- A user action, encoded as in the command format (first byte `MK_FORMAT`).
+ A user action, encoded in the command format: first byte `MK_FORMAT` or
+ `MK_FORMAT_2`.
  */
 int32_t mk_command(mk_core *c, mk_now n, const uint8_t *cmd, size_t len);
 
