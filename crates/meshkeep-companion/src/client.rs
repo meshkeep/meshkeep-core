@@ -406,6 +406,40 @@ impl<T: Transport, C: Clock> Companion<T, C> {
         self.request_ok(&c).await
     }
 
+    /// `CMD_SEND_SELF_ADVERT`, MyMesh.cpp:1288: `[7, 1]` floods the advert, `[7, 0]` is zero-hop.
+    pub async fn send_self_advert(&mut self, flood: bool) -> Result<()> {
+        self.request_ok(&[cmd::SEND_SELF_ADVERT, u8::from(flood)])
+            .await
+    }
+
+    /// `CMD_SEND_CHANNEL_TXT_MSG`, MyMesh.cpp:1167: `[3, 0, slot, timestamp (u32 le), text...]`.
+    pub async fn send_channel_text(&mut self, slot: u8, timestamp: u32, text: &str) -> Result<()> {
+        let mut c = vec![cmd::SEND_CHANNEL_TXT_MSG, 0, slot];
+        c.extend_from_slice(&timestamp.to_le_bytes());
+        c.extend_from_slice(text.as_bytes());
+        if c.len() > MAX_FRAME_SIZE {
+            return Err(Error::BadArg("text too long"));
+        }
+        self.request_ok(&c).await
+    }
+
+    /// `CMD_SEND_TRACE_PATH`, MyMesh.cpp:1804: `[36, tag, auth, flags, path hashes...]`, answered
+    /// `RESP_CODE_SENT`. The trace comes back as `PUSH_CODE_TRACE_DATA` (an `Event::Other`).
+    pub async fn send_trace(&mut self, tag: u32, auth: u32, flags: u8, path: &[u8]) -> Result<()> {
+        if path.is_empty() {
+            return Err(Error::BadArg("trace needs a path"));
+        }
+        let mut c = vec![cmd::SEND_TRACE_PATH];
+        c.extend_from_slice(&tag.to_le_bytes());
+        c.extend_from_slice(&auth.to_le_bytes());
+        c.push(flags);
+        c.extend_from_slice(path);
+        if c.len() > MAX_FRAME_SIZE {
+            return Err(Error::BadArg("trace path too long"));
+        }
+        self.request_code(&c, resp::SENT).await.map(|_| ())
+    }
+
     /// `CMD_SYNC_NEXT_MESSAGE`, MyMesh.cpp:1406: the next queued message, or `None` when empty.
     pub async fn sync_next_message(&mut self) -> Result<Option<Event>> {
         let f = self.request(&[cmd::SYNC_NEXT_MESSAGE]).await?;

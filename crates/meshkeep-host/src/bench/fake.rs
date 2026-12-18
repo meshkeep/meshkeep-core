@@ -9,7 +9,7 @@
 //! Channel data is opened with Meshkeep's own [`meshkeep_core::channel::open`], which also
 //! checks the admission trailer, so it only stands in for a stock radio for Meshkeep packets.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::poll_fn;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -17,8 +17,9 @@ use std::task::{Poll, Waker};
 
 use meshkeep_companion::Transport;
 use meshkeep_companion::codes::{cmd, push, resp};
-use meshkeep_core::{ChannelSecret, MemberKeys, PT_GRP_DATA, PT_RAW_CUSTOM, channel};
+use meshkeep_core::{ChannelSecret, MemberKeys, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, channel};
 
+use super::cli::CliLink;
 use super::{BENCH, Connector, NodeSpec};
 
 /// `ERR_CODE_UNSUPPORTED_CMD`, MyMesh.cpp:135.
@@ -72,6 +73,47 @@ struct Radio {
     opens: u32,
     /// Hears nothing on air.
     deaf: bool,
+    /// Public key: a companion's is `[0xAB; 32]`.
+    pubkey: [u8; 32],
+    /// Set on a repeater build, which answers CLI lines.
+    cli: Option<CliState>,
+}
+
+/// A fake repeater build (stock repeater or Meshkeep depot) on its CLI.
+#[derive(Default)]
+struct CliState {
+    /// Relays floods and forwards direct packets addressed to it.
+    repeat: bool,
+    /// Lines for the host.
+    out: VecDeque<String>,
+    waker: Option<Waker>,
+    /// Packets heard.
+    recv: u32,
+    /// Zero-hop repeater adverts heard: first 4 key bytes.
+    neighbors: Vec<[u8; 4]>,
+    /// Packets already handled: type and payload.
+    seen: HashSet<Vec<u8>>,
+    /// Flips a bit in every relay it makes.
+    corrupt: bool,
+    /// A depot: opens Meshkeep records of this channel and announces them.
+    depot: Option<MemberKeys>,
+    /// Every CLI line the host sent.
+    lines: Vec<String>,
+}
+
+const PT_ADVERT: u8 = 4;
+const PT_GRP_TXT: u8 = 5;
+const PT_TRACE: u8 = 9;
+
+/// A stand-in advert: header, empty path, key, timestamp, signature filler, flags, name.
+pub fn fake_advert(flood: bool, key: &[u8; 32], ts: u32, flags: u8, name: &str) -> Vec<u8> {
+    let mut f = vec![if flood { 0x11 } else { 0x12 }, 0];
+    f.extend_from_slice(key);
+    f.extend_from_slice(&ts.to_le_bytes());
+    f.extend_from_slice(&[key[1] ^ 0x5a; 64]);
+    f.push(flags);
+    f.extend_from_slice(name.as_bytes());
+    f
 }
 
 impl Radio {
@@ -91,7 +133,7 @@ impl Radio {
     fn self_info(&self) -> Vec<u8> {
         let s = self.settings.unwrap();
         let mut f = vec![resp::SELF_INFO, 1, s.tx_dbm as u8, 22];
-        f.extend_from_slice(&[0xAB; 32]);
+        f.extend_from_slice(&self.pubkey);
         f.extend_from_slice(&[0; 8]);
         f.extend_from_slice(&[0, 0, 0, 0]);
         f.extend_from_slice(&s.freq_khz.to_le_bytes());
@@ -132,7 +174,7 @@ impl State {
         self.radios[i].sent.push(frame.to_vec());
         let code = frame[0];
         let r = &mut self.radios[i];
-        if r.settings.is_none() {
+        if r.settings.is_none() || r.cli.is_some() {
             // A depot: every stock frame is unsupported (meshkeep-firmware depot.cpp).
             r.reply(vec![resp::ERR, ERR_UNSUPPORTED]);
             return;
@@ -178,6 +220,38 @@ impl State {
                 let f = r.queue.pop_front().unwrap_or(vec![resp::NO_MORE_MESSAGES]);
                 r.reply(f);
             }
+            cmd::SEND_SELF_ADVERT => {
+                let ts = 1_766_000_000 + r.transmitted.len() as u32;
+                let raw = fake_advert(frame.get(1) == Some(&1), &r.pubkey, ts, 0x81, &r.name);
+                r.transmitted.push(raw.clone());
+                r.reply(vec![resp::OK]);
+                self.on_air(i, &raw);
+            }
+            cmd::SEND_CHANNEL_TXT_MSG if frame.len() >= 7 => {
+                let slot = frame[2];
+                let Some((_, _, secret)) = r.channels.iter().find(|c| c.0 == slot).cloned() else {
+                    r.reply(vec![resp::ERR, ERR_NOT_FOUND]);
+                    return;
+                };
+                let keys = MemberKeys::derive(&ChannelSecret(secret));
+                // Header: flood GRP_TXT, no path. Body: channel hash, 2 MAC bytes and filler.
+                let mut raw = vec![0x01 | (PT_GRP_TXT << 2), 0, keys.channel_hash, 0x11, 0x22];
+                raw.extend_from_slice(&frame[3..7]);
+                raw.extend_from_slice(&frame[7..]);
+                r.transmitted.push(raw.clone());
+                r.reply(vec![resp::OK]);
+                self.on_air(i, &raw);
+            }
+            cmd::SEND_TRACE_PATH if frame.len() > 10 => {
+                let mut raw = vec![0x02 | (PT_TRACE << 2), 0];
+                raw.extend_from_slice(&frame[1..]);
+                r.transmitted.push(raw.clone());
+                let mut f = vec![resp::SENT, 0];
+                f.extend_from_slice(&frame[1..5]);
+                f.extend_from_slice(&1000u32.to_le_bytes());
+                r.reply(f);
+                self.on_air(i, &raw);
+            }
             cmd::SEND_RAW_PACKET if frame.len() >= 4 => {
                 let raw = frame[2..].to_vec();
                 r.transmitted.push(raw.clone());
@@ -189,25 +263,183 @@ impl State {
     }
 
     fn on_air(&mut self, from: usize, raw: &[u8]) {
-        let s = self.radios[from].settings.unwrap();
-        for (j, r) in self.radios.iter_mut().enumerate() {
-            let Some(rs) = r.settings else { continue };
-            if j == from
-                || r.deaf
-                || rs.freq_khz != s.freq_khz
-                || rs.bw_hz != s.bw_hz
-                || rs.sf != s.sf
-            {
-                continue;
+        let mut queue = VecDeque::from([(from, raw.to_vec())]);
+        while let Some((from, raw)) = queue.pop_front() {
+            let s = self.radios[from].settings.unwrap();
+            for j in 0..self.radios.len() {
+                let r = &mut self.radios[j];
+                let Some(rs) = r.settings else { continue };
+                if j == from
+                    || r.deaf
+                    || rs.freq_khz != s.freq_khz
+                    || rs.bw_hz != s.bw_hz
+                    || rs.sf != s.sf
+                {
+                    continue;
+                }
+                if raw.len() + 3 <= 176 {
+                    let mut f = vec![push::LOG_RX_DATA, SNR_X4, RSSI as u8];
+                    f.extend_from_slice(&raw);
+                    r.deliver(f);
+                }
+                if r.cli.is_some() {
+                    for out in cli_receive(r, &raw) {
+                        r.transmitted.push(out.clone());
+                        queue.push_back((j, out));
+                    }
+                } else {
+                    receive(r, &raw);
+                }
             }
-            if raw.len() + 3 <= 176 {
-                let mut f = vec![push::LOG_RX_DATA, SNR_X4, RSSI as u8];
-                f.extend_from_slice(raw);
-                r.deliver(f);
-            }
-            receive(r, raw);
         }
     }
+
+    fn cli_line(&mut self, i: usize, line: &str) {
+        let r = &mut self.radios[i];
+        let s = r.settings.unwrap();
+        let mut transmit = None;
+        let reply = {
+            let cli = r.cli.as_mut().unwrap();
+            cli.lines.push(line.to_string());
+            match line {
+                "get radio" => format!(
+                    "> {}.{:03},{}.{:03},{},{}",
+                    s.freq_khz / 1000,
+                    s.freq_khz % 1000,
+                    s.bw_hz / 1000,
+                    s.bw_hz % 1000,
+                    s.sf,
+                    s.cr
+                ),
+                "get tx" => format!("> {}", s.tx_dbm),
+                "get repeat" => format!("> {}", if cli.repeat { "on" } else { "off" }),
+                "get public.key" => {
+                    let h: String = r.pubkey.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("> {h}")
+                }
+                "get name" => format!("> {}", r.name),
+                "ver" => "v1.0-fake (Build: 17 Dec 2026)".to_string(),
+                "neighbors" if cli.neighbors.is_empty() => "-none-".to_string(),
+                "neighbors" => cli
+                    .neighbors
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "{}:5:20",
+                            n.iter().map(|b| format!("{b:02X}")).collect::<String>()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "stats-packets" => {
+                    format!("{{\"recv\":{},\"sent\":{}}}", cli.recv, r.transmitted.len())
+                }
+                "advert" | "advert.zerohop" => {
+                    let ts = 1_766_000_000 + r.transmitted.len() as u32;
+                    transmit = Some(fake_advert(line == "advert", &r.pubkey, ts, 0x82, &r.name));
+                    "OK - Advert sent".to_string()
+                }
+                _ => "Unknown command".to_string(),
+            }
+        };
+        let cli = r.cli.as_mut().unwrap();
+        cli.out.push_back(line.to_string());
+        for (k, l) in reply.split('\n').enumerate() {
+            cli.out.push_back(if k == 0 {
+                format!("  -> {l}")
+            } else {
+                l.to_string()
+            });
+        }
+        if let Some(w) = cli.waker.take() {
+            w.wake();
+        }
+        if let Some(raw) = transmit {
+            r.transmitted.push(raw.clone());
+            self.on_air(i, &raw);
+        }
+    }
+}
+
+/// What a fake repeater build puts on air for a packet it heard: a depot's announcements of a
+/// record it admits, then the relay or forward a repeater with repeat on makes. Path hashes are one
+/// byte, the first byte of the key.
+fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
+    let pk0 = r.pubkey[0];
+    let cli = r.cli.as_mut().unwrap();
+    cli.recv += 1;
+    let Ok(p) = RawPacket::decode(raw) else {
+        return Vec::new();
+    };
+    let mut key = vec![p.payload_type];
+    key.extend_from_slice(&p.payload);
+    if !cli.seen.insert(key) {
+        return Vec::new();
+    }
+    let flood = p.route != meshkeep_core::Route::Direct;
+    let hops = p.path.hops();
+    let mut out = Vec::new();
+    if p.payload_type == PT_ADVERT && hops == 0 && p.payload.len() > 100 {
+        // Only repeaters are neighbours (MyMesh.cpp:787-790).
+        if p.payload[100] & 0x0f == 2 {
+            let mut n = [0u8; 4];
+            n.copy_from_slice(&p.payload[..4]);
+            cli.neighbors.push(n);
+        }
+    }
+    if let Some(keys) = &cli.depot
+        && p.payload_type == PT_GRP_DATA
+        && channel::open(keys, &p.payload).is_ok()
+    {
+        let ann = |path: meshkeep_core::Path, n: u32| {
+            let rec = super::b4::build_record(keys, 7, n, "announce", 0);
+            RawPacket {
+                route: meshkeep_core::Route::Direct,
+                payload_type: PT_GRP_DATA,
+                path,
+                payload: channel::seal(keys, &rec).expect("fits"),
+            }
+            .encode()
+            .expect("encodes")
+            .to_vec()
+        };
+        out.push(ann(meshkeep_core::Path::empty(1), 0));
+        if hops > 0 {
+            out.push(ann(p.path.reversed(), 1));
+        }
+    }
+    if !cli.repeat || p.path.hash_size() != 1 {
+        return out;
+    }
+    let at = if raw[0] & 3 == 0 { 5 } else { 1 };
+    if flood && hops < 63 {
+        let mut f = raw[..at].to_vec();
+        f.push(raw[at] + 1);
+        f.extend_from_slice(&raw[at + 1..at + 1 + hops]);
+        f.push(pk0);
+        f.extend_from_slice(&raw[at + 1 + hops..]);
+        if cli.corrupt {
+            let n = f.len() - 1;
+            f[n] ^= 1;
+        }
+        out.push(f);
+    } else if !flood && p.payload_type == PT_TRACE && p.payload.len() > 9 {
+        let hashes = &p.payload[9..];
+        if hops < hashes.len() && hashes[hops] == pk0 {
+            let mut f = raw[..at].to_vec();
+            f.push(raw[at] + 1);
+            f.extend_from_slice(&raw[at + 1..at + 1 + hops]);
+            f.push(0x28);
+            f.extend_from_slice(&raw[at + 1 + hops..]);
+            out.push(f);
+        }
+    } else if !flood && hops > 0 && p.payload_type != PT_TRACE && p.path.bytes()[0] == pk0 {
+        let mut f = raw[..at].to_vec();
+        f.push(raw[at] - 1);
+        f.extend_from_slice(&raw[at + 2..]);
+        out.push(f);
+    }
+    out
 }
 
 /// Header, path and payload of a raw packet: (route type, payload type, path_len byte, payload).
@@ -230,6 +462,25 @@ fn receive(r: &mut Radio, raw: &[u8]) {
         return;
     };
     let flood = route == 0 || route == 1;
+    if ptype == PT_ADVERT && payload.len() >= 32 {
+        let mut f = vec![push::ADVERT];
+        f.extend_from_slice(&payload[..32]);
+        r.deliver(f);
+        return;
+    }
+    if ptype == PT_TRACE && !flood && payload.len() > 9 {
+        // A trace has come back once every hash in it has added its SNR to the path.
+        let hashes = &payload[9..];
+        if usize::from(pl & 63) == hashes.len() {
+            let mut f = vec![push::TRACE_DATA, 0, hashes.len() as u8, payload[8]];
+            f.extend_from_slice(&payload[..8]);
+            f.extend_from_slice(hashes);
+            f.extend_from_slice(&vec![0x28; hashes.len()]);
+            f.push(0x28);
+            r.deliver(f);
+        }
+        return;
+    }
     // A direct packet is for this radio only once its path is used up (zero-hop here).
     if !flood && pl & 63 != 0 {
         return;
@@ -282,8 +533,47 @@ impl FakeAir {
         self.state.lock().unwrap().radios.push(Radio {
             name: name.to_string(),
             settings: Some(settings),
+            pubkey: [0xAB; 32],
             ..Radio::default()
         });
+    }
+
+    /// Adds a repeater build on its CLI: a stock repeater, or with `depot` a Meshkeep depot that
+    /// admits records of that channel and announces them. Its key is `[seed; 32]`. With `repeat`
+    /// it relays floods and forwards direct packets and traces addressed to it.
+    pub fn add_cli(
+        &self,
+        name: &str,
+        settings: FakeSettings,
+        seed: u8,
+        repeat: bool,
+        depot: Option<[u8; 16]>,
+    ) {
+        self.state.lock().unwrap().radios.push(Radio {
+            name: name.to_string(),
+            settings: Some(settings),
+            pubkey: [seed; 32],
+            cli: Some(CliState {
+                repeat,
+                depot: depot.map(|s| MemberKeys::derive(&ChannelSecret(s))),
+                ..CliState::default()
+            }),
+            ..Radio::default()
+        });
+    }
+
+    /// Makes a repeater build flip a bit in each flood it relays.
+    pub fn corrupt_relays(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].cli.as_mut().expect("repeater build").corrupt = true;
+    }
+
+    /// Every CLI line the host sent to this repeater build.
+    pub fn cli_lines(&self, name: &str) -> Vec<String> {
+        self.with(name, |r| {
+            r.cli.as_ref().map(|c| c.lines.clone()).unwrap_or_default()
+        })
     }
 
     /// Adds a Meshkeep depot: it answers every stock command as unsupported and hears nothing.
@@ -372,6 +662,24 @@ impl Transport for FakeLink {
 
 impl Connector for FakeAir {
     type T = FakeLink;
+    type Cli = FakeCliLink;
+    async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<FakeCliLink> {
+        let mut st = self.state.lock().unwrap();
+        let i = st
+            .index(&node.name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such fake radio"))?;
+        let r = &mut st.radios[i];
+        r.opens += 1;
+        r.cli
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not a repeater build"))?
+            .out
+            .clear();
+        Ok(FakeCliLink {
+            state: self.state.clone(),
+            i,
+        })
+    }
     async fn open(&mut self, node: &NodeSpec) -> io::Result<FakeLink> {
         let mut st = self.state.lock().unwrap();
         let i = st
@@ -385,5 +693,33 @@ impl Connector for FakeAir {
             state: self.state.clone(),
             i,
         })
+    }
+}
+
+/// The CLI link to one fake repeater build.
+pub struct FakeCliLink {
+    state: Arc<Mutex<State>>,
+    i: usize,
+}
+
+impl CliLink for FakeCliLink {
+    async fn send_line(&mut self, line: &str) -> io::Result<()> {
+        self.state.lock().unwrap().cli_line(self.i, line);
+        Ok(())
+    }
+
+    async fn recv_line(&mut self) -> io::Result<String> {
+        poll_fn(|cx| {
+            let mut st = self.state.lock().unwrap();
+            let cli = st.radios[self.i].cli.as_mut().unwrap();
+            match cli.out.pop_front() {
+                Some(l) => Poll::Ready(Ok(l)),
+                None => {
+                    cli.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await
     }
 }

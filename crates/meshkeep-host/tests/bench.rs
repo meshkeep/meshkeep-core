@@ -160,18 +160,24 @@ fn only_the_commands_the_harness_uses_pass() {
         cmd::SYNC_NEXT_MESSAGE,
         cmd::GET_CHANNEL,
     ];
+    let sends = [
+        cmd::SEND_RAW_PACKET,
+        cmd::SEND_SELF_ADVERT,
+        cmd::SEND_CHANNEL_TXT_MSG,
+        cmd::SEND_TRACE_PATH,
+    ];
     for code in 0..=255u8 {
         let read = reads.contains(&code);
         assert_eq!(command_allowed(code, false, false), read, "{code}");
         assert_eq!(command_allowed(code, false, true), read, "{code}");
         assert_eq!(
             command_allowed(code, true, false),
-            read || code == cmd::SEND_RAW_PACKET,
+            read || sends.contains(&code),
             "{code}"
         );
         assert_eq!(
             command_allowed(code, true, true),
-            read || code == cmd::SEND_RAW_PACKET || code == cmd::SET_CHANNEL,
+            read || sends.contains(&code) || code == cmd::SET_CHANNEL,
             "{code}"
         );
     }
