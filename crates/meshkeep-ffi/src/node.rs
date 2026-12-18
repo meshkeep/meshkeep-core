@@ -486,7 +486,7 @@ impl<R: RngCore> Node<R> {
                 m.transmitted(now, handle, &mut self.rng);
                 Ok(())
             }
-            // Reporting state arrives with the client reference work.
+            // Format 2 routing is #311; ReportState is #313.
             Command::ReportState { .. } => Ok(()),
         };
         r.map_err(|e| self.fail(code(&e)))

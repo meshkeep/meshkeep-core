@@ -31,6 +31,11 @@ pub type ClientRef = [u8; 12];
 /// boundary.
 pub const MAX_TEXT: usize = 600;
 
+/// Channel byte written for a format 2 event whose `channel` is `None`.
+/// Callers should supply a channel; this value is documented so it is never
+/// an accident.
+pub const NO_CHANNEL: u8 = 0x00;
+
 /// Most entries a `References` event carries.
 const MAX_REFERENCES: usize = 32;
 
@@ -621,9 +626,150 @@ fn decode_command_v2(kind: u8, body: &[u8]) -> Result<Command<'_>, Error> {
     Ok(cmd)
 }
 
+fn channel_byte(channel: Option<u8>) -> u8 {
+    match channel {
+        Some(c) => c,
+        None => {
+            debug_assert!(false, "event has no channel");
+            NO_CHANNEL
+        }
+    }
+}
+
 impl Event {
     /// Encodes the event in format 2.
+    ///
+    /// A format 2 event with `channel: None` writes [`NO_CHANNEL`] (0x00),
+    /// which is the channel hash 0. Debug builds assert that a channel was
+    /// supplied.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_v2()
+    }
+
+    /// Encodes the event at `format`: `FORMAT_1` or `FORMAT_2`.
+    /// `UnknownVersion` for any other format, and for the format 2-only kinds
+    /// (`Channel`, `ChannelRemoved`, `References` and `ReportDone`) at
+    /// `FORMAT_1`. A `channel: None` at `FORMAT_2` writes [`NO_CHANNEL`];
+    /// debug builds assert that a channel was supplied.
+    pub fn encode_at(&self, format: u8) -> Result<Vec<u8>, Error> {
+        match format {
+            FORMAT_1 => self.encode_v1(),
+            FORMAT_2 => Ok(self.encode_v2()),
+            _ => Err(Error::UnknownVersion),
+        }
+    }
+
+    fn encode_v1(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(32);
+        out.push(FORMAT_1);
+        match self {
+            Event::Queued {
+                id,
+                sender_ts,
+                text,
+                ..
+            } => {
+                out.push(1);
+                put_id(&mut out, id);
+                put_u32(&mut out, *sender_ts);
+                put_text(&mut out, text);
+            }
+            Event::State { id, state, .. } => {
+                out.push(2);
+                put_id(&mut out, id);
+                let (code, arg) = state_code(*state);
+                out.push(code);
+                out.push(arg);
+            }
+            Event::Refused { reason, .. } => {
+                out.push(3);
+                out.push(refusal_code(*reason));
+            }
+            Event::DepotNotStoring { depot, .. } => {
+                out.push(4);
+                out.extend_from_slice(&depot.0);
+            }
+            Event::Heard {
+                received, payload, ..
+            } => {
+                out.push(5);
+                put_u32(&mut out, *received);
+                out.extend_from_slice(payload);
+            }
+            Event::Message {
+                id,
+                sender_ts,
+                source,
+                rx,
+                text,
+                ..
+            } => {
+                out.push(6);
+                put_id(&mut out, id);
+                put_u32(&mut out, *sender_ts);
+                out.push(source_code(*source));
+                match rx {
+                    Some(m) => {
+                        out.push(1);
+                        out.push(m.snr_x4 as u8);
+                        out.push(m.rssi as u8);
+                    }
+                    None => out.extend_from_slice(&[0, 0, 0]),
+                }
+                put_text(&mut out, text);
+            }
+            Event::Gap {
+                sender_prefix,
+                epoch,
+                sequence,
+                ..
+            } => {
+                out.push(7);
+                out.extend_from_slice(sender_prefix);
+                put_u16(&mut out, *epoch);
+                put_u32(&mut out, *sequence);
+            }
+            Event::InviteUpdate {
+                version,
+                valid_until,
+                depots,
+                ..
+            } => {
+                out.push(8);
+                put_u16(&mut out, *version);
+                put_u32(&mut out, *valid_until);
+                put_depots(&mut out, depots);
+            }
+            Event::CheckedAt { depot, unix, .. } => {
+                out.push(9);
+                out.extend_from_slice(&depot.0);
+                put_u32(&mut out, unix.unwrap_or(0));
+            }
+            Event::StorageFault => out.push(10),
+            Event::StorageRecovered => out.push(11),
+            Event::DepotState { channel, state } => {
+                out.push(12);
+                out.push(channel_byte(*channel));
+                out.push(depot_state_code(*state));
+            }
+            Event::DepotStoring { depot, .. } => {
+                out.push(13);
+                out.extend_from_slice(&depot.0);
+            }
+            Event::EarlierOnDepot { depot, earlier, .. } => {
+                out.push(14);
+                out.extend_from_slice(&depot.0);
+                out.push(u8::from(*earlier));
+            }
+            Event::Channel { .. }
+            | Event::ChannelRemoved { .. }
+            | Event::References { .. }
+            | Event::ReportDone { .. } => return Err(Error::UnknownVersion),
+        }
+        Ok(out)
+    }
+
+    fn encode_v2(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(40);
         out.push(FORMAT_2);
         match self {
@@ -635,7 +781,7 @@ impl Event {
                 text,
             } => {
                 out.push(1);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 put_id(&mut out, id);
                 out.extend_from_slice(reference);
                 put_u32(&mut out, *sender_ts);
@@ -643,7 +789,7 @@ impl Event {
             }
             Event::State { channel, id, state } => {
                 out.push(2);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 put_id(&mut out, id);
                 let (code, arg) = state_code(*state);
                 out.push(code);
@@ -655,13 +801,13 @@ impl Event {
                 reason,
             } => {
                 out.push(3);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 out.extend_from_slice(reference);
                 out.push(refusal_code(*reason));
             }
             Event::DepotNotStoring { channel, depot } => {
                 out.push(4);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 out.extend_from_slice(&depot.0);
             }
             Event::Heard {
@@ -670,7 +816,7 @@ impl Event {
                 payload,
             } => {
                 out.push(5);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 put_u32(&mut out, *received);
                 out.extend_from_slice(payload);
             }
@@ -683,7 +829,7 @@ impl Event {
                 text,
             } => {
                 out.push(6);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 put_id(&mut out, id);
                 put_u32(&mut out, *sender_ts);
                 out.push(source_code(*source));
@@ -704,7 +850,7 @@ impl Event {
                 sequence,
             } => {
                 out.push(7);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 out.extend_from_slice(sender_prefix);
                 put_u16(&mut out, *epoch);
                 put_u32(&mut out, *sequence);
@@ -716,7 +862,7 @@ impl Event {
                 depots,
             } => {
                 out.push(8);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 put_u16(&mut out, *version);
                 put_u32(&mut out, *valid_until);
                 put_depots(&mut out, depots);
@@ -727,7 +873,7 @@ impl Event {
                 unix,
             } => {
                 out.push(9);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 out.extend_from_slice(&depot.0);
                 put_u32(&mut out, unix.unwrap_or(0));
             }
@@ -735,12 +881,12 @@ impl Event {
             Event::StorageRecovered => out.push(11),
             Event::DepotState { channel, state } => {
                 out.push(12);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 out.push(depot_state_code(*state));
             }
             Event::DepotStoring { channel, depot } => {
                 out.push(13);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 out.extend_from_slice(&depot.0);
             }
             Event::EarlierOnDepot {
@@ -749,7 +895,7 @@ impl Event {
                 earlier,
             } => {
                 out.push(14);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 out.extend_from_slice(&depot.0);
                 out.push(u8::from(*earlier));
             }
@@ -762,7 +908,7 @@ impl Event {
                 name,
             } => {
                 out.push(15);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 put_u16(&mut out, *invite_version);
                 put_u32(&mut out, *valid_from);
                 put_u32(&mut out, *valid_until);
@@ -771,14 +917,14 @@ impl Event {
             }
             Event::ChannelRemoved { channel } => {
                 out.push(16);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
             }
             Event::References {
                 channel,
                 references,
             } => {
                 out.push(17);
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
                 let n = references.len().min(MAX_REFERENCES);
                 out.push(n as u8);
                 for (reference, id) in &references[..n] {
@@ -789,7 +935,7 @@ impl Event {
             Event::ReportDone { all, channel } => {
                 out.push(18);
                 out.push(u8::from(*all));
-                out.push(channel.unwrap_or(0));
+                out.push(channel_byte(*channel));
             }
         }
         out
@@ -1407,9 +1553,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn format_1_events_decode() {
-        let mut cases: Vec<Event> = alloc::vec![
+    fn format_1_events() -> Vec<Event> {
+        alloc::vec![
             Event::Queued {
                 channel: None,
                 id: id(1),
@@ -1476,118 +1621,82 @@ mod tests {
                 depot: DepotId([1, 2, 3, 4]),
                 earlier: true,
             },
-        ];
-        for e in cases.drain(..) {
-            let bytes = encode_v1(&e);
+        ]
+    }
+
+    #[test]
+    fn format_1_events_decode() {
+        for e in format_1_events() {
+            let bytes = e.encode_at(FORMAT_1).unwrap();
             assert_eq!(bytes[0], FORMAT_1);
             assert_eq!(Event::decode(&bytes).unwrap(), Some(e));
         }
     }
 
-    fn encode_v1(e: &Event) -> Vec<u8> {
-        let mut out = alloc::vec![FORMAT_1];
-        match e {
-            Event::Queued {
-                id,
-                sender_ts,
-                text,
-                ..
-            } => {
-                out.push(1);
-                put_id(&mut out, id);
-                put_u32(&mut out, *sender_ts);
-                put_text(&mut out, text);
-            }
-            Event::State { id, state, .. } => {
-                out.push(2);
-                put_id(&mut out, id);
-                let (c, a) = state_code(*state);
-                out.push(c);
-                out.push(a);
-            }
-            Event::Refused { reason, .. } => {
-                out.push(3);
-                out.push(refusal_code(*reason));
-            }
-            Event::DepotNotStoring { depot, .. } => {
-                out.push(4);
-                out.extend_from_slice(&depot.0);
-            }
-            Event::Heard {
-                received, payload, ..
-            } => {
-                out.push(5);
-                put_u32(&mut out, *received);
-                out.extend_from_slice(payload);
-            }
-            Event::Message {
-                id,
-                sender_ts,
-                source,
-                rx,
-                text,
-                ..
-            } => {
-                out.push(6);
-                put_id(&mut out, id);
-                put_u32(&mut out, *sender_ts);
-                out.push(source_code(*source));
-                match rx {
-                    Some(m) => {
-                        out.push(1);
-                        out.push(m.snr_x4 as u8);
-                        out.push(m.rssi as u8);
-                    }
-                    None => out.extend_from_slice(&[0, 0, 0]),
-                }
-                put_text(&mut out, text);
-            }
-            Event::Gap {
-                sender_prefix,
-                epoch,
-                sequence,
-                ..
-            } => {
-                out.push(7);
-                out.extend_from_slice(sender_prefix);
-                put_u16(&mut out, *epoch);
-                put_u32(&mut out, *sequence);
-            }
-            Event::InviteUpdate {
-                version,
-                valid_until,
-                depots,
-                ..
-            } => {
-                out.push(8);
-                put_u16(&mut out, *version);
-                put_u32(&mut out, *valid_until);
-                put_depots(&mut out, depots);
-            }
-            Event::CheckedAt { depot, unix, .. } => {
-                out.push(9);
-                out.extend_from_slice(&depot.0);
-                put_u32(&mut out, unix.unwrap_or(0));
-            }
-            Event::StorageFault => out.push(10),
-            Event::StorageRecovered => out.push(11),
-            Event::DepotState { channel, state } => {
-                out.push(12);
-                out.push(channel.unwrap_or(0));
-                out.push(depot_state_code(*state));
-            }
-            Event::DepotStoring { depot, .. } => {
-                out.push(13);
-                out.extend_from_slice(&depot.0);
-            }
-            Event::EarlierOnDepot { depot, earlier, .. } => {
-                out.push(14);
-                out.extend_from_slice(&depot.0);
-                out.push(u8::from(*earlier));
-            }
-            _ => panic!("not a format 1 event"),
+    #[test]
+    fn format_1_events_exact_bytes() {
+        let expected: Vec<Vec<u8>> = alloc::vec![
+            alloc::vec![
+                0x81, 0x01, 0xa1, 0xa2, 0xa3, 0xa4, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02,
+                0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0xd2, 0x49, 0x6b, 0x68, 0x65, 0x6c, 0x6c,
+                0x6f
+            ],
+            alloc::vec![
+                0x81, 0x02, 0xa1, 0xa2, 0xa3, 0xa4, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02,
+                0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x05, 0x02
+            ],
+            alloc::vec![0x81, 0x03, 0x00],
+            alloc::vec![0x81, 0x04, 0x01, 0x02, 0x03, 0x04],
+            alloc::vec![0x81, 0x05, 0x00, 0xd2, 0x49, 0x6b, 0x01, 0x02, 0x03],
+            alloc::vec![
+                0x81, 0x06, 0xa1, 0xa2, 0xa3, 0xa4, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02,
+                0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0xd2, 0x49, 0x6b, 0x02, 0x00, 0x00, 0x00,
+                0x68, 0x65, 0x6c, 0x6c, 0x6f
+            ],
+            alloc::vec![
+                0x81, 0x07, 0xa1, 0xa2, 0xa3, 0xa4, 0x34, 0x12, 0x07, 0x00, 0x00, 0x00
+            ],
+            alloc::vec![
+                0x81, 0x08, 0x04, 0x00, 0x00, 0x75, 0x4c, 0x6b, 0x02, 0x01, 0x02, 0x03, 0x04, 0x05,
+                0x06, 0x07, 0x08
+            ],
+            alloc::vec![0x81, 0x09, 0x01, 0x02, 0x03, 0x04, 0x00, 0xd2, 0x49, 0x6b],
+            alloc::vec![0x81, 0x0a],
+            alloc::vec![0x81, 0x0b],
+            alloc::vec![0x81, 0x0c, 0x44, 0x02],
+            alloc::vec![0x81, 0x0d, 0x01, 0x02, 0x03, 0x04],
+            alloc::vec![0x81, 0x0e, 0x01, 0x02, 0x03, 0x04, 0x01],
+        ];
+        for (e, want) in format_1_events().into_iter().zip(expected) {
+            assert_eq!(e.encode_at(FORMAT_1).unwrap(), want, "{e:?}");
+            assert_eq!(Event::decode(&want).unwrap(), Some(e));
         }
-        out
+        // The format 2-only kinds have no format 1 layout.
+        for e in [
+            Event::Channel {
+                channel: Some(1),
+                invite_version: 1,
+                valid_from: 0,
+                valid_until: 0,
+                depots: Vec::new(),
+                name: String::new(),
+            },
+            Event::ChannelRemoved { channel: Some(1) },
+            Event::References {
+                channel: Some(1),
+                references: Vec::new(),
+            },
+            Event::ReportDone {
+                all: false,
+                channel: Some(1),
+            },
+        ] {
+            assert_eq!(e.encode_at(FORMAT_1).unwrap_err(), Error::UnknownVersion);
+        }
+        assert_eq!(
+            Event::StorageFault.encode_at(FORMAT_2).unwrap(),
+            [0x82, 0x0a]
+        );
     }
 
     #[test]
