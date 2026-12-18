@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.93.1
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools
           targets: thumbv7em-none-eabihf
       - run: cargo fmt --check -p meshkeep-ffi
       - run: cargo clippy -p meshkeep-ffi --all-targets -- -D warnings
@@ -27,3 +27,13 @@ jobs:
         run: crates/meshkeep-ffi/tests/c/run.sh
       - run: cargo build -p meshkeep-ffi --target thumbv7em-none-eabihf
       - run: cargo build -p meshkeep-ffi --profile firmware --target thumbv7em-none-eabihf
+      # The deepest stack of each mk_* entry point in the firmware library
+      # (issue 296). Budgets in bytes: the depot CONFIGURE path and mk_init
+      # run in a loop task of 8 KB or more; every entry point stays under 12 KB.
+      - name: Stack report
+        run: |
+          set -o pipefail
+          python3 tools/stack-report.py --arch thumb \
+            --objdump "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump" \
+            --budget 12288 --check mk_proto_rx:4096 --check mk_init:3072 \
+            target/thumbv7em-none-eabihf/firmware/libmeshkeep_ffi.a | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1807,3 +1807,16 @@ fn a_block_device_depot_uses_the_platforms_ceiling_copies() {
         assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_ERR_ARG);
     }
 }
+
+/// The node lives in a static built on the stack by `mk_init`, and every
+/// depot is built on the stack before it moves into the node: both stay
+/// small (issue 296). Host sizes, which are larger than on the 32-bit
+/// targets. `tools/stack-report.py` checks the frames themselves.
+#[test]
+fn node_and_depot_stay_small() {
+    use core::mem::size_of;
+    let node = size_of::<Node<crate::rt::PlatformRng>>();
+    let depot = size_of::<meshkeep_core::depot::Depot<crate::store::Shared>>();
+    assert!(node <= 1024, "Node is {node} bytes");
+    assert!(depot <= 1024, "Depot is {depot} bytes");
+}
