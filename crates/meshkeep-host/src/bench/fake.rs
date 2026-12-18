@@ -99,6 +99,12 @@ struct CliState {
     depot: Option<MemberKeys>,
     /// Every CLI line the host sent.
     lines: Vec<String>,
+    /// Handles every packet again, as if it kept no seen table.
+    no_dedup: bool,
+    /// Percent of the transmit time it reports in `stats-radio`; 0 reports it truthfully.
+    air_scale: u64,
+    /// Region keys it holds. A scoped flood is relayed only if its code matches one.
+    regions: Vec<[u8; 16]>,
 }
 
 const PT_ADVERT: u8 = 4;
@@ -334,6 +340,23 @@ impl State {
                 "stats-packets" => {
                     format!("{{\"recv\":{},\"sent\":{}}}", cli.recv, r.transmitted.len())
                 }
+                "stats-radio" => {
+                    // Whole seconds of transmit time, as the firmware reports them.
+                    let us: u64 = r
+                        .transmitted
+                        .iter()
+                        .map(|t| super::airtime_us(t.len()))
+                        .sum();
+                    format!(
+                        "{{\"noise_floor\":-110,\"last_rssi\":-50,\"last_snr\":10.00,\"tx_air_secs\":{},\"rx_air_secs\":0}}",
+                        us * if cli.air_scale == 0 {
+                            100
+                        } else {
+                            cli.air_scale
+                        } / 100
+                            / 1_000_000
+                    )
+                }
                 "advert" | "advert.zerohop" => {
                     let ts = 1_766_000_000 + r.transmitted.len() as u32;
                     transmit = Some(fake_advert(line == "advert", &r.pubkey, ts, 0x82, &r.name));
@@ -365,19 +388,30 @@ impl State {
 /// record it admits, then the relay or forward a repeater with repeat on makes. Path hashes are one
 /// byte, the first byte of the key.
 fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
-    let pk0 = r.pubkey[0];
+    let pubkey = r.pubkey;
+    let pk0 = pubkey[0];
     let cli = r.cli.as_mut().unwrap();
     cli.recv += 1;
     let Ok(p) = RawPacket::decode(raw) else {
         return Vec::new();
     };
-    let mut key = vec![p.payload_type];
-    key.extend_from_slice(&p.payload);
-    if !cli.seen.insert(key) {
-        return Vec::new();
-    }
     let flood = p.route != meshkeep_core::Route::Direct;
     let hops = p.path.hops();
+    let hs = usize::from(p.path.hash_size());
+    // A direct packet whose next hop is another node is released without entering the seen table
+    // (Mesh.cpp:79-110 at a2921870).
+    if !flood
+        && hops > 0
+        && p.payload_type != PT_TRACE
+        && p.path.bytes()[..hs.min(p.path.bytes().len())] != pubkey[..hs.min(p.path.bytes().len())]
+    {
+        return Vec::new();
+    }
+    let mut key = vec![p.payload_type];
+    key.extend_from_slice(&p.payload);
+    if !cli.seen.insert(key) && !cli.no_dedup {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if p.payload_type == PT_ADVERT && hops == 0 && p.payload.len() > 100 {
         // Only repeaters are neighbours (MyMesh.cpp:787-790).
@@ -414,22 +448,30 @@ fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
             out.push(ann(p.path.reversed(), 1));
         }
     }
-    if !cli.repeat || p.path.hash_size() != 1 {
+    if !cli.repeat || hs > 2 {
+        return out;
+    }
+    if let meshkeep_core::Route::ScopedFlood { codes } = p.route
+        && !cli
+            .regions
+            .iter()
+            .any(|k| meshkeep_core::transport_code(k, p.payload_type, &p.payload) == codes[0])
+    {
         return out;
     }
     let at = if raw[0] & 3 == 0 { 5 } else { 1 };
     if flood && hops < 63 {
         let mut f = raw[..at].to_vec();
         f.push(raw[at] + 1);
-        f.extend_from_slice(&raw[at + 1..at + 1 + hops]);
-        f.push(pk0);
-        f.extend_from_slice(&raw[at + 1 + hops..]);
+        f.extend_from_slice(&raw[at + 1..at + 1 + hops * hs]);
+        f.extend_from_slice(&pubkey[..hs]);
+        f.extend_from_slice(&raw[at + 1 + hops * hs..]);
         if cli.corrupt {
             let n = f.len() - 1;
             f[n] ^= 1;
         }
         out.push(f);
-    } else if !flood && p.payload_type == PT_TRACE && p.payload.len() > 9 {
+    } else if !flood && p.payload_type == PT_TRACE && hs == 1 && p.payload.len() > 9 {
         let hashes = &p.payload[9..];
         if hops < hashes.len() && hashes[hops] == pk0 {
             let mut f = raw[..at].to_vec();
@@ -439,10 +481,14 @@ fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
             f.extend_from_slice(&raw[at + 1 + hops..]);
             out.push(f);
         }
-    } else if !flood && hops > 0 && p.payload_type != PT_TRACE && p.path.bytes()[0] == pk0 {
+    } else if !flood
+        && hops > 0
+        && p.payload_type != PT_TRACE
+        && p.path.bytes()[..hs] == pubkey[..hs]
+    {
         let mut f = raw[..at].to_vec();
         f.push(raw[at] - 1);
-        f.extend_from_slice(&raw[at + 2..]);
+        f.extend_from_slice(&raw[at + 1 + hs..]);
         out.push(f);
     }
     out
@@ -566,6 +612,30 @@ impl FakeAir {
             }),
             ..Radio::default()
         });
+    }
+
+    /// Gives a repeater build the regions with these names (each starts with `#`).
+    pub fn set_regions(&self, name: &str, regions: &[&str]) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].cli.as_mut().expect("repeater build").regions = regions
+            .iter()
+            .map(|r| meshkeep_core::identity::region_key(r).expect("region name"))
+            .collect();
+    }
+
+    /// Makes a repeater build handle a repeated packet again.
+    pub fn forget_duplicates(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].cli.as_mut().expect("repeater build").no_dedup = true;
+    }
+
+    /// Makes a repeater build report `percent` of its real transmit time.
+    pub fn scale_reported_airtime(&self, name: &str, percent: u64) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].cli.as_mut().expect("repeater build").air_scale = percent;
     }
 
     /// Makes a repeater build flip a bit in each flood it relays.

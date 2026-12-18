@@ -34,10 +34,16 @@
 //! from the injected clock), `notes.txt` (what the test did) and `summary.txt` (radio settings,
 //! per-device airtime, verdict).
 
+pub mod b1;
+pub mod b2;
+pub mod b3;
 pub mod b4;
+pub mod b5;
+pub mod b7;
 pub mod cli;
 pub mod compat;
 pub mod fake;
+pub mod rig;
 
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -1185,7 +1191,15 @@ pub const USAGE: &str =
     "mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>]";
 
 /// Tests `mkhost bench` knows.
-pub const TESTS: &[&str] = &[b4::NAME, compat::NAME];
+pub const TESTS: &[&str] = &[
+    b1::NAME,
+    b2::NAME,
+    b3::NAME,
+    b4::NAME,
+    b5::NAME,
+    b7::NAME,
+    compat::NAME,
+];
 
 /// `mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>]`; the invite
 /// is for `compat` only. The run directory is
@@ -1212,6 +1226,66 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
         b4::NAME => {
             run(
                 &mut b4::B4::new(clock.unix()),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        b1::NAME => {
+            run(
+                &mut b1::B1::new(clock.unix()),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        b2::NAME => {
+            run(
+                &mut b2::B2::new(clock.unix()),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        b3::NAME => {
+            run(
+                &mut b3::B3::new(clock.unix()),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        b5::NAME => {
+            run(
+                &mut b5::B5::new(clock.unix()),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        b7::NAME => {
+            run(
+                &mut b7::B7::new(clock.unix()),
                 &bench,
                 RealConnector,
                 clock,
