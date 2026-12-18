@@ -829,8 +829,12 @@ fn waiting_path_still_held_checks_when_epoch_confirmed() {
 #[test]
 fn companion_connect_zero_hop_respects_gap() {
     let mut h = H::new(&[D1]);
+    // A depot heard but not confirmed: there is a path to ask along, so the
+    // outbox is not seeking and only a connect resends zero-hop.
+    let mut d = Depot::new(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
     h.send("hello");
-    h.advance(h.timers.check0);
+    assert!(resends(&h.advance(h.timers.check0)).is_empty());
     let out = h.input(OutboxInput::CompanionConnected);
     let r = resends(&out);
     assert_eq!(r.len(), 1);
@@ -843,6 +847,166 @@ fn companion_connect_zero_hop_respects_gap() {
     assert!(resends(&h.input(OutboxInput::CompanionConnected)).is_empty());
     h.advance(5 * MIN);
     assert_eq!(resends(&h.input(OutboxInput::CompanionConnected)).len(), 1);
+}
+
+// ---- Seeking a depot ----
+
+/// Runs to `until`, returning each zero-hop resend with its time.
+fn seek_log(h: &mut H, until: Millis) -> Vec<(Millis, RawPacket)> {
+    let mut log = Vec::new();
+    while let Some(t) = h.ob.next_deadline().filter(|t| *t <= until) {
+        let out = h.run_until(t);
+        for r in resends(&out) {
+            assert_eq!(r.path.hops(), 0);
+            log.push((h.now, r));
+        }
+    }
+    h.run_until(until);
+    log
+}
+
+#[test]
+fn waiting_with_nowhere_to_ask_seeks_zero_hop_with_new_attempts() {
+    let mut h = H::new(&[D1]);
+    let (id, _) = h.send("hello");
+    let t0 = h.now + h.timers.check0;
+    assert!(resends(&h.advance(h.timers.check0 - 1)).is_empty());
+    // The first goes as the message starts waiting, its new attempt value
+    // written to the record before the packet.
+    let out = h.advance(1);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Waiting));
+    let r = resends(&out);
+    assert_eq!(r.len(), 1);
+    assert_eq!(attempt_of(&r[0]), 1);
+    let persist = out
+        .iter()
+        .position(|o| matches!(o, OutboxOutput::Persist { .. }))
+        .expect("the new attempt value is persisted");
+    let transmit = out
+        .iter()
+        .position(|o| matches!(o, OutboxOutput::Transmit { .. }))
+        .unwrap();
+    assert!(persist < transmit);
+    let OutboxOutput::Transmit { raw, .. } = &out[transmit] else {
+        panic!()
+    };
+    assert_eq!(&raw[..2], &[0x1a, 0x00], "direct, zero-hop");
+    // Then after SEEK0, doubling to ZERO_HOP_GAP, each with 0 to 25% jitter
+    // and the next attempt value, until the message is Held.
+    let held_at = t0 + h.timers.no_depot_wait;
+    let log = seek_log(&mut h, held_at + 2 * 3600 * S);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    let mut last = t0;
+    for (k, (t, r)) in log.iter().enumerate() {
+        let gap = (h.timers.seek0 << k).min(h.timers.zero_hop_gap);
+        assert!(
+            (gap..=gap + gap / 4).contains(&(t - last)),
+            "resend {k}: {} ms after the one before",
+            t - last
+        );
+        assert!(*t < held_at, "nothing once Held");
+        assert_eq!(attempt_of(r), k as u8 + 2);
+        last = *t;
+    }
+    // 1, 3, 7, 15 and 25 minutes at the least jitter; the last falls
+    // outside NO_DEPOT_WAIT at the most.
+    assert!((4..=5).contains(&log.len()), "{} resends", log.len());
+    assert!(h.ob.next_deadline().is_none(), "Held: no timer left");
+}
+
+#[test]
+fn seeking_stops_when_a_depot_is_heard_and_its_announcement_stores() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    let (id, out) = h.send("hello");
+    // The depot holds the flood, but the sender missed its announcements.
+    d.store(&out);
+    let out = h.advance(h.timers.check0);
+    assert_eq!(attempt_of(&resends(&out)[0]), 1);
+    // The new attempt is new to the depot: it stores and announces it.
+    d.store(&out);
+    assert_eq!(d.held.len(), 2);
+    let newest = [d.held[1].prefix()];
+    h.heard(&d.announce_via(&empty_path(), &empty_path(), &newest));
+    assert_eq!(
+        states(&h.confirm(D1, E1)).last(),
+        Some(&OutboxState::Stored(1))
+    );
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
+    let until = h.now + 3600 * S;
+    assert!(seek_log(&mut h, until).is_empty());
+}
+
+#[test]
+fn a_path_to_ask_along_means_no_seeking() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    // Heard, epoch not confirmed: member sync is asking along the path.
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let (id, _) = h.send("hello");
+    let until = h.now + h.timers.check0 + h.timers.no_depot_wait;
+    assert!(seek_log(&mut h, until).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+#[test]
+fn seeking_resends_one_message_at_a_time_the_oldest() {
+    let mut h = H::new(&[D1]);
+    let (first, _) = h.send("one");
+    h.advance(S);
+    h.send("two");
+    h.advance(S);
+    h.send("three");
+    let until = h.now + h.timers.check0 + h.timers.no_depot_wait;
+    let mut times = Vec::new();
+    for (t, r) in seek_log(&mut h, until) {
+        let rec = channel::open(&keys(), &r.payload).unwrap();
+        let hdr = RecordHeader::parse(&rec).unwrap();
+        assert_eq!(hdr.sequence, first.sequence, "the oldest waiting message");
+        times.push(t);
+    }
+    assert!(times.len() >= 4);
+    assert!(
+        times.windows(2).all(|w| w[1] - w[0] >= h.timers.seek0),
+        "one packet per gap for the whole outbox"
+    );
+}
+
+#[test]
+fn seeking_leaves_half_the_attempt_values_for_path_resends() {
+    let mut h = H::new(&[D1]);
+    let (id, _) = h.send("hello");
+    let mut attempts = Vec::new();
+    for _ in 0..3 {
+        let until = h.now + h.timers.check0 + h.timers.no_depot_wait;
+        attempts.extend(seek_log(&mut h, until).iter().map(|(_, r)| attempt_of(r)));
+        assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+        h.advance(h.timers.no_depot_wait);
+        h.input(OutboxInput::UserRetry { message: id });
+    }
+    assert!(attempts.len() > 8);
+    assert_eq!(attempts[..7], [1, 2, 3, 4, 5, 6, 7]);
+    assert!(
+        attempts[7..].iter().all(|a| *a == 7),
+        "then the newest again"
+    );
+}
+
+#[test]
+fn a_seeking_resend_keeps_seek0_clear_of_a_try_again_resend() {
+    let mut h = H::new(&[D1]);
+    let (id, _) = h.send("hello");
+    h.advance(h.timers.check0 + h.timers.no_depot_wait);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // Long enough that the seeking gap starts again.
+    h.advance(h.timers.no_depot_wait);
+    let out = h.input(OutboxInput::UserRetry { message: id });
+    let newest = attempt_of(&resends(&out)[0]);
+    assert_eq!(resends(&out).len(), 1, "the try-again resend alone");
+    assert!(resends(&h.advance(h.timers.seek0 - 1)).is_empty());
+    let r = resends(&h.advance(1));
+    assert_eq!(r.len(), 1);
+    assert_eq!(attempt_of(&r[0]), newest + 1);
 }
 
 // ---- Checking ----
@@ -1259,8 +1423,11 @@ fn held_path_learned_checks() {
 #[test]
 fn held_try_again_waits_with_one_zero_hop() {
     let mut h = H::new(&[D1]);
+    // A depot heard but not confirmed, so the outbox is not seeking.
+    let mut d = Depot::new(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
     let (id, _) = h.send("hello");
-    h.advance(h.timers.check0 + h.timers.no_depot_wait);
+    assert!(resends(&h.advance(h.timers.check0 + h.timers.no_depot_wait)).is_empty());
     assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
     let out = h.input(OutboxInput::UserRetry { message: id });
     assert_eq!(states(&out), vec![OutboxState::Queued]);

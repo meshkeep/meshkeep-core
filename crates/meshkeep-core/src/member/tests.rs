@@ -74,6 +74,10 @@ impl H {
 
     fn fresh(depots: &[DepotId], seed: u64) -> Self {
         let cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(depots));
+        Self::fresh_with(cfg, seed)
+    }
+
+    fn fresh_with(cfg: MemberConfig, seed: u64) -> Self {
         Self {
             m: Member::new(cfg),
             rng: Xorshift(seed),
@@ -322,7 +326,14 @@ fn a_persist_acknowledged_late_delays_the_transmit() {
 
 #[test]
 fn a_failed_persist_is_retried_then_faults_with_no_transmit() {
-    let mut h = H::new(&[D1]);
+    // CHECK0 is put beyond this test: once the message waits for a depot
+    // with nowhere to ask, each seeking resend rewrites its record, and a
+    // newer value is offered at once, not at the retry times checked here.
+    let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&[D1]));
+    cfg.outbox_timers.check0 = 3600 * S;
+    let mut h = H::fresh_with(cfg, 0x5eed_0001_d00d_beef);
+    h.start();
+    h.drain_ok();
     let id = h.send("hello");
     let msg = RecordKey::message(&id);
     let not_msg = move |k: &RecordKey| *k != msg;
@@ -362,6 +373,31 @@ fn a_failed_persist_is_retried_then_faults_with_no_transmit() {
     assert!(h.has(&MemberEvent::StorageRecovered));
     assert_eq!(h.floods().len(), 1);
     assert!(h.store.contains_key(&msg));
+}
+
+/// A seeking resend's new attempt value is in its record before the packet
+/// goes: while that write fails, nothing is on air.
+#[test]
+fn a_seeking_resend_waits_for_its_record() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    let msg = RecordKey::message(&id);
+    h.drain_ok();
+    assert_eq!(h.floods().len(), 1);
+    h.sent.clear();
+    // CHECK0 with no depot ever heard: the outbox seeks one zero-hop.
+    h.advance(180 * S);
+    h.drain(move |k| *k != msg);
+    assert!(h.sent.is_empty(), "the record is unsaved");
+    h.advance(S);
+    h.drain_ok();
+    assert_eq!(h.sent.len(), 1);
+    let p = &h.sent[0];
+    assert_eq!(
+        (p.route, p.payload_type, p.path.hops()),
+        (Route::Direct, PT_GRP_DATA, 0)
+    );
+    assert_eq!(crate::channel::open(&keys(), &p.payload).unwrap()[1], 1);
 }
 
 #[test]

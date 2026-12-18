@@ -14,6 +14,11 @@
 //! once every recorded depot has answered a release check, in the recorded
 //! epoch, that it no longer holds the piece.
 //!
+//! A message waiting with no path to ask along seeks a depot: one message
+//! at a time is resent zero-hop with a new attempt value, at gaps doubling
+//! from `SEEK0` to `ZERO_HOP_GAP`, until a depot in earshot announces it or
+//! the message is Held (state machines, "Seeking a depot").
+//!
 //! Persistence follows the core interface: a [`OutboxOutput::Persist`] is
 //! emitted when a message is created, before its first send, before each
 //! new attempt value is sent (checks name only values persisted as sent),
@@ -61,6 +66,9 @@ pub const MAX_PINNED: usize = 8;
 const MAX_PIECES: usize = 5;
 /// Attempt values per piece: 0 to 15.
 const ATTEMPTS: u8 = 16;
+/// A seeking resend takes a new attempt value only while fewer than this
+/// many are used, so half are always left for resends along a path.
+const SEEK_ATTEMPTS: u8 = ATTEMPTS / 2;
 /// Confirmed epochs remembered per depot, newest last.
 const MAX_EPOCHS: usize = 8;
 /// Resends awaiting confirmation, per message.
@@ -94,8 +102,11 @@ pub struct OutboxTimers {
     pub deposit_wait: Millis,
     /// Longest wait for a depot before `Held`.
     pub no_depot_wait: Millis,
-    /// Least gap between zero-hop resends of one message.
+    /// Least gap between zero-hop resends of one message on a connect, and
+    /// the ceiling of the gap between seeking resends.
     pub zero_hop_gap: Millis,
+    /// `SEEK0`: gap after the first seeking resend, doubling per resend.
+    pub seek0: Millis,
     /// From a check to giving up on its answer.
     pub req_wait: Millis,
     /// Longest a copy is kept.
@@ -110,6 +121,7 @@ impl Default for OutboxTimers {
             deposit_wait: 60_000,
             no_depot_wait: 1_800_000,
             zero_hop_gap: 600_000,
+            seek0: 60_000,
             req_wait: 30_000,
             keep_max: 30 * 24 * 3_600_000,
         }
@@ -525,6 +537,13 @@ pub struct Outbox {
     checks: Vec<Check>,
     next_handle: u32,
     window_at: Option<Millis>,
+    /// Seeking a depot: the last seeking resend, the earliest time of the
+    /// next, how often the gap has doubled, and the deadline while a
+    /// message waits with nowhere to ask. RAM only.
+    last_seek: Option<Millis>,
+    seek_next: Option<Millis>,
+    seek_step: u32,
+    seek_at: Option<Millis>,
 }
 
 /// The pinned depots for an invite's list: duplicates removed, at most
@@ -612,6 +631,10 @@ impl Outbox {
             checks: Vec::new(),
             next_handle: 0,
             window_at: None,
+            last_seek: None,
+            seek_next: None,
+            seek_step: 0,
+            seek_at: None,
         }
     }
 
@@ -719,6 +742,7 @@ impl Outbox {
                 best = Some(best.map_or(t, |b| b.min(t)));
             }
         };
+        take(self.seek_at);
         for c in &self.checks {
             take(Some(c.deadline));
         }
@@ -1514,6 +1538,7 @@ impl Outbox {
             }
         }
         self.messages.retain(|m| !m.retired);
+        self.seek(now, wall, paths, rng, out);
         self.window_at = None;
         if wall != 0 && wall < self.valid_from {
             let waiting = self
@@ -1525,6 +1550,73 @@ impl Outbox {
                 self.window_at = Some(now.saturating_add(s * 1000));
             }
         }
+    }
+
+    /// Seeking a depot (state machines, "Seeking a depot"). While a message
+    /// is `Waiting` and no pinned depot has a path to ask along, not even
+    /// one dropped as stale, the oldest such message is resent zero-hop with
+    /// a new attempt value: first at once, then after `SEEK0`, doubling per
+    /// resend to `ZERO_HOP_GAP`, with jitter, one message at a time for the
+    /// whole outbox, and never within `SEEK0` of another zero-hop resend of
+    /// that message. A depot in earshot stores and announces it, whether or
+    /// not it holds an earlier attempt, and the announcement brings the
+    /// path. Nothing passes a zero-hop packet on, so it costs no repeater
+    /// anything, and it ends when the message is `Held`. The gap starts
+    /// again once a path is known or `NO_DEPOT_WAIT` passes with no seeking
+    /// resend.
+    fn seek(
+        &mut self,
+        now: Millis,
+        wall: u32,
+        paths: &PathBook,
+        rng: &mut impl RngCore,
+        out: &mut Vec<OutboxOutput>,
+    ) {
+        self.seek_at = None;
+        if self
+            .depots
+            .iter()
+            .any(|d| paths.best_or_last(d.id).is_some())
+        {
+            self.seek_next = None;
+            self.seek_step = 0;
+            return;
+        }
+        if !self.in_window(wall) {
+            return;
+        }
+        let Some(i) = self.messages.iter().position(|m| {
+            m.armed
+                && m.phase == Phase::Waiting
+                && m.pieces.iter().any(|p| p.unheld() && p.sent() > 0)
+        }) else {
+            return;
+        };
+        if self
+            .last_seek
+            .is_some_and(|t| now.saturating_sub(t) >= self.timers.no_depot_wait)
+        {
+            self.seek_next = None;
+            self.seek_step = 0;
+        }
+        // Never within `SEEK0` of another zero-hop resend of the message (a
+        // connect, or the user's "Try again").
+        let floor = self.messages[i]
+            .last_zero_hop
+            .map_or(0, |t| t.saturating_add(self.timers.seek0));
+        let due = self.seek_next.unwrap_or(0).max(floor);
+        if due <= now {
+            self.zero_hop_new(i, now, out);
+            let gap = self
+                .timers
+                .seek0
+                .saturating_mul(1 << self.seek_step.min(16))
+                .min(self.timers.zero_hop_gap);
+            self.last_seek = Some(now);
+            self.seek_next = Some(now.saturating_add(jitter(rng, gap)));
+            self.seek_step = self.seek_step.saturating_add(1);
+        }
+        self.seek_at = Some(self.seek_next.unwrap_or(0).max(floor));
     }
 
     fn expire_checks(
@@ -1731,6 +1823,47 @@ impl Outbox {
                 if let Ok((payload, _)) = attempt(&self.keys, &p.record, p.sent() - 1) {
                     payloads.push(payload);
                 }
+            }
+        }
+        for payload in payloads {
+            let raw = RawPacket {
+                route: Route::Direct,
+                payload_type: PT_GRP_DATA,
+                path: Path::empty(HASH_SIZE),
+                payload,
+            };
+            self.transmit(&raw, out);
+        }
+    }
+
+    /// Zero-hop resend of each piece not held with a new attempt value,
+    /// written to the record first. A depot ignores a packet it holds, so
+    /// only a new value makes one that holds an earlier attempt announce
+    /// again. A piece with [`SEEK_ATTEMPTS`] values used, or with values to
+    /// reuse for a new store, sends its newest again instead.
+    fn zero_hop_new(&mut self, i: usize, now: Millis, out: &mut Vec<OutboxOutput>) {
+        let mut payloads: Vec<heapless::Vec<u8, 184>> = Vec::new();
+        {
+            let m = &mut self.messages[i];
+            m.last_zero_hop = Some(now);
+            let mut spent = false;
+            for p in m.pieces.iter_mut() {
+                if !p.unheld() || p.sent() == 0 {
+                    continue;
+                }
+                let fresh = p.sent() < SEEK_ATTEMPTS && p.reuse == 0;
+                let value = if fresh { p.sent() } else { p.sent() - 1 };
+                let Ok((payload, hash)) = attempt(&self.keys, &p.record, value) else {
+                    continue;
+                };
+                if fresh {
+                    let _ = p.hashes.push(hash);
+                    spent = true;
+                }
+                payloads.push(payload);
+            }
+            if spent {
+                persist(m, out);
             }
         }
         for payload in payloads {
