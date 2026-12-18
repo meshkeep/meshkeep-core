@@ -90,6 +90,9 @@ pub struct Journal {
     /// The last store write failed: check the files' lengths before the
     /// next append in case a failed write left some bytes behind.
     check_files: bool,
+    /// A file was reset and its header write has not succeeded yet. The file
+    /// stays bad until the header lands, even if its length is 0.
+    unheaded: [bool; 2],
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -191,6 +194,7 @@ impl Journal {
             hint: None,
             fault: false,
             check_files: false,
+            unheaded: [false, false],
         })
     }
 
@@ -284,6 +288,7 @@ impl Journal {
                 hint: None,
                 fault: false,
                 check_files: false,
+                unheaded: [false, false],
             }),
             old_ids,
         ))
@@ -397,6 +402,7 @@ impl Journal {
             }
             self.files[other].len = 0;
             self.files[other].count = 0;
+            self.unheaded[other] = true;
             if self.hint.is_some_and(|h| usize::from(h.file) == other) {
                 self.hint = None;
             }
@@ -409,6 +415,7 @@ impl Journal {
             self.files[other].len = HEADER_LEN;
             self.files[other].first = seq;
             self.files[other].count = 0;
+            self.unheaded[other] = false;
             self.cur = other as u8;
         }
         let cur = usize::from(self.cur);
@@ -439,9 +446,10 @@ impl Journal {
         let other = cur ^ 1;
         let cur_actual = store.len(cur as u8)?;
         let other_actual = store.len(other as u8)?;
-        let cur_bad = cur_actual != self.files[cur].len;
-        let other_bad = other_actual != self.files[other].len;
+        let cur_bad = self.unheaded[cur] || cur_actual != self.files[cur].len;
+        let other_bad = self.unheaded[other] || other_actual != self.files[other].len;
         if !cur_bad && !other_bad {
+            self.check_files = false;
             return Ok(());
         }
         self.hint = None;
@@ -452,9 +460,11 @@ impl Journal {
             self.files[other].len = 0;
             self.files[other].first = old_first;
             self.files[other].count = 0;
+            self.unheaded[other] = true;
             let hdr = header_bytes(self.id, old_first);
             store.append(other as u8, &hdr)?;
             self.files[other].len = HEADER_LEN;
+            self.unheaded[other] = false;
             let mut off = HEADER_LEN;
             while off < old_len {
                 if old_len - off < 6 {
@@ -477,9 +487,12 @@ impl Journal {
             self.files[cur].len = 0;
             self.files[cur].first = self.next_seq;
             self.files[cur].count = 0;
+            self.unheaded[cur] = true;
             let hdr = header_bytes(self.id, self.next_seq);
             store.append(cur as u8, &hdr)?;
             self.files[cur].len = HEADER_LEN;
+            self.unheaded[cur] = false;
+            self.check_files = false;
             return Ok(());
         }
         if cur_bad {
@@ -487,14 +500,17 @@ impl Journal {
             self.files[cur].len = 0;
             self.files[cur].first = self.next_seq;
             self.files[cur].count = 0;
+            self.unheaded[cur] = true;
             let hdr = header_bytes(self.id, self.next_seq);
             store.append(cur as u8, &hdr)?;
             self.files[cur].len = HEADER_LEN;
+            self.unheaded[cur] = false;
         }
         if other_bad {
             store.reset(other as u8)?;
             self.files[other].len = 0;
             self.files[other].count = 0;
+            self.unheaded[other] = true;
             let first = if self.files[cur].count > 0 {
                 self.files[cur].first
             } else {
@@ -504,7 +520,9 @@ impl Journal {
             let hdr = header_bytes(self.id, first);
             store.append(other as u8, &hdr)?;
             self.files[other].len = HEADER_LEN;
+            self.unheaded[other] = false;
         }
+        self.check_files = false;
         Ok(())
     }
 
