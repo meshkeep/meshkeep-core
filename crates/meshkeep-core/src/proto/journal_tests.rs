@@ -51,6 +51,37 @@ impl RngCore for Xs {
     }
 }
 
+struct FixedRng {
+    vals: Vec<u32>,
+    next: usize,
+}
+
+impl FixedRng {
+    fn new(vals: Vec<u32>) -> Self {
+        Self { vals, next: 0 }
+    }
+}
+
+impl RngCore for FixedRng {
+    fn next_u32(&mut self) -> u32 {
+        let v = self.vals[self.next % self.vals.len()];
+        self.next += 1;
+        v
+    }
+    fn next_u64(&mut self) -> u64 {
+        u64::from(self.next_u32())
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for b in dest {
+            *b = self.next_u32() as u8;
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CutMode {
     /// The call does nothing, then power fails.
@@ -75,9 +106,17 @@ enum Op {
     Reset(u8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailMode {
+    /// The call changes nothing.
+    Atomic,
+    /// An append writes this many bytes, then returns an error.
+    Partial(usize),
+}
+
 enum Act {
     Run,
-    Fail,
+    Fail(FailMode),
     Cut(CutMode),
 }
 
@@ -85,7 +124,7 @@ enum Act {
 struct MemJournal {
     files: [Vec<u8>; 2],
     calls: u64,
-    fail_at: Option<u64>,
+    fail_at: Option<(u64, FailMode)>,
     cut: Option<Cut>,
     dead: bool,
     ops: Vec<Op>,
@@ -111,13 +150,15 @@ impl MemJournal {
 
     fn tick(&mut self, op: Op) -> Act {
         if self.dead {
-            return Act::Fail;
+            return Act::Fail(FailMode::Atomic);
         }
         self.calls += 1;
         self.ops.push(op);
-        if self.fail_at == Some(self.calls) {
+        if let Some((at, mode)) = self.fail_at
+            && at == self.calls
+        {
             self.fail_at = None;
-            return Act::Fail;
+            return Act::Fail(mode);
         }
         if let Some(c) = self.cut
             && c.call == self.calls
@@ -129,7 +170,14 @@ impl MemJournal {
 
     fn arm_fail(&mut self, at: u64) {
         self.calls = 0;
-        self.fail_at = Some(at);
+        self.fail_at = Some((at, FailMode::Atomic));
+        self.cut = None;
+        self.dead = false;
+    }
+
+    fn arm_partial_fail(&mut self, at: u64, bytes: usize) {
+        self.calls = 0;
+        self.fail_at = Some((at, FailMode::Partial(bytes)));
         self.cut = None;
         self.dead = false;
     }
@@ -165,7 +213,7 @@ impl JournalStore for MemJournal {
         let act = self.tick(Op::Len(file));
         match act {
             Act::Run => Ok(self.files[usize::from(file)].len() as u32),
-            Act::Fail => Err(()),
+            Act::Fail(_) => Err(()),
             Act::Cut(_) => {
                 self.dead = true;
                 Err(())
@@ -180,7 +228,7 @@ impl JournalStore for MemJournal {
         let act = self.tick(Op::Read(file, off, buf.len()));
         match act {
             Act::Run => {}
-            Act::Fail => return Err(()),
+            Act::Fail(_) => return Err(()),
             Act::Cut(_) => {
                 self.dead = true;
                 return Err(());
@@ -203,7 +251,12 @@ impl JournalStore for MemJournal {
         let fi = usize::from(file);
         let act = self.tick(Op::Append(file, bytes.len()));
         match act {
-            Act::Fail => return Err(()),
+            Act::Fail(FailMode::Atomic) => return Err(()),
+            Act::Fail(FailMode::Partial(n)) => {
+                let n = n.min(bytes.len());
+                self.files[fi].extend_from_slice(&bytes[..n]);
+                return Err(());
+            }
             Act::Cut(CutMode::Before) => {
                 self.dead = true;
                 return Err(());
@@ -232,7 +285,7 @@ impl JournalStore for MemJournal {
         let fi = usize::from(file);
         let act = self.tick(Op::Reset(file));
         match act {
-            Act::Fail => return Err(()),
+            Act::Fail(_) => return Err(()),
             Act::Cut(CutMode::Before) | Act::Cut(CutMode::Tear(_)) => {
                 self.dead = true;
                 return Err(());
@@ -303,6 +356,13 @@ fn format_matches_spec() {
         u32::from_le_bytes(rec[l - 4..l].try_into().unwrap()),
         crc32(&crc_input)
     );
+    // Header plus the "hello" record, checked against Python zlib.crc32.
+    const ZLIB_VECTOR: [u8; 31] = [
+        0x4d, 0x4b, 0x4a, 0x01, 0xcc, 0xb3, 0x94, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x34, 0x90, 0xb7,
+        0xe1, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0xd5, 0x81, 0x68,
+        0x82,
+    ];
+    assert_eq!(store.files[0].as_slice(), &ZLIB_VECTOR[..]);
     let mut out = [0u8; 16];
     assert_eq!(j.read(&mut store, 0, &mut out).unwrap(), Some(ev.len()));
     assert_eq!(&out[..ev.len()], ev);
@@ -396,41 +456,94 @@ fn first_moves_by_whole_files() {
     assert_eq!(j.read(&mut store, 135, &mut out).unwrap(), Some(20));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// The old journal is recovered and the new append is not present.
+    Old,
+    /// A complete record landed before the cut: the old journal is
+    /// recovered and the new event is present though never acknowledged.
+    OldWithNew,
+    /// The journal is replaced with a new ID and no sequences.
+    New,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_cut_result(
     store: &mut MemJournal,
     old_id: u32,
     old_next: u32,
     acked: &[(u32, Vec<u8>)],
     new_seq: u32,
+    new_ev: &[u8],
     expected_new_id: u32,
+    outcome: Outcome,
 ) {
     store.power_on();
     let mut rng = Xs(SEED_REOPEN);
     let mut j = Journal::open(store, SIZE, &mut rng).unwrap();
     let mut out = vec![0u8; MAX_EVENT];
-    assert_eq!(
-        j.read(store, new_seq, &mut out).unwrap(),
-        None,
-        "unacknowledged sequence {new_seq} was readable"
-    );
-    if j.id() == old_id {
-        assert_eq!(j.first(), acked.first().map_or(0, |(s, _)| *s));
-        assert_eq!(j.next(), old_next);
-        for (seq, ev) in acked {
-            let n = j
-                .read(store, *seq, &mut out)
-                .unwrap()
-                .expect("acknowledged sequence missing");
-            assert_eq!(&out[..n], &ev[..], "sequence {seq} changed");
+    match outcome {
+        Outcome::Old => {
+            assert_eq!(j.id(), old_id);
+            assert_eq!(j.first(), acked.first().map_or(0, |(s, _)| *s));
+            assert_eq!(j.next(), old_next);
+            for (seq, ev) in acked {
+                let n = j
+                    .read(store, *seq, &mut out)
+                    .unwrap()
+                    .expect("acknowledged sequence missing");
+                assert_eq!(&out[..n], &ev[..], "sequence {seq} changed");
+            }
+            assert_eq!(j.read(store, new_seq, &mut out).unwrap(), None);
         }
-    } else {
-        assert_eq!(j.id(), expected_new_id);
-        assert_eq!(j.first(), 0);
-        assert_eq!(j.next(), 0);
-        for (seq, _) in acked {
-            assert_eq!(j.read(store, *seq, &mut out).unwrap(), None);
+        Outcome::OldWithNew => {
+            assert_eq!(j.id(), old_id);
+            assert_eq!(j.first(), acked.first().map_or(0, |(s, _)| *s));
+            assert_eq!(j.next(), old_next + 1);
+            for (seq, ev) in acked {
+                let n = j
+                    .read(store, *seq, &mut out)
+                    .unwrap()
+                    .expect("acknowledged sequence missing");
+                assert_eq!(&out[..n], &ev[..], "sequence {seq} changed");
+            }
+            let n = j
+                .read(store, new_seq, &mut out)
+                .unwrap()
+                .expect("complete unacknowledged record missing");
+            assert_eq!(&out[..n], new_ev);
+        }
+        Outcome::New => {
+            assert_new_journal(
+                &mut j,
+                store,
+                &mut out,
+                acked,
+                new_seq,
+                old_id,
+                expected_new_id,
+            );
         }
     }
+}
+
+fn assert_new_journal(
+    j: &mut Journal,
+    store: &mut MemJournal,
+    out: &mut [u8],
+    acked: &[(u32, Vec<u8>)],
+    new_seq: u32,
+    old_id: u32,
+    expected_new_id: u32,
+) {
+    assert_eq!(j.id(), expected_new_id);
+    assert_ne!(j.id(), old_id);
+    assert_eq!(j.first(), 0);
+    assert_eq!(j.next(), 0);
+    for (seq, _) in acked {
+        assert_eq!(j.read(store, *seq, out).unwrap(), None);
+    }
+    assert_eq!(j.read(store, new_seq, out).unwrap(), None);
 }
 
 #[test]
@@ -473,11 +586,44 @@ fn power_cut_during_append_and_rotation() {
             assert_eq!(jj.id(), old_id);
             s.arm_cut(1, CutMode::Tear(tear));
             assert!(jj.append(&mut s, &new_ev).is_err());
-            check_cut_result(&mut s, old_id, old_next, &acked, 5, expected_new_id);
+            let outcome = if tear == 0 {
+                Outcome::Old
+            } else {
+                Outcome::New
+            };
+            check_cut_result(
+                &mut s,
+                old_id,
+                old_next,
+                &acked,
+                5,
+                &new_ev,
+                expected_new_id,
+                outcome,
+            );
+            normal_points += 1;
+        }
+        {
+            let mut s = MemJournal::clone_files(&base_files);
+            let mut orng = Xs(SEED_SIZE);
+            let mut jj = Journal::open(&mut s, SIZE, &mut orng).unwrap();
+            s.arm_cut(1, CutMode::After);
+            assert!(jj.append(&mut s, &new_ev).is_err());
+            check_cut_result(
+                &mut s,
+                old_id,
+                old_next,
+                &acked,
+                5,
+                &new_ev,
+                expected_new_id,
+                Outcome::OldWithNew,
+            );
             normal_points += 1;
         }
         std::println!(
-            "cut: normal append call 1 (append) tears 0..{rec_len} ({normal_points} points)"
+            "cut: normal append call 1 (append) tears 0..{rec_len} ({} points), After (1 point)",
+            rec_len
         );
     }
 
@@ -513,55 +659,128 @@ fn power_cut_during_append_and_rotation() {
             ]
         );
 
-        // Call 1: reset older file.
+        // Call 1: reset older file. Before leaves the journal as it was;
+        // After deletes the header, so the next open starts a new journal.
         let mut reset_points = 0usize;
-        for mode in [CutMode::Before, CutMode::After] {
+        for (mode, outcome) in [
+            (CutMode::Before, Outcome::Old),
+            (CutMode::After, Outcome::New),
+        ] {
             let mut s = MemJournal::clone_files(&base_files);
             let mut orng = Xs(SEED_SIZE);
             let mut jj = Journal::open(&mut s, SIZE, &mut orng).unwrap();
             s.arm_cut(1, mode);
             assert!(jj.append(&mut s, &new_ev).is_err());
-            check_cut_result(&mut s, old_id, old_next, &acked, 34, expected_new_id);
+            check_cut_result(
+                &mut s,
+                old_id,
+                old_next,
+                &acked,
+                34,
+                &new_ev,
+                expected_new_id,
+                outcome,
+            );
             rotation_points += 1;
             reset_points += 1;
         }
         std::println!("cut: rotation call 1 (reset) modes Before, After ({reset_points} points)");
-        // Call 2: write the new header, torn at every byte.
-        let mut header_points = 0usize;
-        for tear in 0..=header_len {
+        // Call 2: write the new header. Partial tears leave it invalid; a
+        // complete header (After) leaves a valid header-only newer file,
+        // which recovery must keep under the old ID.
+        for tear in 0..header_len {
             let mut s = MemJournal::clone_files(&base_files);
             let mut orng = Xs(SEED_SIZE);
             let mut jj = Journal::open(&mut s, SIZE, &mut orng).unwrap();
             s.arm_cut(2, CutMode::Tear(tear));
             assert!(jj.append(&mut s, &new_ev).is_err());
-            check_cut_result(&mut s, old_id, old_next, &acked, 34, expected_new_id);
+            check_cut_result(
+                &mut s,
+                old_id,
+                old_next,
+                &acked,
+                34,
+                &new_ev,
+                expected_new_id,
+                Outcome::New,
+            );
             rotation_points += 1;
-            header_points += 1;
+        }
+        {
+            let mut s = MemJournal::clone_files(&base_files);
+            let mut orng = Xs(SEED_SIZE);
+            let mut jj = Journal::open(&mut s, SIZE, &mut orng).unwrap();
+            s.arm_cut(2, CutMode::After);
+            assert!(jj.append(&mut s, &new_ev).is_err());
+            check_cut_result(
+                &mut s,
+                old_id,
+                old_next,
+                &acked,
+                34,
+                &new_ev,
+                expected_new_id,
+                Outcome::Old,
+            );
+            rotation_points += 1;
         }
         std::println!(
-            "cut: rotation call 2 (header append) tears 0..={header_len} ({header_points} points)"
+            "cut: rotation call 2 (header append) tears 0..{header_len} ({} points), After (1 point)",
+            header_len
         );
-        // Call 3: append the record, torn at every prefix before the last
-        // byte. A complete record is durable and recovered as committed, so
-        // tear runs 0..rec_len (0 to rec_len - 1 bytes written).
-        let mut record_points = 0usize;
+        // Call 3: append the record. A zero-byte tear leaves the header-only
+        // newer file; a partial tear invalidates it; a complete record
+        // (After) is durable and recovered as committed although never
+        // acknowledged.
         for tear in 0..rec_len {
             let mut s = MemJournal::clone_files(&base_files);
             let mut orng = Xs(SEED_SIZE);
             let mut jj = Journal::open(&mut s, SIZE, &mut orng).unwrap();
             s.arm_cut(3, CutMode::Tear(tear));
             assert!(jj.append(&mut s, &new_ev).is_err());
-            check_cut_result(&mut s, old_id, old_next, &acked, 34, expected_new_id);
+            let outcome = if tear == 0 {
+                Outcome::Old
+            } else {
+                Outcome::New
+            };
+            check_cut_result(
+                &mut s,
+                old_id,
+                old_next,
+                &acked,
+                34,
+                &new_ev,
+                expected_new_id,
+                outcome,
+            );
             rotation_points += 1;
-            record_points += 1;
+        }
+        {
+            let mut s = MemJournal::clone_files(&base_files);
+            let mut orng = Xs(SEED_SIZE);
+            let mut jj = Journal::open(&mut s, SIZE, &mut orng).unwrap();
+            s.arm_cut(3, CutMode::After);
+            assert!(jj.append(&mut s, &new_ev).is_err());
+            check_cut_result(
+                &mut s,
+                old_id,
+                old_next,
+                &acked,
+                34,
+                &new_ev,
+                expected_new_id,
+                Outcome::OldWithNew,
+            );
+            rotation_points += 1;
         }
         std::println!(
-            "cut: rotation call 3 (record append) tears 0..{rec_len} ({record_points} points)"
+            "cut: rotation call 3 (record append) tears 0..{rec_len} ({} points), After (1 point)",
+            rec_len
         );
     }
     std::println!("cut points covered: {normal_points} normal append, {rotation_points} rotation");
-    assert_eq!(normal_points, rec_len);
-    assert_eq!(rotation_points, 2 + (header_len + 1) + rec_len);
+    assert_eq!(normal_points, rec_len + 1);
+    assert_eq!(rotation_points, 2 + (header_len + 1) + (rec_len + 1));
 }
 
 #[test]
@@ -802,6 +1021,267 @@ fn failed_append_leaves_journal_and_retries() {
             std::println!("failed rotation store call {call}: retried to sequence 34");
         }
     }
+}
+
+#[test]
+fn partial_failed_append_is_repaired_on_retry() {
+    let ev_len = 20usize;
+    let mut out = vec![0u8; 64];
+
+    // Partial write to the current file, which has records; the older file
+    // is empty, so the repair keeps every acknowledged event.
+    {
+        let mut store = MemJournal::new();
+        let mut j = open_fresh(&mut store, SEED_FAIL, SIZE);
+        let id = j.id();
+        let mut acked = Vec::new();
+        for i in 0..4u32 {
+            let ev = event_bytes(i, ev_len);
+            assert_eq!(j.append(&mut store, &ev).unwrap(), i);
+            acked.push((i, ev));
+        }
+        let new_ev = event_bytes(4, ev_len);
+        store.arm_partial_fail(1, 12);
+        assert!(j.append(&mut store, &new_ev).is_err());
+        assert!(j.fault());
+        assert_eq!(j.id(), id);
+        assert_eq!(j.next(), 4);
+        for (seq, ev) in &acked {
+            let n = j.read(&mut store, *seq, &mut out).unwrap().unwrap();
+            assert_eq!(&out[..n], &ev[..]);
+        }
+        assert_eq!(j.read(&mut store, 4, &mut out).unwrap(), None);
+        assert_eq!(j.append(&mut store, &new_ev).unwrap(), 4);
+        assert!(!j.fault());
+        assert_eq!(j.first(), 0);
+        assert_eq!(j.next(), 5);
+        let mut all = acked.clone();
+        all.push((4, new_ev.clone()));
+        for (seq, ev) in &all {
+            let n = j.read(&mut store, *seq, &mut out).unwrap().unwrap();
+            assert_eq!(&out[..n], &ev[..]);
+        }
+        let mut r = Xs(SEED_REOPEN);
+        let mut j2 = Journal::open(&mut store, SIZE, &mut r).unwrap();
+        assert_eq!(j2.id(), id);
+        assert_eq!(j2.first(), 0);
+        assert_eq!(j2.next(), 5);
+        for (seq, ev) in &all {
+            let n = j2.read(&mut store, *seq, &mut out).unwrap().unwrap();
+            assert_eq!(&out[..n], &ev[..]);
+        }
+        std::println!("partial failed append repaired: current file records copied to older file");
+    }
+
+    // Partial write to the rotation header (call 2) and rotation record
+    // (call 3), each retried to success.
+    for (arm_call, label) in [(2u64, "rotation header"), (3u64, "rotation record")] {
+        let mut store = MemJournal::new();
+        let mut j = open_fresh(&mut store, SEED_ROTATE, SIZE);
+        let id = j.id();
+        let mut acked = Vec::new();
+        for i in 0..34u32 {
+            let ev = event_bytes(i, ev_len);
+            assert_eq!(j.append(&mut store, &ev).unwrap(), i);
+            acked.push((i, ev));
+        }
+        let new_ev = event_bytes(34, ev_len);
+        store.arm_partial_fail(arm_call, 10);
+        assert!(j.append(&mut store, &new_ev).is_err());
+        assert!(j.fault());
+        assert_eq!(j.first(), 0);
+        assert_eq!(j.next(), 34);
+        for (seq, ev) in &acked {
+            let n = j.read(&mut store, *seq, &mut out).unwrap().unwrap();
+            assert_eq!(&out[..n], &ev[..]);
+        }
+        assert_eq!(j.read(&mut store, 34, &mut out).unwrap(), None);
+        assert_eq!(j.append(&mut store, &new_ev).unwrap(), 34);
+        assert!(!j.fault());
+        assert_eq!(j.first(), 0);
+        assert_eq!(j.next(), 35);
+        for (seq, ev) in &acked {
+            let n = j.read(&mut store, *seq, &mut out).unwrap().unwrap();
+            assert_eq!(&out[..n], &ev[..]);
+        }
+        let n = j.read(&mut store, 34, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..n], &new_ev[..]);
+        let mut r = Xs(SEED_REOPEN);
+        let mut j2 = Journal::open(&mut store, SIZE, &mut r).unwrap();
+        assert_eq!(j2.id(), id);
+        assert_eq!(j2.first(), 0);
+        assert_eq!(j2.next(), 35);
+        let n = j2.read(&mut store, 34, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..n], &new_ev[..]);
+        std::println!("partial failed append repaired: {label}");
+    }
+
+    // The older file already holds records: repairing a partial write on
+    // the current file rotates, keeping the current file's records and
+    // dropping the older whole file.
+    {
+        let mut store = MemJournal::new();
+        let mut j = open_fresh(&mut store, SEED_LARGE, SIZE);
+        let id = j.id();
+        let mut events = Vec::new();
+        for i in 0..35u32 {
+            let ev = event_bytes(i, ev_len);
+            assert_eq!(j.append(&mut store, &ev).unwrap(), i);
+            events.push(ev);
+        }
+        let new_ev = event_bytes(35, ev_len);
+        store.arm_partial_fail(1, 8);
+        assert!(j.append(&mut store, &new_ev).is_err());
+        assert!(j.fault());
+        assert_eq!(j.next(), 35);
+        assert_eq!(j.append(&mut store, &new_ev).unwrap(), 35);
+        assert!(!j.fault());
+        assert_eq!(j.first(), 34);
+        assert_eq!(j.next(), 36);
+        let n = j.read(&mut store, 34, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..n], &events[34][..]);
+        let n = j.read(&mut store, 35, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..n], &new_ev[..]);
+        assert_eq!(j.read(&mut store, 0, &mut out).unwrap(), None);
+        let mut r = Xs(SEED_REOPEN);
+        let mut j2 = Journal::open(&mut store, SIZE, &mut r).unwrap();
+        assert_eq!(j2.id(), id);
+        assert_eq!(j2.first(), 34);
+        assert_eq!(j2.next(), 36);
+        let n = j2.read(&mut store, 34, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..n], &events[34][..]);
+        let n = j2.read(&mut store, 35, &mut out).unwrap().unwrap();
+        assert_eq!(&out[..n], &new_ev[..]);
+        assert_eq!(j2.read(&mut store, 0, &mut out).unwrap(), None);
+        std::println!("partial failed append repaired: older file rotated, current records kept");
+    }
+}
+
+#[test]
+fn power_cut_during_open_new_journal() {
+    // Start from a damaged old journal so the new ID and old sequences are
+    // both checked.
+    let mut base_store = MemJournal::new();
+    let mut rng = Xs(SEED_JOURNAL);
+    let mut bj = Journal::open(&mut base_store, SIZE, &mut rng).unwrap();
+    let old_id = bj.id();
+    for i in 0..2u32 {
+        let ev = event_bytes(i, 20);
+        assert_eq!(bj.append(&mut base_store, &ev).unwrap(), i);
+    }
+    let mut base_files = base_store.files.clone();
+    let last = base_files[0].len() - 1;
+    base_files[0][last] ^= 1;
+
+    let mut trace = MemJournal::clone_files(&base_files);
+    trace.trace_reset();
+    let mut trng = Xs(SEED_REOPEN);
+    let tj = Journal::open(&mut trace, SIZE, &mut trng).unwrap();
+    assert_ne!(tj.id(), old_id);
+    let mut creation = Vec::new();
+    for (i, op) in trace.ops.iter().enumerate() {
+        if matches!(op, Op::Reset(_) | Op::Append(_, _)) {
+            creation.push(((i + 1) as u64, op.clone()));
+        }
+    }
+    assert_eq!(creation.len(), 4);
+    let header_len = HEADER_LEN as usize;
+    let mut points = 0usize;
+
+    for (call, op) in &creation {
+        match op {
+            Op::Reset(file) => {
+                for mode in [CutMode::Before, CutMode::After] {
+                    let mut s = MemJournal::clone_files(&base_files);
+                    s.arm_cut(*call, mode);
+                    let mut r0 = Xs(SEED_REOPEN);
+                    assert!(Journal::open(&mut s, SIZE, &mut r0).is_err());
+                    s.power_on();
+                    let mut r1 = Xs(SEED_SIZE);
+                    let mut j = Journal::open(&mut s, SIZE, &mut r1).unwrap();
+                    assert_ne!(j.id(), old_id);
+                    assert_ne!(j.id(), 0);
+                    assert_eq!(j.first(), 0);
+                    assert_eq!(j.next(), 0);
+                    let mut out = [0u8; 32];
+                    assert_eq!(j.read(&mut s, 0, &mut out).unwrap(), None);
+                    let ev = vec![0x3Cu8; 12];
+                    assert_eq!(j.append(&mut s, &ev).unwrap(), 0);
+                    assert_eq!(j.read(&mut s, 0, &mut out).unwrap(), Some(12));
+                    points += 1;
+                }
+                std::println!(
+                    "cut: open new journal call {call} (reset file {file}) modes Before, After (2 points)"
+                );
+            }
+            Op::Append(file, len) => {
+                assert_eq!(*len, header_len);
+                for tear in 0..header_len {
+                    let mut s = MemJournal::clone_files(&base_files);
+                    s.arm_cut(*call, CutMode::Tear(tear));
+                    let mut r0 = Xs(SEED_REOPEN);
+                    assert!(Journal::open(&mut s, SIZE, &mut r0).is_err());
+                    s.power_on();
+                    let mut r1 = Xs(SEED_SIZE);
+                    let mut j = Journal::open(&mut s, SIZE, &mut r1).unwrap();
+                    assert_ne!(j.id(), old_id);
+                    assert_ne!(j.id(), 0);
+                    assert_eq!(j.first(), 0);
+                    assert_eq!(j.next(), 0);
+                    let mut out = [0u8; 32];
+                    assert_eq!(j.read(&mut s, 0, &mut out).unwrap(), None);
+                    points += 1;
+                }
+                {
+                    let mut s = MemJournal::clone_files(&base_files);
+                    s.arm_cut(*call, CutMode::After);
+                    let mut r0 = Xs(SEED_REOPEN);
+                    assert!(Journal::open(&mut s, SIZE, &mut r0).is_err());
+                    s.power_on();
+                    let mut r1 = Xs(SEED_SIZE);
+                    let mut j = Journal::open(&mut s, SIZE, &mut r1).unwrap();
+                    assert_ne!(j.id(), old_id);
+                    assert_ne!(j.id(), 0);
+                    assert_eq!(j.first(), 0);
+                    assert_eq!(j.next(), 0);
+                    let mut out = [0u8; 32];
+                    assert_eq!(j.read(&mut s, 0, &mut out).unwrap(), None);
+                    points += 1;
+                }
+                std::println!(
+                    "cut: open new journal call {call} (header append file {file}) tears 0..{header_len} ({header_len} points), After (1 point)"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    std::println!("open new journal cut points covered: {points}");
+    assert_eq!(points, 2 * 2 + 2 * (header_len + 1));
+}
+
+#[test]
+fn new_journal_id_skips_zero_and_old() {
+    let mut empty = MemJournal::new();
+    let mut rng = FixedRng::new(vec![0, 0x1234_5678]);
+    let j = Journal::open(&mut empty, SIZE, &mut rng).unwrap();
+    assert_eq!(j.id(), 0x1234_5678);
+
+    let mut store = MemJournal::new();
+    let mut r = Xs(SEED_JOURNAL);
+    let mut j = Journal::open(&mut store, SIZE, &mut r).unwrap();
+    let old_id = j.id();
+    let ev = event_bytes(0, 20);
+    assert_eq!(j.append(&mut store, &ev).unwrap(), 0);
+    let last = store.files[0].len() - 1;
+    store.files[0][last] ^= 1;
+    let mut rng = FixedRng::new(vec![old_id, 0, 0xCAFE_BABE]);
+    let mut j2 = Journal::open(&mut store, SIZE, &mut rng).unwrap();
+    assert_eq!(j2.id(), 0xCAFE_BABE);
+    assert_ne!(j2.id(), old_id);
+    assert_eq!(j2.first(), 0);
+    assert_eq!(j2.next(), 0);
+    let mut out = [0u8; 32];
+    assert_eq!(j2.read(&mut store, 0, &mut out).unwrap(), None);
 }
 
 #[test]
