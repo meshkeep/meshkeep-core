@@ -7,7 +7,7 @@
 //! kept. Each `(prefix, epoch)` pair is a stream that starts at sequence 0,
 //! and gaps are tracked per stream within 32 of the highest sequence seen.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use rand_core::RngCore;
@@ -145,11 +145,26 @@ pub enum Seen {
 #[derive(Clone, Default, Debug)]
 pub struct MessageIndex {
     slots: BTreeMap<([u8; 4], u16, u32), Vec<[u8; 8]>>,
+    /// Long messages already decoded and reported, so a late repair piece
+    /// never reports one twice after the small shown list has moved on.
+    long_done: BTreeSet<([u8; 4], u16, u32, [u8; 8])>,
 }
 
 impl MessageIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Marks a long message as decoded and reported.
+    pub fn mark_long_done(&mut self, id: &MessageId) {
+        self.long_done
+            .insert((id.sender_prefix, id.sender_epoch, id.sequence, id.digest));
+    }
+
+    /// True if this long message was already decoded and reported.
+    pub fn long_done(&self, id: &MessageId) -> bool {
+        self.long_done
+            .contains(&(id.sender_prefix, id.sender_epoch, id.sequence, id.digest))
     }
 
     /// Records a message. A digest that conflicts with one held is kept as

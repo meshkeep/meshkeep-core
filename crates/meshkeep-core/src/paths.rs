@@ -77,6 +77,14 @@ impl PathBook {
         Self::default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_counts(&self) -> (usize, usize) {
+        (
+            self.depots.len(),
+            self.depots.iter().map(|d| d.entries.len()).sum(),
+        )
+    }
+
     fn tick(&mut self) -> u64 {
         self.counter = self.counter.wrapping_add(1);
         self.counter

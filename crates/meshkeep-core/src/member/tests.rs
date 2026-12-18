@@ -6,10 +6,14 @@ extern crate std;
 use super::*;
 use alloc::vec;
 
+#[cfg(feature = "raptorq")]
+use crate::fec::coded;
+use crate::identity::content_hash;
 use crate::keys::ChannelSecret;
-use crate::link::{self, Announce, LinkHeader, LinkKind};
+use crate::link::{self, Announce, LinkHeader, LinkKind, List, Op, Request};
 use crate::raw::{PT_RAW_CUSTOM, Route};
 use crate::record::RecordHeader;
+use crate::types::Prefix;
 
 const D1: DepotId = DepotId([0xd1, 1, 1, 1]);
 const D2: DepotId = DepotId([0xd2, 2, 2, 2]);
@@ -925,6 +929,291 @@ fn nothing_is_handed_to_the_radio_within_the_turnaround_of_a_packet_heard() {
     h.advance(1);
     h.drain_ok();
     assert_eq!(h.floods().len(), 1);
+}
+
+// ---- member limits and the radio profile (S03) ----
+
+mod session_harness {
+    #![allow(dead_code)]
+    use super::*;
+    include!("../../tests/support/session_harness.rs");
+}
+use session_harness::*;
+
+#[test]
+fn member_limits_defaults_and_radio_profile() {
+    let d = MemberLimits::default();
+    assert_eq!(d.view_slots, crate::view::MAX_SLOTS);
+    assert_eq!(d.heard, MAX_HEARD);
+    assert_eq!(d.known, crate::sync::MAX_KNOWN);
+    assert_eq!(d.attempts, crate::sync::MAX_ATTEMPTS);
+    assert_eq!(d.lacking, crate::sync::MAX_LACKING);
+    assert_eq!(d.long, MAX_LONG);
+    let r = MemberLimits::radio();
+    assert_eq!(
+        (
+            r.view_slots,
+            r.heard,
+            r.known,
+            r.attempts,
+            r.lacking,
+            r.long
+        ),
+        (0, 256, 256, 256, 64, 2)
+    );
+}
+
+#[test]
+fn radio_view_zero_keeps_no_items_but_messages_gaps_and_outbox_state() {
+    let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&[D1]));
+    cfg.limits = MemberLimits::radio();
+    let mut h = H::fresh_with(cfg, 0x5030_0000_0000_0001);
+    h.start();
+    h.drain_ok();
+    let id = h.send("mine");
+    h.drain_ok();
+    h.rx(&text_from(OTHER, 0, "first"));
+    h.drain_ok();
+    h.rx(&text_from(OTHER, 2, "third"));
+    h.drain_ok();
+    h.rx(&text_from(OTHER, 0, "first"));
+    h.drain_ok();
+    let messages: Vec<String> = h
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            MemberEvent::Message { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        vec![String::from("first"), String::from("third")],
+        "each message once, not the repeat"
+    );
+    assert!(h.has(&MemberEvent::Gap {
+        stream: (OTHER, 0x0102),
+        sequence: 1,
+    }));
+    assert!(h.m.view().items().is_empty());
+    assert_eq!(h.m.outbox_state(&id), Some(OutboxState::Queued));
+}
+
+#[test]
+fn radio_session_matches_defaults_and_never_fetches_a_held_window_packet() {
+    let radio = Session::new(MemberLimits::radio(), SESSION_SEED).run();
+    let default = Session::new(MemberLimits::default(), SESSION_SEED).run();
+    let expected: Vec<String> = (0..500).map(|i| std::format!("msg {i}")).collect();
+    assert_eq!(radio.message_texts, expected, "each Message once");
+    assert_eq!(default.message_texts, expected);
+    assert_eq!(radio.own_states, default.own_states, "same outbox states");
+    assert!(
+        radio
+            .own_states
+            .iter()
+            .any(|s| matches!(s, Some(OutboxState::Sent)))
+    );
+    assert!(radio.discarded_state && default.discarded_state);
+    assert!(radio.view_items == 0, "no view items with view_slots 0");
+    assert!(default.view_items > 0);
+    for p in &radio.held_window {
+        assert!(
+            !radio.gets.contains(p),
+            "radio fetched held catch-up packet {p:?}"
+        );
+        assert!(!default.gets.contains(p));
+    }
+}
+
+#[test]
+fn radio_dedupes_resends_by_message_identity() {
+    let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&[D1]));
+    cfg.limits = MemberLimits::radio();
+    let mut h = H::fresh_with(cfg, 0x5030_0000_0000_0002);
+    h.start();
+    h.drain_ok();
+    let hdr = RecordHeader {
+        version: 1,
+        kind: 1,
+        attempt: 0,
+        sender_prefix: OTHER,
+        sender_epoch: 0x0102,
+        sequence: 4,
+        timestamp: WALL0,
+    };
+    let content = Content::Text(heapless::String::try_from("resend").unwrap());
+    let rec = record::build(&keys(), &hdr, &content).unwrap();
+    for attempt in 0..3u8 {
+        let (payload, _) = crate::message::attempt(&keys(), &rec, attempt).unwrap();
+        let raw = RawPacket {
+            route: Route::Flood,
+            payload_type: PT_GRP_DATA,
+            path: Path::from_wire(0x41, &[0x12, 0x34]).unwrap(),
+            payload,
+        };
+        h.rx(&raw);
+        h.drain_ok();
+    }
+    let messages = h
+        .events
+        .iter()
+        .filter(|e| matches!(e, MemberEvent::Message { text, .. } if text == "resend"))
+        .count();
+    assert_eq!(messages, 1, "three attempts are one message");
+    let heard = h
+        .events
+        .iter()
+        .filter(|e| matches!(e, MemberEvent::Heard { .. }))
+        .count();
+    assert_eq!(heard, 3, "three packet hashes were heard");
+    assert_eq!(h.m.heard.len(), 3);
+    assert_eq!(h.m.recent.len(), 1);
+}
+
+#[test]
+fn heard_limit_zero_does_not_repeat_events() {
+    let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&[D1]));
+    cfg.limits = MemberLimits::radio();
+    cfg.limits.heard = 0;
+    let mut h = H::fresh_with(cfg, 0x5030_0000_0000_0003);
+    h.start();
+    h.drain_ok();
+    let pkt = text_from(OTHER, 0, "once");
+    h.rx(&pkt);
+    h.drain_ok();
+    h.rx(&pkt);
+    h.drain_ok();
+    let heard = h
+        .events
+        .iter()
+        .filter(|e| matches!(e, MemberEvent::Heard { .. }))
+        .count();
+    let messages = h
+        .events
+        .iter()
+        .filter(|e| matches!(e, MemberEvent::Message { .. }))
+        .count();
+    assert_eq!((heard, messages), (1, 1));
+    assert_eq!(h.m.heard.len(), 1);
+    assert_eq!(h.m.recent.len(), 1);
+}
+
+#[cfg(feature = "raptorq")]
+fn long_packets(prefix: [u8; 4], seq: u32, text: &str) -> Vec<RawPacket> {
+    let hdr = RecordHeader {
+        version: 1,
+        kind: 2,
+        attempt: 0,
+        sender_prefix: prefix,
+        sender_epoch: 0x4400,
+        sequence: seq,
+        timestamp: WALL0,
+    };
+    coded::encode_long(&keys(), &hdr, text)
+        .unwrap()
+        .into_iter()
+        .map(|rec| RawPacket {
+            route: Route::Flood,
+            payload_type: PT_GRP_DATA,
+            path: Path::from_wire(0x41, &[0x12, 0x34]).unwrap(),
+            payload: channel::seal(&keys(), &rec).unwrap(),
+        })
+        .collect()
+}
+
+#[cfg(feature = "raptorq")]
+#[test]
+fn radio_long_limits_are_pinned_and_a_decoded_long_message_is_not_reported_twice() {
+    let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&[D1]));
+    cfg.limits = MemberLimits::radio();
+    let mut h = H::fresh_with(cfg, 0x5030_0000_0000_0004);
+    h.start();
+    h.drain_ok();
+
+    // Three complete long messages: shown keeps the newest long limit (2).
+    let mut complete = Vec::new();
+    for m in 0..3u8 {
+        let mut text = std::format!("long complete {m} ");
+        while text.len() < 190 {
+            text.push(char::from(b'a' + (text.len() % 26) as u8));
+        }
+        let packets = long_packets([0x70, m, 0x11, 0x22], 0, &text);
+        for p in &packets {
+            h.rx(p);
+            h.drain_ok();
+        }
+        assert_eq!(
+            h.events
+                .iter()
+                .filter(|e| matches!(e, MemberEvent::Message { text: t, .. } if *t == text))
+                .count(),
+            1
+        );
+        complete.push((text, packets));
+    }
+    assert_eq!(h.m.shown.len(), 2, "shown stays at the long limit");
+
+    // Three incomplete long messages: assemblies keep the newest 2.
+    for m in 0..3u8 {
+        let mut text = std::format!("long partial {m} ");
+        while text.len() < 190 {
+            text.push(char::from(b'a' + (text.len() % 26) as u8));
+        }
+        let packets = long_packets([0x71, m, 0x11, 0x22], 0, &text);
+        h.rx(&packets[0]);
+        h.drain_ok();
+    }
+    assert_eq!(h.m.long.len(), 2, "long stays at the long limit");
+    assert_eq!(h.m.shown.len(), 2);
+
+    // A late replay of the first complete message, after the third evicted
+    // it from the 2-slot shown list, must not report it again.
+    let (text, packets) = &complete[0];
+    for p in packets {
+        h.rx(p);
+        h.drain_ok();
+    }
+    assert_eq!(
+        h.events
+            .iter()
+            .filter(|e| matches!(e, MemberEvent::Message { text: t, .. } if t == text))
+            .count(),
+        1,
+        "a decoded long message is reported once"
+    );
+    assert_eq!(h.m.shown.len(), 2);
+}
+
+#[test]
+fn radio_worst_case_session_pins_every_table() {
+    let inputs = WorstInputs::build();
+    let mut s = WorstSession::new(MemberLimits::radio(), SESSION_SEED);
+    s.run(&inputs);
+    assert!(!s.fetched_held_window);
+    let m = &s.m;
+    assert!(m.view().items().is_empty());
+    assert_eq!(m.heard.len(), 256);
+    assert!(m.index.is_none());
+    assert_eq!(m.recent.len(), 256);
+    assert_eq!(m.gaps.len(), 256);
+    assert_eq!(m.syncs.len(), 4);
+    for sync in &m.syncs {
+        assert_eq!(sync.test_counts(), (256, 256, 64));
+        let lim = sync.test_limits();
+        assert_eq!((lim.known, lim.attempts, lim.lacking), (256, 256, 64));
+    }
+    #[cfg(feature = "raptorq")]
+    {
+        assert_eq!(m.long.len(), 2);
+        assert_eq!(m.shown.len(), 2);
+        assert_eq!(s.message_events, 302);
+    }
+    #[cfg(not(feature = "raptorq"))]
+    assert_eq!(s.message_events, 300);
+    assert_eq!(m.status().outbox_messages, 32);
+    let (depots, paths) = m.paths.test_counts();
+    assert_eq!(depots, 4);
+    assert_eq!(paths, 32);
 }
 
 #[test]

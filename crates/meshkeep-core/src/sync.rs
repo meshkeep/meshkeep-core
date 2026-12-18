@@ -46,12 +46,12 @@
 //! `RETRY` timer, along the last path dropped as stale if no other is known,
 //! so being behind never waits for the depot's next announcement.
 //!
-//! **Bounds.** At most [`MAX_EPOCHS`] confirmed epochs, [`MAX_KNOWN`] held
-//! packets and [`MAX_ATTEMPTS`] attempt prefixes (oldest forgotten first),
-//! [`MAX_LACKING`] lacking prefixes (a list
-//! page is asked for only when a whole page fits), one request in flight, and
-//! with `feature = "raptorq"` one push batch at a time and a small cache of
-//! recent payloads to pre-fill its source symbols.
+//! **Bounds.** At most [`MAX_EPOCHS`] confirmed epochs, and the limits in
+//! [`SyncLimits`] (defaults [`MAX_KNOWN`] held packets, [`MAX_ATTEMPTS`]
+//! attempt prefixes and [`MAX_LACKING`] lacking prefixes; oldest forgotten
+//! first). A list page is asked for only when a whole page fits. One request
+//! is in flight, and with `feature = "raptorq"` one push batch at a time and a
+//! small cache of recent payloads to pre-fill its source symbols.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -91,6 +91,30 @@ pub const MAX_ATTEMPTS: usize = 1024;
 pub const MAX_LACKING: usize = 128;
 /// More than this many lacking: ask for an area push instead of gets.
 pub const PUSH_ABOVE: usize = 8;
+
+/// Per-sync memory limits. [`Default`] gives today's constants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SyncLimits {
+    /// Held packet prefixes remembered, FIFO in this member's hearing order.
+    /// A held packet in a depot's newest `CATCHUP_LORA` stays known for at
+    /// least `known - 2 * CATCHUP_LORA` further prefixes; see
+    /// [`MemberSync::with_limits`].
+    pub known: usize,
+    /// Attempt prefix slots remembered.
+    pub attempts: usize,
+    /// Most prefixes lacking at once.
+    pub lacking: usize,
+}
+
+impl Default for SyncLimits {
+    fn default() -> Self {
+        Self {
+            known: MAX_KNOWN,
+            attempts: MAX_ATTEMPTS,
+            lacking: MAX_LACKING,
+        }
+    }
+}
 /// Gets of one prefix answered without it before it is given up.
 const MAX_GET_TRIES: u8 = 3;
 /// Rounds of an area push before falling back to gets.
@@ -409,6 +433,7 @@ pub struct MemberSync {
     link: LinkKeys,
     depot: DepotId,
     timers: SyncTimers,
+    limits: SyncLimits,
     phase: Phase,
     epochs: heapless::Vec<StoreEpoch, MAX_EPOCHS>,
     seen: Option<u32>,
@@ -523,12 +548,38 @@ fn between(rng: &mut impl RngCore, lo: Millis, hi: Millis) -> Millis {
 
 impl MemberSync {
     pub fn new(keys: MemberKeys, depot: DepotId, timers: SyncTimers) -> Self {
+        Self::with_limits(keys, depot, timers, SyncLimits::default())
+    }
+
+    /// A sync with explicit memory limits.
+    ///
+    /// The `known` capacity is never smaller than two entries per packet in
+    /// the newest `CATCHUP_LORA` (`2 * timers.catchup_lora`), so one full
+    /// catch-up window always fits without evicting itself: a held packet can
+    /// take two entries (its content hash and its attempt 0 prefix). `known`
+    /// is FIFO in this member's hearing order, not depot index order, so a
+    /// held packet stays known while fewer than
+    /// `known - 2 * CATCHUP_LORA` further prefixes have been noted since. With
+    /// the radio profile (known 256, CATCHUP_LORA 64) that is 128 further
+    /// prefixes. Packets a depot never stored still count as noted prefixes
+    /// and can push the window out after that, after which sync may fetch a
+    /// held packet again.
+    pub fn with_limits(
+        keys: MemberKeys,
+        depot: DepotId,
+        timers: SyncTimers,
+        limits: SyncLimits,
+    ) -> Self {
         let link = keys.link(depot);
+        let mut limits = limits;
+        let catchup_entries = (timers.catchup_lora as usize).saturating_mul(2);
+        limits.known = limits.known.max(catchup_entries);
         Self {
             keys,
             link,
             depot,
             timers,
+            limits,
             phase: Phase::Unknown,
             epochs: heapless::Vec::new(),
             seen: None,
@@ -576,6 +627,17 @@ impl MemberSync {
         timers: SyncTimers,
         value: &[u8],
     ) -> Result<Self, Error> {
+        Self::restore_with_limits(keys, depot, timers, SyncLimits::default(), value)
+    }
+
+    /// [`MemberSync::restore`] with explicit memory limits.
+    pub fn restore_with_limits(
+        keys: MemberKeys,
+        depot: DepotId,
+        timers: SyncTimers,
+        limits: SyncLimits,
+        value: &[u8],
+    ) -> Result<Self, Error> {
         let (&version, rest) = value.split_first().ok_or(Error::Truncated)?;
         if version > RECORD_VERSION {
             return Err(Error::UnknownVersion);
@@ -602,7 +664,7 @@ impl MemberSync {
         if rest.len() != fixed + 2 * n {
             return Err(Error::BadLength);
         }
-        let mut s = Self::new(keys, depot, timers);
+        let mut s = Self::with_limits(keys, depot, timers, limits);
         let mut at = 5;
         for _ in 0..n {
             let e = StoreEpoch(u16::from_le_bytes([rest[at], rest[at + 1]]));
@@ -714,6 +776,16 @@ impl MemberSync {
 
     pub fn lacking(&self) -> impl Iterator<Item = Prefix> + '_ {
         self.lacking.iter().map(|l| l.prefix)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_counts(&self) -> (usize, usize, usize) {
+        (self.known.len(), self.attempts.len(), self.lacking.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_limits(&self) -> SyncLimits {
+        self.limits
     }
 
     /// What was last heard from the depot.
@@ -1409,8 +1481,9 @@ impl MemberSync {
     }
 
     fn note_held(&mut self, prefixes: &[Prefix]) {
+        let cap = self.limits.known;
         for p in prefixes {
-            remember(&mut self.known, *p, MAX_KNOWN);
+            remember(&mut self.known, *p, cap);
         }
         self.lacking.retain(|l| !prefixes.contains(&l.prefix));
     }
@@ -1449,7 +1522,7 @@ impl MemberSync {
             // Older than the newest `CATCHUP_LORA`: skipped on purpose.
             return true;
         }
-        if self.lacking.len() >= MAX_LACKING {
+        if self.lacking.len() >= self.limits.lacking {
             return false;
         }
         // Prefixes learned together share one backoff, so one get asks for
@@ -1487,9 +1560,10 @@ impl MemberSync {
     /// A verified payload is held: note it and every attempt of it.
     fn hold_payload(&mut self, payload: &[u8], own: Prefix, attempts: &[Prefix; 16]) {
         self.note_held(&[own, attempts[0]]);
+        let cap = self.limits.attempts;
         for a in &attempts[1..] {
             if *a != own {
-                remember(&mut self.attempts, *a, MAX_ATTEMPTS);
+                remember(&mut self.attempts, *a, cap);
             }
         }
         self.lacking.retain(|l| !attempts.contains(&l.prefix));
@@ -1957,7 +2031,7 @@ impl MemberSync {
                 self.list_pos = self.cursor;
             }
         }
-        if more && self.lacking.len() + usize::from(MAX_LIST_ENTRIES) <= MAX_LACKING {
+        if more && self.lacking.len() + usize::from(MAX_LIST_ENTRIES) <= self.limits.lacking {
             self.phase = Phase::Listing;
             self.list_page(now, paths, rng, out);
             return;
