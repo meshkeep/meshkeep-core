@@ -687,6 +687,692 @@
         "length": 54,
         "record": "4d4b534b01303132333435363738393a3b1f55802c32dcd470acaa9eeacd727fcc9cbe3b43dd1a9c422bd9a06d318e96d1d7385e504e"
       }
+    },
+    {
+      "id": "api-command-send",
+      "title": "Command send",
+      "note": "Format 2 command `send` (kind 1): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "command",
+        "name": "send",
+        "command_kind": 1,
+        "format": 130,
+        "channel": "be",
+        "reference": "2122232425262728292a2b2c",
+        "text": "Checkpoint 4 clear"
+      },
+      "outputs": {
+        "bytes": "8201be2122232425262728292a2b2c436865636b706f696e74203420636c656172",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-command-discard",
+      "title": "Command discard",
+      "note": "Format 2 command `discard` (kind 2): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "command",
+        "name": "discard",
+        "command_kind": 2,
+        "format": 130,
+        "channel": "be",
+        "id": "a1a2a3a43412050000001011121314151617"
+      },
+      "outputs": {
+        "bytes": "8202bea1a2a3a43412050000001011121314151617",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-command-try-again",
+      "title": "Command try-again",
+      "note": "Format 2 command `try-again` (kind 3): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "command",
+        "name": "try-again",
+        "command_kind": 3,
+        "format": 130,
+        "channel": "be",
+        "id": "a1a2a3a43412050000001011121314151617"
+      },
+      "outputs": {
+        "bytes": "8203bea1a2a3a43412050000001011121314151617",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-command-fetch-history",
+      "title": "Command fetch-history",
+      "note": "Format 2 command `fetch-history` (kind 4): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "command",
+        "name": "fetch-history",
+        "command_kind": 4,
+        "format": 130,
+        "channel": "be",
+        "depot": "01020304"
+      },
+      "outputs": {
+        "bytes": "8204be01020304",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-command-transmitted",
+      "title": "Command transmitted",
+      "note": "Format 2 command `transmitted` (kind 5): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "command",
+        "name": "transmitted",
+        "command_kind": 5,
+        "format": 130,
+        "handle": 16909060
+      },
+      "outputs": {
+        "bytes": "820504030201",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-command-report-state",
+      "title": "Command report-state",
+      "note": "Format 2 command `report-state` (kind 6): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "command",
+        "name": "report-state",
+        "command_kind": 6,
+        "format": 130,
+        "all": false,
+        "channel": "be"
+      },
+      "outputs": {
+        "bytes": "820600be",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-queued",
+      "title": "Event queued",
+      "note": "Format 2 event `queued` (kind 1): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "queued",
+        "event_kind": 1,
+        "format": 130,
+        "channel": "be",
+        "id": "a1a2a3a43412050000001011121314151617",
+        "reference": "2122232425262728292a2b2c",
+        "sender_ts": 1800000000,
+        "text": "Checkpoint 4 clear"
+      },
+      "outputs": {
+        "bytes": "8201bea1a2a3a434120500000010111213141516172122232425262728292a2b2c00d2496b436865636b706f696e74203420636c656172",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-state",
+      "title": "Event state",
+      "note": "Format 2 event `state` (kind 2): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "state",
+        "event_kind": 2,
+        "format": 130,
+        "channel": "be",
+        "id": "a1a2a3a43412050000001011121314151617",
+        "state": 5,
+        "arg": 2
+      },
+      "outputs": {
+        "bytes": "8202bea1a2a3a434120500000010111213141516170502",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-refused",
+      "title": "Event refused",
+      "note": "Format 2 event `refused` (kind 3): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "refused",
+        "event_kind": 3,
+        "format": 130,
+        "channel": "be",
+        "reference": "2122232425262728292a2b2c",
+        "reason": 0
+      },
+      "outputs": {
+        "bytes": "8203be2122232425262728292a2b2c00",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-depot-not-storing",
+      "title": "Event depot-not-storing",
+      "note": "Format 2 event `depot-not-storing` (kind 4): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "depot-not-storing",
+        "event_kind": 4,
+        "format": 130,
+        "channel": "be",
+        "depot": "01020304"
+      },
+      "outputs": {
+        "bytes": "8204be01020304",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-heard",
+      "title": "Event heard",
+      "note": "Format 2 event `heard` (kind 5): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "heard",
+        "event_kind": 5,
+        "format": 130,
+        "channel": "be",
+        "received": 1800000000,
+        "payload": "deadbeef"
+      },
+      "outputs": {
+        "bytes": "8205be00d2496bdeadbeef",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-message",
+      "title": "Event message",
+      "note": "Format 2 event `message` (kind 6): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "message",
+        "event_kind": 6,
+        "format": 130,
+        "channel": "be",
+        "id": "a1a2a3a43412050000001011121314151617",
+        "sender_ts": 1800000000,
+        "source": 0,
+        "has_rx": 1,
+        "snr_x4": "f4",
+        "rssi": "b0",
+        "text": "Checkpoint 4 clear"
+      },
+      "outputs": {
+        "bytes": "8206bea1a2a3a4341205000000101112131415161700d2496b0001f4b0436865636b706f696e74203420636c656172",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-gap",
+      "title": "Event gap",
+      "note": "Format 2 event `gap` (kind 7): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "gap",
+        "event_kind": 7,
+        "format": 130,
+        "channel": "be",
+        "sender_prefix": "a1a2a3a4",
+        "epoch": 4660,
+        "sequence": 9
+      },
+      "outputs": {
+        "bytes": "8207bea1a2a3a4341209000000",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-invite-update",
+      "title": "Event invite-update",
+      "note": "Format 2 event `invite-update` (kind 8): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "invite-update",
+        "event_kind": 8,
+        "format": 130,
+        "channel": "be",
+        "version": 4,
+        "valid_until": 1800259200,
+        "n": 2,
+        "depots": [
+          "01020304",
+          "05060708"
+        ]
+      },
+      "outputs": {
+        "bytes": "8208be040080c64d6b020102030405060708",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-checked-at",
+      "title": "Event checked-at",
+      "note": "Format 2 event `checked-at` (kind 9): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "checked-at",
+        "event_kind": 9,
+        "format": 130,
+        "channel": "be",
+        "depot": "01020304",
+        "unix": 1800000000
+      },
+      "outputs": {
+        "bytes": "8209be0102030400d2496b",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-storage-fault",
+      "title": "Event storage-fault",
+      "note": "Format 2 event `storage-fault` (kind 10): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "storage-fault",
+        "event_kind": 10,
+        "format": 130
+      },
+      "outputs": {
+        "bytes": "820a",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-storage-recovered",
+      "title": "Event storage-recovered",
+      "note": "Format 2 event `storage-recovered` (kind 11): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "storage-recovered",
+        "event_kind": 11,
+        "format": 130
+      },
+      "outputs": {
+        "bytes": "820b",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-depot-state",
+      "title": "Event depot-state",
+      "note": "Format 2 event `depot-state` (kind 12): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "depot-state",
+        "event_kind": 12,
+        "format": 130,
+        "channel": "be",
+        "state": 0
+      },
+      "outputs": {
+        "bytes": "820cbe00",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-depot-storing",
+      "title": "Event depot-storing",
+      "note": "Format 2 event `depot-storing` (kind 13): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "depot-storing",
+        "event_kind": 13,
+        "format": 130,
+        "channel": "be",
+        "depot": "01020304"
+      },
+      "outputs": {
+        "bytes": "820dbe01020304",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-earlier-on-depot",
+      "title": "Event earlier-on-depot",
+      "note": "Format 2 event `earlier-on-depot` (kind 14): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "earlier-on-depot",
+        "event_kind": 14,
+        "format": 130,
+        "channel": "be",
+        "depot": "01020304",
+        "earlier": true
+      },
+      "outputs": {
+        "bytes": "820ebe0102030401",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-channel",
+      "title": "Event channel",
+      "note": "Format 2 event `channel` (kind 15): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "channel",
+        "event_kind": 15,
+        "format": 130,
+        "channel": "be",
+        "invite_version": 3,
+        "valid_from": 1800000000,
+        "valid_until": 1800172800,
+        "n": 2,
+        "depots": [
+          "01020304",
+          "05060708"
+        ],
+        "name": "Reading Half"
+      },
+      "outputs": {
+        "bytes": "820fbe030000d2496b00754c6b02010203040506070852656164696e672048616c66",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-channel-removed",
+      "title": "Event channel-removed",
+      "note": "Format 2 event `channel-removed` (kind 16): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "channel-removed",
+        "event_kind": 16,
+        "format": 130,
+        "channel": "be"
+      },
+      "outputs": {
+        "bytes": "8210be",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-references",
+      "title": "Event references",
+      "note": "Format 2 event `references` (kind 17): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "references",
+        "event_kind": 17,
+        "format": 130,
+        "channel": "be",
+        "n": 1,
+        "references": [
+          {
+            "reference": "2122232425262728292a2b2c",
+            "id": "a1a2a3a43412050000001011121314151617"
+          }
+        ]
+      },
+      "outputs": {
+        "bytes": "8211be012122232425262728292a2b2ca1a2a3a43412050000001011121314151617",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-report-done",
+      "title": "Event report-done",
+      "note": "Format 2 event `report-done` (kind 18): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "report-done",
+        "event_kind": 18,
+        "format": 130,
+        "all": true,
+        "channel": "be"
+      },
+      "outputs": {
+        "bytes": "821201be",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-queued",
+      "title": "Event queued (format 1)",
+      "note": "Format 1 event `queued` (kind 1): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "queued",
+        "event_kind": 1,
+        "format": 129,
+        "id": "a1a2a3a43412050000001011121314151617",
+        "reference": "000000000000000000000000",
+        "sender_ts": 1800000000,
+        "text": "Checkpoint 4 clear"
+      },
+      "outputs": {
+        "bytes": "8101a1a2a3a4341205000000101112131415161700d2496b436865636b706f696e74203420636c656172",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-state",
+      "title": "Event state (format 1)",
+      "note": "Format 1 event `state` (kind 2): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "state",
+        "event_kind": 2,
+        "format": 129,
+        "id": "a1a2a3a43412050000001011121314151617",
+        "state": 5,
+        "arg": 2
+      },
+      "outputs": {
+        "bytes": "8102a1a2a3a434120500000010111213141516170502",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-refused",
+      "title": "Event refused (format 1)",
+      "note": "Format 1 event `refused` (kind 3): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "refused",
+        "event_kind": 3,
+        "format": 129,
+        "reference": "000000000000000000000000",
+        "reason": 0
+      },
+      "outputs": {
+        "bytes": "810300",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-depot-not-storing",
+      "title": "Event depot-not-storing (format 1)",
+      "note": "Format 1 event `depot-not-storing` (kind 4): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "depot-not-storing",
+        "event_kind": 4,
+        "format": 129,
+        "depot": "01020304"
+      },
+      "outputs": {
+        "bytes": "810401020304",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-heard",
+      "title": "Event heard (format 1)",
+      "note": "Format 1 event `heard` (kind 5): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "heard",
+        "event_kind": 5,
+        "format": 129,
+        "received": 1800000000,
+        "payload": "deadbeef"
+      },
+      "outputs": {
+        "bytes": "810500d2496bdeadbeef",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-message",
+      "title": "Event message (format 1)",
+      "note": "Format 1 event `message` (kind 6): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "message",
+        "event_kind": 6,
+        "format": 129,
+        "id": "a1a2a3a43412050000001011121314151617",
+        "sender_ts": 1800000000,
+        "source": 0,
+        "has_rx": 1,
+        "snr_x4": "f4",
+        "rssi": "b0",
+        "text": "Checkpoint 4 clear"
+      },
+      "outputs": {
+        "bytes": "8106a1a2a3a4341205000000101112131415161700d2496b0001f4b0436865636b706f696e74203420636c656172",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-gap",
+      "title": "Event gap (format 1)",
+      "note": "Format 1 event `gap` (kind 7): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "gap",
+        "event_kind": 7,
+        "format": 129,
+        "sender_prefix": "a1a2a3a4",
+        "epoch": 4660,
+        "sequence": 9
+      },
+      "outputs": {
+        "bytes": "8107a1a2a3a4341209000000",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-invite-update",
+      "title": "Event invite-update (format 1)",
+      "note": "Format 1 event `invite-update` (kind 8): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "invite-update",
+        "event_kind": 8,
+        "format": 129,
+        "version": 4,
+        "valid_until": 1800259200,
+        "n": 2,
+        "depots": [
+          "01020304",
+          "05060708"
+        ]
+      },
+      "outputs": {
+        "bytes": "8108040080c64d6b020102030405060708",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-checked-at",
+      "title": "Event checked-at (format 1)",
+      "note": "Format 1 event `checked-at` (kind 9): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "checked-at",
+        "event_kind": 9,
+        "format": 129,
+        "depot": "01020304",
+        "unix": 1800000000
+      },
+      "outputs": {
+        "bytes": "81090102030400d2496b",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-storage-fault",
+      "title": "Event storage-fault (format 1)",
+      "note": "Format 1 event `storage-fault` (kind 10): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "storage-fault",
+        "event_kind": 10,
+        "format": 129
+      },
+      "outputs": {
+        "bytes": "810a",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-storage-recovered",
+      "title": "Event storage-recovered (format 1)",
+      "note": "Format 1 event `storage-recovered` (kind 11): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "storage-recovered",
+        "event_kind": 11,
+        "format": 129
+      },
+      "outputs": {
+        "bytes": "810b",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-depot-state",
+      "title": "Event depot-state (format 1)",
+      "note": "Format 1 event `depot-state` (kind 12): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "depot-state",
+        "event_kind": 12,
+        "format": 129,
+        "channel": "44",
+        "state": 0
+      },
+      "outputs": {
+        "bytes": "810c4400",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-depot-storing",
+      "title": "Event depot-storing (format 1)",
+      "note": "Format 1 event `depot-storing` (kind 13): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "depot-storing",
+        "event_kind": 13,
+        "format": 129,
+        "depot": "01020304"
+      },
+      "outputs": {
+        "bytes": "810d01020304",
+        "round_trip": true
+      }
+    },
+    {
+      "id": "api-event-v1-earlier-on-depot",
+      "title": "Event earlier-on-depot (format 1)",
+      "note": "Format 1 event `earlier-on-depot` (kind 14): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\".",
+      "inputs": {
+        "kind": "event",
+        "name": "earlier-on-depot",
+        "event_kind": 14,
+        "format": 129,
+        "depot": "01020304",
+        "earlier": true
+      },
+      "outputs": {
+        "bytes": "810e0102030401",
+        "round_trip": true
+      }
     }
   ]
 }

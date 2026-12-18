@@ -150,26 +150,38 @@ const _: () = assert!(
         && MK_TRANSPORT_STATION == sp::Transport::Station as u8
 );
 
-/// The format byte of the hand-written command and event encoding. It is
+/// The first format byte of the format 1 command and event encoding. It is
 /// outside the range 1 to 0x7f that the core's future `postcard` encodings
 /// will use as format versions, so the two cannot be confused. Any other
-/// first byte is refused with `MK_ERR_VERSION`.
+/// first byte is refused with `MK_ERR_VERSION`. Format 2 (`MK_FORMAT_2`) adds
+/// a channel hash to every member command and event and a client reference
+/// to `Send`, `Queued` and `Refused`. The core defines both in
+/// `meshkeep_core::api`.
 ///
 /// Commands and events are `format (1) || kind (1) || fields`, integers
 /// little-endian. A message id is 18 bytes: sender prefix (4), sender epoch
-/// (2), sequence (4), digest (8). Commands: send `text` (UTF-8 to the end);
-/// discard and retry `id`; fetch older `depot (4)`; transmitted `handle (4)`.
-/// Events: queued `id, sender_ts (4), text`; state `id, state (1), arg (1)`
-/// (0 queued, 1 sent, 2 waiting, 3 checking, 4 held, 5 stored with the depot
-/// count in arg, 6 retired with arg 1 if expired, 7 discarded); refused
-/// `reason (1)`; depot not storing and depot storing `depot (4)`; heard
-/// `received (4), payload`;
-/// message `id, sender_ts (4), source (1), has_rx (1), snr_x4 (1), rssi (1),
-/// text`; gap `sender prefix (4), epoch (2), sequence (4)`; invite update
-/// `version (2), valid_until (4), n (1), n depots (4 each)`; checked at
-/// `depot (4), unix (4)`; depot state `channel hash (1), state (1)` (0 running,
-/// 1 full, 2 stuck). Readers skip kinds they do not know.
+/// (2), sequence (4), digest (8). Format 1 commands: send `text` (UTF-8 to
+/// the end); discard and retry `id`; fetch older `depot (4)`; transmitted
+/// `handle (4)`. Format 1 events: queued `id, sender_ts (4), text`; state
+/// `id, state (1), arg (1)` (0 queued, 1 sent, 2 waiting, 3 checking, 4 held,
+/// 5 stored with the depot count in arg, 6 retired with arg 1 if expired, 7
+/// discarded); refused `reason (1)`; depot not storing and depot storing
+/// `depot (4)`; heard `received (4), payload`; message `id, sender_ts (4),
+/// source (1), has_rx (1), snr_x4 (1), rssi (1), text`; gap `sender prefix
+/// (4), epoch (2), sequence (4)`; invite update `version (2), valid_until
+/// (4), n (1), n depots (4 each)`; checked at `depot (4), unix (4)`; depot
+/// state `channel hash (1), state (1)` (0 running, 1 full, 2 stuck). Readers
+/// skip kinds they do not know.
 pub const MK_FORMAT: u8 = 0x81;
+
+/// The first format byte of the format 2 command and event encoding. A
+/// format 2 member command and event carry the channel hash after the kind.
+/// The node still emits format 1 events until it takes the member role.
+pub const MK_FORMAT_2: u8 = 0x82;
+
+const _: () = assert!(
+    MK_FORMAT == meshkeep_core::api::FORMAT_1 && MK_FORMAT_2 == meshkeep_core::api::FORMAT_2
+);
 
 /// Command kind: send a text.
 pub const MK_CMD_SEND: u8 = 1;
@@ -182,6 +194,8 @@ pub const MK_CMD_FETCH_OLDER: u8 = 4;
 /// Command kind: an outbox packet went on air; the handle comes from
 /// `mk_last_tx_handle`.
 pub const MK_CMD_TRANSMITTED: u8 = 5;
+/// Command kind, format 2 only: re-emit current state, one channel or all.
+pub const MK_CMD_REPORT_STATE: u8 = 6;
 
 /// Event kind.
 pub const MK_EV_QUEUED: u8 = 1;
@@ -214,6 +228,17 @@ pub const MK_EV_DEPOT_STORING: u8 = 13;
 /// depot". Body `depot (4)`, `earlier (1)` (0 withdrawn, 1 shown). Sent again
 /// at start for a depot that still has them after a restart.
 pub const MK_EV_EARLIER_ON_DEPOT: u8 = 14;
+/// Event kind, format 2: a channel was joined or updated. Body `ch, invite
+/// version (2), valid_from (4), valid_until (4), n (1), n depots (4 each),
+/// name`.
+pub const MK_EV_CHANNEL: u8 = 15;
+/// Event kind, format 2: a channel was removed. Body `ch`.
+pub const MK_EV_CHANNEL_REMOVED: u8 = 16;
+/// Event kind, format 2: client references held for a channel. Body `ch, n
+/// (1), n x (ref (12), id (18))`, at most 32 entries.
+pub const MK_EV_REFERENCES: u8 = 17;
+/// Event kind, format 2: closes one `ReportState`. Body `all (1), ch`.
+pub const MK_EV_REPORT_DONE: u8 = 18;
 
 /// Time, passed on every stateful call.
 #[repr(C)]
@@ -676,7 +701,8 @@ pub unsafe extern "C" fn mk_configure(
     done("mk_configure", r)
 }
 
-/// A user action, encoded as in the command format (first byte `MK_FORMAT`).
+/// A user action, encoded in the command format: first byte `MK_FORMAT` or
+/// `MK_FORMAT_2`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_command(c: *mut mk_core, n: mk_now, cmd: *const u8, len: usize) -> i32 {
     let r = with_core(c, |core| core.node.command(now(n), slice(cmd, len)?));

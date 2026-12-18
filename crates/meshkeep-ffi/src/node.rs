@@ -26,7 +26,9 @@ use meshkeep_core::{
 };
 use rand_core::RngCore;
 
-use crate::codec::{self, Command};
+use meshkeep_core::api::Command;
+
+use crate::codec;
 use crate::rt::PlatformRng;
 use crate::store::{CCeilings, CStorage, Log, Shared};
 use crate::{
@@ -469,21 +471,23 @@ impl<R: RngCore> Node<R> {
         if self.started.is_none() {
             return Err(self.fail(MK_ERR_STATE));
         }
-        let c = codec::decode_command(cmd).map_err(|c| self.fail(c))?;
+        let c = Command::decode(cmd).map_err(|e| self.fail(code(&e)))?;
         let m = self.member.as_mut().ok_or(MK_ERR_STATE);
         let m = match m {
             Ok(m) => m,
             Err(c) => return Err(self.fail(c)),
         };
         let r = match c {
-            Command::Send(t) => m.send(now, t, &mut self.rng).map(|_| ()),
-            Command::Discard(id) => m.discard(now, id, &mut self.rng),
-            Command::Retry(id) => m.retry(now, id, &mut self.rng),
-            Command::FetchOlder(d) => m.fetch_older(now, d, &mut self.rng),
-            Command::Transmitted(h) => {
-                m.transmitted(now, h, &mut self.rng);
+            Command::Send { text, .. } => m.send(now, text, &mut self.rng).map(|_| ()),
+            Command::Discard { id, .. } => m.discard(now, id, &mut self.rng),
+            Command::TryAgain { id, .. } => m.retry(now, id, &mut self.rng),
+            Command::FetchHistory { depot, .. } => m.fetch_older(now, depot, &mut self.rng),
+            Command::Transmitted { handle } => {
+                m.transmitted(now, handle, &mut self.rng);
                 Ok(())
             }
+            // Format 2 routing is #311; ReportState is #313.
+            Command::ReportState { .. } => Ok(()),
         };
         r.map_err(|e| self.fail(code(&e)))
     }

@@ -8,12 +8,16 @@
 pub mod reference;
 pub mod val;
 
+use meshkeep_core::api::{Command, Event, FORMAT_1, FORMAT_2};
+use meshkeep_core::depot::DepotState;
 use meshkeep_core::fec::coded::{LongAssembler, encode_long};
 use meshkeep_core::fec::push::{BatchDecoder, BatchEncoder, push_symbol};
 use meshkeep_core::link::{
     self, Announce, LinkHeader, LinkKind, List, Op, Request, Status, StatusCode,
 };
+use meshkeep_core::member::{ReceiveSource, RxMeta};
 use meshkeep_core::message::{MessageId, attempt, attempt_prefixes};
+use meshkeep_core::outbox::{OutboxState, Refusal};
 use meshkeep_core::record::{self, Content, InviteUpdate, Opened, RecordHeader};
 use meshkeep_core::{
     ChannelSecret, DepotId, Invite, MemberKeys, PT_GRP_DATA, PT_RAW_CUSTOM, Path, Prefix,
@@ -1677,6 +1681,662 @@ impl Gen {
             outputs: o,
         })
     }
+
+    fn channel_row(r: &mut Rows, channel: Option<u8>) {
+        if let Some(ch) = channel {
+            r.hex("channel", &[ch]);
+        }
+    }
+
+    fn id_bytes(id: &MessageId) -> Vec<u8> {
+        let mut v = Vec::with_capacity(18);
+        v.extend_from_slice(&id.sender_prefix);
+        v.extend_from_slice(&id.sender_epoch.to_le_bytes());
+        v.extend_from_slice(&id.sequence.to_le_bytes());
+        v.extend_from_slice(&id.digest);
+        v
+    }
+
+    fn depot_list(depots: &[DepotId]) -> Vec<Vec<u8>> {
+        depots.iter().map(|d| d.0.to_vec()).collect()
+    }
+
+    fn command_fields(cmd: &Command) -> Rows {
+        let mut r = Rows::new();
+        match cmd {
+            Command::Send {
+                channel,
+                reference,
+                text,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("reference", reference);
+                r.str("text", text);
+            }
+            Command::Discard { channel, id } | Command::TryAgain { channel, id } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("id", &Self::id_bytes(id));
+            }
+            Command::FetchHistory { channel, depot } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("depot", &depot.0);
+            }
+            Command::Transmitted { handle } => {
+                r.num("handle", u64::from(*handle));
+            }
+            Command::ReportState { all, channel } => {
+                r.bool("all", *all);
+                Self::channel_row(&mut r, *channel);
+            }
+        }
+        r
+    }
+
+    fn event_fields(e: &Event) -> Rows {
+        let mut r = Rows::new();
+        match e {
+            Event::Queued {
+                channel,
+                id,
+                reference,
+                sender_ts,
+                text,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("id", &Self::id_bytes(id));
+                r.hex("reference", reference);
+                r.num("sender_ts", u64::from(*sender_ts));
+                r.str("text", text);
+            }
+            Event::State { channel, id, state } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("id", &Self::id_bytes(id));
+                let (code, arg) = match state {
+                    OutboxState::Queued => (0u8, 0u8),
+                    OutboxState::Sent => (1, 0),
+                    OutboxState::Waiting => (2, 0),
+                    OutboxState::Checking => (3, 0),
+                    OutboxState::Held => (4, 0),
+                    OutboxState::Stored(n) => (5, *n),
+                    OutboxState::Retired { expired } => (6, u8::from(*expired)),
+                    OutboxState::Discarded => (7, 0),
+                };
+                r.num("state", u64::from(code)).num("arg", u64::from(arg));
+            }
+            Event::Refused {
+                channel,
+                reference,
+                reason,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("reference", reference);
+                r.num(
+                    "reason",
+                    u64::from(match reason {
+                        Refusal::TooLong => 0u8,
+                        Refusal::Full => 1,
+                        Refusal::StreamSpent => 2,
+                    }),
+                );
+            }
+            Event::DepotNotStoring { channel, depot } | Event::DepotStoring { channel, depot } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("depot", &depot.0);
+            }
+            Event::Heard {
+                channel,
+                received,
+                payload,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.num("received", u64::from(*received))
+                    .hex("payload", payload);
+            }
+            Event::Message {
+                channel,
+                id,
+                sender_ts,
+                source,
+                rx,
+                text,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("id", &Self::id_bytes(id));
+                r.num("sender_ts", u64::from(*sender_ts));
+                r.num(
+                    "source",
+                    u64::from(match source {
+                        ReceiveSource::Live => 0u8,
+                        ReceiveSource::Depot => 1,
+                        ReceiveSource::CompanionQueue => 2,
+                    }),
+                );
+                let (has_rx, snr_x4, rssi) = match rx {
+                    Some(m) => (1u64, m.snr_x4 as u8, m.rssi as u8),
+                    None => (0, 0, 0),
+                };
+                r.num("has_rx", has_rx)
+                    .hex("snr_x4", &[snr_x4])
+                    .hex("rssi", &[rssi])
+                    .str("text", text);
+            }
+            Event::Gap {
+                channel,
+                sender_prefix,
+                epoch,
+                sequence,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("sender_prefix", sender_prefix);
+                r.num("epoch", u64::from(*epoch))
+                    .num("sequence", u64::from(*sequence));
+            }
+            Event::InviteUpdate {
+                channel,
+                version,
+                valid_until,
+                depots,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.num("version", u64::from(*version))
+                    .num("valid_until", u64::from(*valid_until))
+                    .num("n", depots.len() as u64)
+                    .hex_list("depots", &Self::depot_list(depots));
+            }
+            Event::CheckedAt {
+                channel,
+                depot,
+                unix,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("depot", &depot.0)
+                    .num("unix", u64::from(unix.unwrap_or(0)));
+            }
+            Event::StorageFault | Event::StorageRecovered => {}
+            Event::DepotState { channel, state } => {
+                Self::channel_row(&mut r, *channel);
+                r.num(
+                    "state",
+                    u64::from(match state {
+                        DepotState::Running => 0u8,
+                        DepotState::Full => 1,
+                        DepotState::Stuck => 2,
+                    }),
+                );
+            }
+            Event::EarlierOnDepot {
+                channel,
+                depot,
+                earlier,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.hex("depot", &depot.0).bool("earlier", *earlier);
+            }
+            Event::Channel {
+                channel,
+                invite_version,
+                valid_from,
+                valid_until,
+                depots,
+                name,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                r.num("invite_version", u64::from(*invite_version))
+                    .num("valid_from", u64::from(*valid_from))
+                    .num("valid_until", u64::from(*valid_until))
+                    .num("n", depots.len() as u64)
+                    .hex_list("depots", &Self::depot_list(depots))
+                    .str("name", name);
+            }
+            Event::ChannelRemoved { channel } => {
+                Self::channel_row(&mut r, *channel);
+            }
+            Event::References {
+                channel,
+                references,
+            } => {
+                Self::channel_row(&mut r, *channel);
+                let mut list = Vec::new();
+                for (reference, id) in references {
+                    let mut row = Rows::new();
+                    row.hex("reference", reference)
+                        .hex("id", &Self::id_bytes(id));
+                    list.push(Val::Obj(row));
+                }
+                r.num("n", references.len() as u64).list("references", list);
+            }
+            Event::ReportDone { all, channel } => {
+                r.bool("all", *all);
+                Self::channel_row(&mut r, *channel);
+            }
+        }
+        r
+    }
+
+    fn api_vectors(&mut self) -> R<Vec<Vector>> {
+        let id = MessageId {
+            sender_prefix: SENDER,
+            sender_epoch: SENDER_EPOCH,
+            sequence: 5,
+            digest: [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17],
+        };
+        let reference: [u8; 12] = core::array::from_fn(|i| 0x21 + i as u8);
+        let depots: Vec<DepotId> = vec![DepotId(DEPOT), DepotId(OTHER_DEPOT)];
+        let commands: Vec<(&str, u8, Command<'static>)> = vec![
+            (
+                "send",
+                1,
+                Command::Send {
+                    channel: Some(0xbe),
+                    reference,
+                    text: "Checkpoint 4 clear",
+                },
+            ),
+            (
+                "discard",
+                2,
+                Command::Discard {
+                    channel: Some(0xbe),
+                    id,
+                },
+            ),
+            (
+                "try-again",
+                3,
+                Command::TryAgain {
+                    channel: Some(0xbe),
+                    id,
+                },
+            ),
+            (
+                "fetch-history",
+                4,
+                Command::FetchHistory {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "transmitted",
+                5,
+                Command::Transmitted {
+                    handle: 0x0102_0304,
+                },
+            ),
+            (
+                "report-state",
+                6,
+                Command::ReportState {
+                    all: false,
+                    channel: Some(0xbe),
+                },
+            ),
+        ];
+        let events: Vec<(&str, u8, Event)> = vec![
+            (
+                "queued",
+                1,
+                Event::Queued {
+                    channel: Some(0xbe),
+                    id,
+                    reference,
+                    sender_ts: T0,
+                    text: "Checkpoint 4 clear".into(),
+                },
+            ),
+            (
+                "state",
+                2,
+                Event::State {
+                    channel: Some(0xbe),
+                    id,
+                    state: OutboxState::Stored(2),
+                },
+            ),
+            (
+                "refused",
+                3,
+                Event::Refused {
+                    channel: Some(0xbe),
+                    reference,
+                    reason: Refusal::TooLong,
+                },
+            ),
+            (
+                "depot-not-storing",
+                4,
+                Event::DepotNotStoring {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "heard",
+                5,
+                Event::Heard {
+                    channel: Some(0xbe),
+                    received: T0,
+                    payload: vec![0xde, 0xad, 0xbe, 0xef],
+                },
+            ),
+            (
+                "message",
+                6,
+                Event::Message {
+                    channel: Some(0xbe),
+                    id,
+                    sender_ts: T0,
+                    source: ReceiveSource::Live,
+                    rx: Some(RxMeta {
+                        snr_x4: -12,
+                        rssi: -80,
+                    }),
+                    text: "Checkpoint 4 clear".into(),
+                },
+            ),
+            (
+                "gap",
+                7,
+                Event::Gap {
+                    channel: Some(0xbe),
+                    sender_prefix: SENDER,
+                    epoch: SENDER_EPOCH,
+                    sequence: 9,
+                },
+            ),
+            (
+                "invite-update",
+                8,
+                Event::InviteUpdate {
+                    channel: Some(0xbe),
+                    version: 4,
+                    valid_until: T0 + 259_200,
+                    depots: depots.clone(),
+                },
+            ),
+            (
+                "checked-at",
+                9,
+                Event::CheckedAt {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                    unix: Some(T0),
+                },
+            ),
+            ("storage-fault", 10, Event::StorageFault),
+            ("storage-recovered", 11, Event::StorageRecovered),
+            (
+                "depot-state",
+                12,
+                Event::DepotState {
+                    channel: Some(0xbe),
+                    state: DepotState::Running,
+                },
+            ),
+            (
+                "depot-storing",
+                13,
+                Event::DepotStoring {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "earlier-on-depot",
+                14,
+                Event::EarlierOnDepot {
+                    channel: Some(0xbe),
+                    depot: DepotId(DEPOT),
+                    earlier: true,
+                },
+            ),
+            (
+                "channel",
+                15,
+                Event::Channel {
+                    channel: Some(0xbe),
+                    invite_version: 3,
+                    valid_from: T0,
+                    valid_until: T0 + 172_800,
+                    depots: depots.clone(),
+                    name: REGION_EVENT.into(),
+                },
+            ),
+            (
+                "channel-removed",
+                16,
+                Event::ChannelRemoved {
+                    channel: Some(0xbe),
+                },
+            ),
+            (
+                "references",
+                17,
+                Event::References {
+                    channel: Some(0xbe),
+                    references: vec![(reference, id)],
+                },
+            ),
+            (
+                "report-done",
+                18,
+                Event::ReportDone {
+                    all: true,
+                    channel: Some(0xbe),
+                },
+            ),
+        ];
+        let format1_events: Vec<(&str, u8, Event)> = vec![
+            (
+                "queued",
+                1,
+                Event::Queued {
+                    channel: None,
+                    id,
+                    reference: [0; 12],
+                    sender_ts: T0,
+                    text: "Checkpoint 4 clear".into(),
+                },
+            ),
+            (
+                "state",
+                2,
+                Event::State {
+                    channel: None,
+                    id,
+                    state: OutboxState::Stored(2),
+                },
+            ),
+            (
+                "refused",
+                3,
+                Event::Refused {
+                    channel: None,
+                    reference: [0; 12],
+                    reason: Refusal::TooLong,
+                },
+            ),
+            (
+                "depot-not-storing",
+                4,
+                Event::DepotNotStoring {
+                    channel: None,
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "heard",
+                5,
+                Event::Heard {
+                    channel: None,
+                    received: T0,
+                    payload: vec![0xde, 0xad, 0xbe, 0xef],
+                },
+            ),
+            (
+                "message",
+                6,
+                Event::Message {
+                    channel: None,
+                    id,
+                    sender_ts: T0,
+                    source: ReceiveSource::Live,
+                    rx: Some(RxMeta {
+                        snr_x4: -12,
+                        rssi: -80,
+                    }),
+                    text: "Checkpoint 4 clear".into(),
+                },
+            ),
+            (
+                "gap",
+                7,
+                Event::Gap {
+                    channel: None,
+                    sender_prefix: SENDER,
+                    epoch: SENDER_EPOCH,
+                    sequence: 9,
+                },
+            ),
+            (
+                "invite-update",
+                8,
+                Event::InviteUpdate {
+                    channel: None,
+                    version: 4,
+                    valid_until: T0 + 259_200,
+                    depots: depots.clone(),
+                },
+            ),
+            (
+                "checked-at",
+                9,
+                Event::CheckedAt {
+                    channel: None,
+                    depot: DepotId(DEPOT),
+                    unix: Some(T0),
+                },
+            ),
+            ("storage-fault", 10, Event::StorageFault),
+            ("storage-recovered", 11, Event::StorageRecovered),
+            (
+                "depot-state",
+                12,
+                Event::DepotState {
+                    channel: Some(0x44),
+                    state: DepotState::Running,
+                },
+            ),
+            (
+                "depot-storing",
+                13,
+                Event::DepotStoring {
+                    channel: None,
+                    depot: DepotId(DEPOT),
+                },
+            ),
+            (
+                "earlier-on-depot",
+                14,
+                Event::EarlierOnDepot {
+                    channel: None,
+                    depot: DepotId(DEPOT),
+                    earlier: true,
+                },
+            ),
+        ];
+
+        let mut out = Vec::new();
+        for (name, kind, cmd) in commands {
+            let bytes = cmd.encode(FORMAT_2).map_err(ctx("command encode"))?;
+            ensure(bytes[0] == FORMAT_2, "command format")?;
+            ensure(
+                Command::decode(&bytes).map_err(ctx("command decode"))? == cmd,
+                "command round trip",
+            )?;
+            let vid = format!("api-command-{name}");
+            self.opened(&vid);
+            let mut inputs = Rows::new();
+            inputs
+                .str("kind", "command")
+                .str("name", name)
+                .num("command_kind", u64::from(kind))
+                .num("format", u64::from(FORMAT_2));
+            inputs.0.extend(Self::command_fields(&cmd).0);
+            let mut o = Rows::new();
+            o.hex("bytes", &bytes).bool("round_trip", true);
+            out.push(Vector {
+                id: vid,
+                title: format!("Command {name}"),
+                note: format!(
+                    "Format 2 command `{name}` (kind {kind}): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\"."
+                ),
+                inputs,
+                outputs: o,
+            });
+        }
+        for (name, kind, event) in events {
+            let bytes = event.encode();
+            let fields = Self::event_fields(&event);
+            ensure(bytes[0] == FORMAT_2, "event format")?;
+            ensure(
+                Event::decode(&bytes).map_err(ctx("event decode"))? == Some(event),
+                "event round trip",
+            )?;
+            let vid = format!("api-event-{name}");
+            self.opened(&vid);
+            let mut inputs = Rows::new();
+            inputs
+                .str("kind", "event")
+                .str("name", name)
+                .num("event_kind", u64::from(kind))
+                .num("format", u64::from(FORMAT_2));
+            inputs.0.extend(fields.0);
+            let mut o = Rows::new();
+            o.hex("bytes", &bytes).bool("round_trip", true);
+            out.push(Vector {
+                id: vid,
+                title: format!("Event {name}"),
+                note: format!(
+                    "Format 2 event `{name}` (kind {kind}): field values and bytes as in companion-protocol.md, \"Commands and events, format 2\"."
+                ),
+                inputs,
+                outputs: o,
+            });
+        }
+        for (name, kind, event) in format1_events {
+            let bytes = event
+                .encode_at(FORMAT_1)
+                .map_err(ctx("format 1 event encode"))?;
+            let fields = Self::event_fields(&event);
+            ensure(bytes[0] == FORMAT_1, "format 1 event format")?;
+            ensure(
+                Event::decode(&bytes).map_err(ctx("format 1 event decode"))? == Some(event),
+                "format 1 event round trip",
+            )?;
+            let vid = format!("api-event-v1-{name}");
+            self.opened(&vid);
+            let mut inputs = Rows::new();
+            inputs
+                .str("kind", "event")
+                .str("name", name)
+                .num("event_kind", u64::from(kind))
+                .num("format", u64::from(FORMAT_1));
+            inputs.0.extend(fields.0);
+            let mut o = Rows::new();
+            o.hex("bytes", &bytes).bool("round_trip", true);
+            out.push(Vector {
+                id: vid,
+                title: format!("Event {name} (format 1)"),
+                note: format!(
+                    "Format 1 event `{name}` (kind {kind}): the existing depot layout, as cited in companion-protocol.md, \"Commands and events, format 2\"."
+                ),
+                inputs,
+                outputs: o,
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// Builds every vector and renders the files.
@@ -1761,6 +2421,7 @@ pub fn generate() -> R<Output> {
     vs.push(g.v_invite_espnow()?);
     vs.push(g.v_seal_plan()?);
     vs.push(g.v_seal_key()?);
+    vs.extend(g.api_vectors()?);
 
     let mut fixed = Rows::new();
     fixed
@@ -1831,10 +2492,12 @@ mod tests {
     #[test]
     fn every_vector_opens() {
         let out = generate().unwrap();
+        // Top-level vector ids sit at 6 spaces; nested input fields such as
+        // `id` are deeper and are not vector ids.
         let ids: Vec<&str> = out
             .json
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("\"id\": \""))
+            .filter_map(|l| l.strip_prefix("      \"id\": \""))
             .map(|l| l.trim_end_matches("\","))
             .collect();
         assert!(ids.len() >= 20, "vector count: {}", ids.len());
