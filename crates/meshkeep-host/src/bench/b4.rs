@@ -72,7 +72,13 @@ pub struct B4 {
 }
 
 /// A record of at least `len` bytes: header with the run number, text padded with dots.
-fn build_record(keys: &MemberKeys, run: u32, seq: u32, label: &str, len: usize) -> Vec<u8> {
+pub(crate) fn build_record(
+    keys: &MemberKeys,
+    run: u32,
+    seq: u32,
+    label: &str,
+    len: usize,
+) -> Vec<u8> {
     let hdr = RecordHeader {
         version: 1,
         kind: 1,
@@ -165,9 +171,11 @@ impl B4 {
 }
 
 /// Finds the receiver's slot holding the bench channel, or loads it into the first empty one.
-async fn load_channel<K: Connector, C: HostClock>(
+pub(crate) async fn load_channel<K: Connector, C: HostClock>(
     nodes: &mut Nodes<K, C>,
     rx: usize,
+    name: &str,
+    secret: [u8; 16],
 ) -> Result<Option<u8>, BenchError> {
     let max = nodes.nodes[rx]
         .report
@@ -181,8 +189,8 @@ async fn load_channel<K: Connector, C: HostClock>(
             Err(meshkeep_companion::Error::Radio(_)) => break,
             Err(e) => return Err(err(e)),
         };
-        if ch.secret == CHANNEL_SECRET {
-            nodes.note(format!("receiver: bench channel already in slot {slot}"));
+        if ch.secret == secret {
+            nodes.note(format!("receiver: channel {name} already in slot {slot}"));
             return Ok(Some(slot));
         }
         if empty.is_none() && ch.name.is_empty() && ch.secret == [0; 16] {
@@ -192,10 +200,10 @@ async fn load_channel<K: Connector, C: HostClock>(
     let Some(slot) = empty else { return Ok(None) };
     nodes
         .comp(rx)?
-        .set_channel(slot, CHANNEL_NAME, CHANNEL_SECRET)
+        .set_channel(slot, name, secret)
         .await
         .map_err(err)?;
-    nodes.note(format!("receiver: bench channel loaded into slot {slot}"));
+    nodes.note(format!("receiver: channel {name} loaded into slot {slot}"));
     Ok(Some(slot))
 }
 
@@ -251,7 +259,7 @@ impl B4 {
         let tx = nodes.role(SENDER)?;
         let rx = nodes.role(RECEIVER)?;
         nodes.note(format!("run {}", self.run));
-        let Some(slot) = load_channel(nodes, rx).await? else {
+        let Some(slot) = load_channel(nodes, rx, CHANNEL_NAME, CHANNEL_SECRET).await? else {
             return Ok(Verdict::Inconclusive(
                 "receiver has no empty channel slot".into(),
             ));
