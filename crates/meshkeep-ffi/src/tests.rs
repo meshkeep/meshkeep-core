@@ -444,7 +444,7 @@ fn the_c_entry_points_drive_a_depot() {
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!((st.roles, st.held_packets, st.rx_taken), (2, 1, 1));
-        assert_eq!(st.abi_version, 7);
+        assert_eq!(st.abi_version, 8);
         assert_eq!(st.capabilities, MK_CAP_DEPOT);
         let t2 = mk_now {
             mono_ms: 25_000,
@@ -459,7 +459,7 @@ fn the_c_entry_points_drive_a_depot() {
         );
         assert_eq!(class, MK_TX_ANNOUNCE);
         assert_ne!(mk_next_deadline(c), MK_NO_DEADLINE);
-        assert_eq!(mk_abi_version(), 7);
+        assert_eq!(mk_abi_version(), 8);
     }
 }
 
@@ -534,6 +534,30 @@ fn a_member_record_restored_after_the_invite_still_reaches_it() {
     }
     second.start(at(0)).unwrap();
     assert_eq!(second.member_status().unwrap().outbox_messages, 1);
+}
+
+#[test]
+fn earlier_on_depot_comes_back_after_a_restart() {
+    let mut n = node();
+    // A version 2 sync record for the invite's depot with the flag set.
+    let mut rec = alloc::vec![2u8];
+    rec.extend_from_slice(&DEPOT.0);
+    rec.push(1);
+    rec.extend_from_slice(&7u16.to_le_bytes());
+    rec.extend_from_slice(&100u32.to_le_bytes());
+    rec.push(0);
+    rec.extend_from_slice(&0u32.to_le_bytes());
+    rec.push(1);
+    let mut key = [0u8; 17];
+    key[0] = meshkeep_core::RecordKey::sync(DEPOT).class;
+    key[1..5].copy_from_slice(&DEPOT.0);
+    n.configure(at(0), MK_CFG_INVITE, invite_text().as_bytes())
+        .unwrap();
+    n.restore(&node::record_key(&key), &rec).unwrap();
+    n.start(at(0)).unwrap();
+    let (_, events) = drain(&mut n, at(0));
+    let want = [MK_FORMAT, MK_EV_EARLIER_ON_DEPOT, 0x11, 0x22, 0x33, 0x44, 1];
+    assert!(events.iter().any(|e| e[..] == want), "{events:?}");
 }
 
 #[test]
@@ -1087,7 +1111,7 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         // The stock handshake is not Meshkeep.
         assert_eq!(mk_proto_rx(c, ms(0), ser, 1, [22u8, 3].as_ptr(), 2), 0);
 
-        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 7, 0, 0, 0];
+        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 8, 0, 0, 0];
         for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
             want.extend_from_slice(&v.to_le_bytes());
         }

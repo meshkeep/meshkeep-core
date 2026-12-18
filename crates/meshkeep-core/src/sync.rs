@@ -109,10 +109,11 @@ use crate::fec::push::MAX_DECODES;
 /// Recent payloads kept to pre-fill a push batch's source symbols.
 #[cfg(feature = "raptorq")]
 const PAYLOAD_CACHE: usize = 32;
-const RECORD_VERSION: u8 = 1;
-/// Version (1), depot (4), epoch count (1), cursor (4), counter flag (1) and
-/// counter (4), plus 2 bytes per epoch.
-const RECORD_FIXED: usize = 15;
+const RECORD_VERSION: u8 = 2;
+/// Version (1), depot (4), epoch count (1), cursor (4), counter flag (1),
+/// counter (4) and the "earlier messages on the depot" flag (1), plus 2 bytes
+/// per epoch. Version 1 had no flag byte (one byte shorter).
+const RECORD_FIXED: usize = 16;
 
 /// Timer values (state machines, "Shared timers"). A struct so a simulator
 /// can vary them; [`Default`] gives the spec values.
@@ -454,7 +455,7 @@ pub struct MemberSync {
     scan: bool,
     /// An area push failed in this fetch; use gets until nothing lacks.
     push_failed: bool,
-    /// Last told `EarlierOnDepot`. Not persisted.
+    /// Last told `EarlierOnDepot`. Persisted in the record.
     earlier: bool,
     persisted: Vec<u8>,
     /// What was last heard from the depot, for the dashboard. RAM only.
@@ -582,7 +583,13 @@ impl MemberSync {
         if version == 0 {
             return Err(Error::Invalid("record version"));
         }
-        if rest.len() < RECORD_FIXED - 1 {
+        // Version 1 records end after the counter, with no earlier flag.
+        let fixed = if version == 1 {
+            RECORD_FIXED - 2
+        } else {
+            RECORD_FIXED - 1
+        };
+        if rest.len() < fixed {
             return Err(Error::Truncated);
         }
         if rest[..4] != depot.0 {
@@ -592,7 +599,7 @@ impl MemberSync {
         if n > MAX_EPOCHS {
             return Err(Error::Invalid("epoch count"));
         }
-        if rest.len() != RECORD_FIXED - 1 + 2 * n {
+        if rest.len() != fixed + 2 * n {
             return Err(Error::BadLength);
         }
         let mut s = Self::new(keys, depot, timers);
@@ -614,6 +621,13 @@ impl MemberSync {
             1 => Some(counter),
             _ => return Err(Error::Invalid("counter flag")),
         };
+        if version >= 2 {
+            s.earlier = match rest[at + 5] {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Invalid("earlier flag")),
+            };
+        }
         s.list_pos = s.cursor;
         s.persisted = value.to_vec();
         Ok(s)
@@ -632,7 +646,14 @@ impl MemberSync {
         w.extend_from_slice(&self.cursor.to_le_bytes());
         w.push(u8::from(self.seen.is_some()));
         w.extend_from_slice(&self.seen.unwrap_or(0).to_le_bytes());
+        w.push(u8::from(self.earlier));
         w
+    }
+
+    /// Whether older history sits on the depot, not pulled. Restored from the
+    /// record; the member tells the host at start.
+    pub fn earlier_on_depot(&self) -> bool {
+        self.earlier
     }
 
     pub fn depot(&self) -> DepotId {

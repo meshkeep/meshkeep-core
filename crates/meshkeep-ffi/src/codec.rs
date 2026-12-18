@@ -18,10 +18,10 @@ use crate::{
     MK_CMD_RETRY as CMD_RETRY, MK_CMD_SEND as CMD_SEND, MK_CMD_TRANSMITTED as CMD_TRANSMITTED,
     MK_EV_CHECKED_AT as EV_CHECKED_AT, MK_EV_DEPOT_NOT_STORING as EV_DEPOT_NOT_STORING,
     MK_EV_DEPOT_STATE as EV_DEPOT_STATE, MK_EV_DEPOT_STORING as EV_DEPOT_STORING,
-    MK_EV_GAP as EV_GAP, MK_EV_HEARD as EV_HEARD, MK_EV_INVITE_UPDATE as EV_INVITE_UPDATE,
-    MK_EV_MESSAGE as EV_MESSAGE, MK_EV_QUEUED as EV_QUEUED, MK_EV_REFUSED as EV_REFUSED,
-    MK_EV_STATE as EV_STATE, MK_EV_STORAGE_FAULT as EV_STORAGE_FAULT,
-    MK_EV_STORAGE_RECOVERED as EV_STORAGE_RECOVERED,
+    MK_EV_EARLIER_ON_DEPOT as EV_EARLIER_ON_DEPOT, MK_EV_GAP as EV_GAP, MK_EV_HEARD as EV_HEARD,
+    MK_EV_INVITE_UPDATE as EV_INVITE_UPDATE, MK_EV_MESSAGE as EV_MESSAGE,
+    MK_EV_QUEUED as EV_QUEUED, MK_EV_REFUSED as EV_REFUSED, MK_EV_STATE as EV_STATE,
+    MK_EV_STORAGE_FAULT as EV_STORAGE_FAULT, MK_EV_STORAGE_RECOVERED as EV_STORAGE_RECOVERED,
 };
 
 /// A command from the user interface.
@@ -223,8 +223,12 @@ pub fn member_event(e: &MemberEvent) -> Option<Vec<u8>> {
         }
         MemberEvent::StorageFault => start(EV_STORAGE_FAULT),
         MemberEvent::StorageRecovered => start(EV_STORAGE_RECOVERED),
-        // No event kind for it in this ABI: skipped.
-        MemberEvent::EarlierOnDepot { .. } => return None,
+        MemberEvent::EarlierOnDepot { depot, earlier } => {
+            let mut v = start(EV_EARLIER_ON_DEPOT);
+            v.extend_from_slice(&depot.0);
+            v.push(u8::from(*earlier));
+            v
+        }
     })
 }
 
@@ -259,6 +263,18 @@ mod tests {
             decode_command(&[FORMAT, CMD_DISCARD, 0]).err(),
             Some(MK_ERR_INPUT)
         );
+    }
+
+    #[test]
+    fn earlier_on_depot_is_an_event() {
+        let depot = meshkeep_core::DepotId([1, 2, 3, 4]);
+        for (earlier, flag) in [(true, 1), (false, 0)] {
+            let e = MemberEvent::EarlierOnDepot { depot, earlier };
+            assert_eq!(
+                member_event(&e),
+                Some(alloc::vec![FORMAT, 14, 1, 2, 3, 4, flag])
+            );
+        }
     }
 
     #[test]

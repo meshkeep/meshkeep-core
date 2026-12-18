@@ -544,6 +544,48 @@ fn a_newer_stream_record_refuses_start_and_is_never_overwritten() {
 }
 
 #[test]
+fn restart_restores_earlier_messages_on_the_depot() {
+    let mut h = H::new(&[D1]);
+    // A version 2 sync record with the earlier flag set.
+    let mut rec = vec![2u8];
+    rec.extend_from_slice(&D1.0);
+    rec.push(1);
+    rec.extend_from_slice(&E1.0.to_le_bytes());
+    rec.extend_from_slice(&100u32.to_le_bytes());
+    rec.push(0);
+    rec.extend_from_slice(&0u32.to_le_bytes());
+    rec.push(1);
+    h.store.insert(RecordKey::sync(D1), rec);
+    h.restart(&[D1]);
+    while h.take().is_some() {}
+    assert!(h.events.iter().any(|e| matches!(
+        e,
+        MemberEvent::EarlierOnDepot { depot, earlier: true } if *depot == D1
+    )));
+    assert_eq!(h.m.view().items()[0], crate::view::ViewItem::EarlierOnDepot);
+}
+
+#[test]
+fn a_version_1_sync_record_restores_without_the_flag() {
+    let mut h = H::new(&[D1]);
+    let mut rec = vec![1u8];
+    rec.extend_from_slice(&D1.0);
+    rec.push(1);
+    rec.extend_from_slice(&E1.0.to_le_bytes());
+    rec.extend_from_slice(&100u32.to_le_bytes());
+    rec.push(0);
+    rec.extend_from_slice(&0u32.to_le_bytes());
+    h.store.insert(RecordKey::sync(D1), rec);
+    h.restart(&[D1]);
+    while h.take().is_some() {}
+    assert!(
+        !h.events
+            .iter()
+            .any(|e| matches!(e, MemberEvent::EarlierOnDepot { .. }))
+    );
+}
+
+#[test]
 fn a_newer_sync_record_refuses_start_and_is_never_overwritten() {
     let mut h = H::fresh(&[D1], 1);
     let mut rec = vec![9u8];

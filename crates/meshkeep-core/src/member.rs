@@ -636,6 +636,21 @@ impl Member {
             .outbox
             .start(now.mono, now.wall(), &epochs, &mut self.paths, rng);
         self.apply_outbox(now, out, rng);
+        // History left on a depot before the restart still shows.
+        let earlier: Vec<DepotId> = self
+            .syncs
+            .iter()
+            .filter(|s| s.earlier_on_depot())
+            .map(|s| s.depot())
+            .collect();
+        for depot in earlier {
+            self.earlier.push(depot);
+            self.emit(MemberEvent::EarlierOnDepot {
+                depot,
+                earlier: true,
+            });
+        }
+        self.view.set_earlier_on_depot(!self.earlier.is_empty());
         Ok(())
     }
 

@@ -787,6 +787,28 @@ fn earlier(out: &[SyncOutput]) -> Vec<bool> {
 }
 
 #[test]
+fn earlier_messages_survive_a_restart_until_fetched() {
+    let mut h = H::new();
+    let mut d = Depot::new(E1);
+    d.fill(0, 100);
+    let out = h.heard(&d.announce(0));
+    assert_eq!(earlier(&converse(&mut h, &d, out)), vec![true]);
+    let rec = h.record.clone().unwrap();
+    let back = MemberSync::restore(keys(), D, prompt(), &rec).unwrap();
+    assert!(back.earlier_on_depot());
+    // Asked for and fetched after the restart: withdrawn, and the record
+    // follows.
+    let mut h = H::with(back);
+    let out = h.heard(&d.announce(0));
+    let _ = converse(&mut h, &d, out);
+    let out = h.input(SyncInput::FetchOlder { depot: D });
+    let all = converse(&mut h, &d, out);
+    assert_eq!(earlier(&all), vec![false]);
+    let back = MemberSync::restore(keys(), D, prompt(), &h.record.clone().unwrap()).unwrap();
+    assert!(!back.earlier_on_depot());
+}
+
+#[test]
 fn a_new_epoch_withdraws_earlier_messages() {
     let mut h = H::new();
     let mut d = Depot::new(E1);
@@ -1325,7 +1347,7 @@ fn restore_refuses_bad_records() {
     let rec = h.record.clone().unwrap();
     let t = SyncTimers::default();
     let mut newer = rec.clone();
-    newer[0] = 2;
+    newer[0] = RECORD_VERSION + 1;
     assert!(matches!(
         MemberSync::restore(keys(), D, t, &newer),
         Err(Error::UnknownVersion)
