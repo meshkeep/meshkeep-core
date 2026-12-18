@@ -64,10 +64,12 @@ struct World {
     sim: Sim,
     alice: NodeId,
     depot: NodeId,
+    reps: Vec<NodeId>,
 }
 
 /// The chain depot, rep1, then rep2 with two hops; Alice and Bob at its far
-/// end, hidden from each other. Every link loses `loss` each way.
+/// end, hidden from each other. With no hops both are in earshot of the
+/// depot, which then has no area path. Every link loses `loss` each way.
 fn world(seed: u64, hops: usize, loss: f64) -> World {
     let mut sim = Sim::new(SimConfig::new(seed));
     let alice = sim.add_node_with("alice", member([0xa1, 1, 1, 1]), REALISTIC);
@@ -77,32 +79,31 @@ fn world(seed: u64, hops: usize, loss: f64) -> World {
     // The depot is provisioned with the path to the members' area, as an
     // event's depot is, so its idle announcements reach them: a member that
     // has never heard its depot can do nothing else (meshkeep-spec#235).
-    let area = if hops >= 2 {
-        Path::from_wire(0x42, &[0x51, 0x52, 0x61, 0x62])
-    } else {
-        Path::from_wire(0x41, &[0x51, 0x52])
-    }
-    .unwrap();
-    let depot = sim.add_node_with(
-        "depot",
-        DepotNode::new(keys, vec![area], store, None),
-        REALISTIC,
-    );
-    let r1 = sim.add_node("rep1", rep(0x51));
-    sim.link_both(depot, r1, LinkCfg::lossy(loss));
-    let far = if hops >= 2 {
-        let r2 = sim.add_node("rep2", rep(0x61));
-        sim.link_both(r1, r2, LinkCfg::lossy(loss));
-        r2
-    } else {
-        r1
+    let areas = match hops {
+        0 => vec![],
+        1 => vec![Path::from_wire(0x41, &[0x51, 0x52]).unwrap()],
+        _ => vec![Path::from_wire(0x42, &[0x51, 0x52, 0x61, 0x62]).unwrap()],
     };
+    let depot = sim.add_node_with("depot", DepotNode::new(keys, areas, store, None), REALISTIC);
+    let mut reps = Vec::new();
+    let mut far = depot;
+    for n in [0x51, 0x61].into_iter().take(hops) {
+        let r = sim.add_node(if n == 0x51 { "rep1" } else { "rep2" }, rep(n));
+        sim.link_both(far, r, LinkCfg::lossy(loss));
+        reps.push(r);
+        far = r;
+    }
     for n in [alice, bob] {
         sim.link_both(n, far, LinkCfg::lossy(loss));
         sim.with_node::<MemberNode, _>(n, |m, now, rng| ((), m.start(now, rng)));
     }
     sim.run_until(5_000).unwrap();
-    World { sim, alice, depot }
+    World {
+        sim,
+        alice,
+        depot,
+        reps,
+    }
 }
 
 fn say(w: &mut World, text: &str) -> Option<MessageId> {
@@ -200,8 +201,15 @@ fn a_sender_one_or_two_repeaters_out_reaches_stored_on_clean_links() {
 /// good. Now the mark is withdrawn when the depot announces again or after
 /// `CHECK_MAX`, and a path that member sync restores takes a message out of
 /// Held, so every message ends Stored. It can take long (meshkeep-spec#242): the outbox's checks
-/// back off to an hour (worst of 201 seeds: 33096 s through one repeater,
-/// 108141 s through two), so the run is 48 hours and no time is asserted.
+/// back off to an hour (worst of 201 seeds: 63530 s through one repeater,
+/// 115887 s through two), so the run is 48 hours and no time is asserted.
+/// Seeking a depot (meshkeep-spec#236) cannot help a sender beyond earshot
+/// and does not slow her. The worst of 201 through one repeater was 33096 s
+/// before it: seeking draws random numbers and adds attempt values, so each
+/// run goes differently, and the worst of a long tail moves. Over 1501
+/// seeds, before and after: mean 3547 and 3613 s, 99 in 100 within 27052
+/// and 26666 s through one repeater; mean 17175 and 17465 s, 99 in 100
+/// within 102937 and 103029 s through two.
 /// Every tenth seed here; all 201 in the ignored test below.
 #[test]
 fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good() {
@@ -238,4 +246,83 @@ fn forty_reports_in_a_row_are_all_taken_and_all_stored() {
             );
         }
     });
+}
+
+/// meshkeep-spec#236: a sender in earshot of a depot it has never heard,
+/// one packet in five lost on every link. When the flood is lost on its way
+/// to the depot, or both announcements on their way back, she has no path to
+/// check along, and used to wait for the idle announcement, up to 30
+/// minutes. Now the outbox seeks the depot with zero-hop resends from
+/// `CHECK0`, so every seed is Stored inside 40 minutes. Worst of 201 seeds:
+/// 585 s. Not a bound: 2001 seeds reached 1283 s. Before the rule 14 of the
+/// 201 were not Stored in 40 minutes.
+#[test]
+fn a_sender_in_earshot_that_never_heard_the_depot_is_stored_at_one_in_five_lost() {
+    both_ways(|| {
+        let worst = all_stored(SEEDS, 0, 0.2, 1, 40 * 60_000);
+        println!("in earshot, 1 in 5 lost: worst {worst} s");
+    });
+}
+
+/// Prints the table for meshkeep-spec#236: one message, 40 minutes, seeds 0
+/// to 200, with the airtime each kind of node spends per run.
+/// `cargo test -p meshkeep-sim --test outbox seek_evidence -- --ignored --nocapture`.
+/// `MK_SEEDS=2000` runs seeds 0 to 2000, as the figures in the spec's
+/// airtime.md and ADR 0038 were.
+#[test]
+#[ignore = "evidence table, a minute or two"]
+fn seek_evidence() {
+    println!("hops loss  stored   p50 s  p99 s  max s  sender air s  repeater air s  depot air s");
+    for (hops, loss) in [
+        (0, 0.0),
+        (0, 0.1),
+        (0, 0.2),
+        (0, 1.0),
+        (1, 0.0),
+        (1, 0.2),
+        (2, 0.0),
+        (2, 0.2),
+    ] {
+        let last: u64 = std::env::var("MK_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(*SEEDS.end());
+        let n = (last + 1) as f64;
+        let mut secs = Vec::new();
+        let (mut a, mut r, mut d) = (0u64, 0u64, 0u64);
+        for seed in 0..=last {
+            let mut w = world(seed, hops, loss);
+            let id = say(&mut w, "report").expect("the outbox takes it");
+            let at = w.sim.now();
+            w.sim.run_for(40 * 60_000).unwrap();
+            if let Some((_, t, s)) = last_states(&w).iter().find(|(m, _, _)| *m == id)
+                && stored(s)
+            {
+                secs.push((t - at).div_ceil(1000));
+            }
+            a += w.sim.stats(w.alice).tx_airtime_ms;
+            r += w
+                .reps
+                .iter()
+                .map(|&x| w.sim.stats(x).tx_airtime_ms)
+                .sum::<u64>();
+            d += w.sim.stats(w.depot).tx_airtime_ms;
+        }
+        secs.sort_unstable();
+        let pct = |p: usize| {
+            let i = (secs.len() * p / 100).min(secs.len().saturating_sub(1));
+            secs.get(i).map_or("-".to_string(), |s| s.to_string())
+        };
+        println!(
+            "{hops:>4} {loss:>4.1} {:>3}/{:<3} {:>6} {:>6} {:>6} {:>13.2} {:>15.2} {:>12.2}",
+            secs.len(),
+            n,
+            pct(50),
+            pct(99),
+            pct(100),
+            a as f64 / 1000.0 / n,
+            r as f64 / 1000.0 / n,
+            d as f64 / 1000.0 / n,
+        );
+    }
 }
