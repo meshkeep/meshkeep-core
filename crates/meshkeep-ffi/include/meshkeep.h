@@ -452,7 +452,9 @@ typedef struct {
   uint32_t size;
   void *ctx;
   /*
-   Fill `len` bytes from the hardware random source.
+   Fill `len` bytes from a cryptographic random source. Must give true
+   random bytes from the first call: the core draws keys and nonces from
+   this hook.
    */
   void (*random)(void*, uint8_t*, size_t);
   /*
