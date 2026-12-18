@@ -216,7 +216,7 @@ const CRC_TABLE: [u32; 256] = {
     t
 };
 
-fn crc_update(crc: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
     for &b in data {
         c = CRC_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
