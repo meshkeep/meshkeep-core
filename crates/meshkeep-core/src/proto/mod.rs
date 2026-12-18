@@ -21,9 +21,12 @@
 //! write is answered `ok`.
 
 pub mod client;
+pub mod journal;
 pub mod pbkdf2;
 mod writer;
 
+#[cfg(test)]
+mod journal_tests;
 #[cfg(test)]
 mod tests;
 
