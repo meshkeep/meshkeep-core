@@ -19,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 8
+#define MK_ABI_MINOR 9
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -249,7 +249,8 @@ typedef struct mk_core mk_core;
 /*
  The first format byte of the format 2 command and event encoding. A
  format 2 member command and event carry the channel hash after the kind.
- The node still emits format 1 events until it takes the member role.
+ A node with `max_member_channels` 0 emits format 1 events; with the
+ member role it emits format 2 events.
  */
 #define MK_FORMAT_2 130
 
@@ -510,6 +511,14 @@ typedef struct {
    callbacks or none.
    */
   const mk_ceiling_ops *ceiling;
+  /*
+   Added in ABI 0.9. Most member channels the radio holds, 0 to 4. 0
+   means no member role and exact ABI 0.8 behaviour, so a depot never
+   takes a member op; companion images pass 2. More than 4 is
+   `MK_ERR_ARG`. A join past the limit, or whose channel hash clashes
+   with a held channel's and has a different secret, is `MK_ERR_FULL`.
+   */
+  uint32_t max_member_channels;
 } mk_platform;
 
 /*

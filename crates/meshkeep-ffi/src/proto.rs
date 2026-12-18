@@ -8,7 +8,7 @@ use meshkeep_core::proto::{Backend, ChannelRead, DepotInfo, HelloInfo};
 use rand_core::RngCore;
 
 use crate::node::Node;
-use crate::{MK_CAP_DEPOT, MK_CAP_MEMBER_SYNC, MK_CAP_OUTBOX, codec, mk_abi_version};
+use crate::{MK_CAP_DEPOT, MK_CAP_MEMBER_SYNC, MK_CAP_OUTBOX, mk_abi_version};
 
 /// Capability bits of a node with these roles.
 pub fn capabilities(roles: u8) -> u64 {
@@ -36,8 +36,8 @@ impl<R: RngCore> Backend for Node<R> {
         HelloInfo {
             abi_version: mk_abi_version(),
             capabilities: capabilities(self.roles()),
-            command_version: codec::FORMAT,
-            event_version: codec::FORMAT,
+            command_version: self.format(),
+            event_version: self.format(),
             roles: self.roles(),
             faults: self.faults(),
             clock: 0,

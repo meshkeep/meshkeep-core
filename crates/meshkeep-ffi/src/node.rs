@@ -1,11 +1,16 @@
-//! The node: one member and the depots of one radio, behind the call
-//! pattern of the core interface (`docs/core-interface.md`, "The facade").
+//! The node: the member channels and the depots of one radio, behind the
+//! call pattern of the core interface (`docs/core-interface.md`, "The
+//! facade").
 //!
 //! The core has a member facade and a depot per channel but no single
 //! facade yet, so this composes them: it holds the one persist-in-flight
-//! rule across both, orders outputs before transmits, buffers restored
-//! records until their machine exists, and keeps the depot channels on one
-//! shared log. It makes no protocol decisions.
+//! rule across all of them, orders outputs before transmits, buffers
+//! restored records until their machine exists, and keeps the depot channels
+//! on one shared log. It makes no protocol decisions.
+//!
+//! With `max_member_channels` 0 the node is the ABI 0.8 single member and
+//! format 1 events. With 1 to 4 it holds that many members keyed by channel
+//! hash, built with the radio memory profile, and emits format 2 events.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -21,12 +26,12 @@ use meshkeep_core::depot::{
 };
 use meshkeep_core::raw::PT_GRP_DATA;
 use meshkeep_core::{
-    ChannelSecret, DepotId, Error, Invite, Member, MemberConfig, MemberKeys, MemberOutput,
-    MemberTerms, Now, RawPacket, RecordKey,
+    ChannelSecret, DepotId, Error, Invite, Member, MemberConfig, MemberKeys, MemberLimits,
+    MemberOutput, MemberTerms, Now, RawPacket, RecordKey,
 };
 use rand_core::RngCore;
 
-use meshkeep_core::api::Command;
+use meshkeep_core::api::{Command, Event as ApiEvent, FORMAT_2};
 
 use crate::codec;
 use crate::rt::PlatformRng;
@@ -73,7 +78,10 @@ pub struct Tx {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Src {
+    /// The legacy ABI 0.8 member (max_member_channels 0).
     Member,
+    /// A member channel in `members`, by slot.
+    Slot(u8),
     Depot(DepotId),
     /// A record delete: nothing to answer.
     None,
@@ -88,6 +96,12 @@ struct Chan {
     id: DepotId,
     hash: u8,
     depot: Depot<Shared>,
+}
+
+struct MemberSlot {
+    hash: u8,
+    secret: ChannelSecret,
+    member: Box<Member>,
 }
 
 /// Counters for `mk_status`.
@@ -107,14 +121,24 @@ pub struct Node<R: RngCore> {
     log_cap: Option<usize>,
     /// Most channels this depot provisions (1 to `MAX_CHANNELS`).
     pub max_channels: usize,
+    /// Most member channels: 0 is the ABI 0.8 single member, 1 to 4 the
+    /// member role (`mk_platform.max_member_channels`).
+    pub max_member_channels: usize,
     needed: usize,
     started: Option<Now>,
-    /// Boxed: a member is several KB, and `Node` lives in a static that
-    /// `mk_init` builds on the stack first.
+    /// Legacy ABI 0.8 member (`max_member_channels` 0). Boxed: a member is
+    /// several KB, and `Node` lives in a static that `mk_init` builds on the
+    /// stack first.
     member: Option<Box<Member>>,
     member_secret: Option<ChannelSecret>,
     member_hash: Option<u8>,
+    /// Member records: with the member role the keys keep the channel hash
+    /// in id byte 15 until they are given to a member.
     member_records: Vec<(RecordKey, Vec<u8>)>,
+    /// Member channels in slot order (`max_member_channels` 1 to 4).
+    members: Vec<MemberSlot>,
+    /// Next member channel to ask for a transmit, for round-robin.
+    member_tx_next: usize,
     depot_records: Vec<(DepotId, DepotPersist)>,
     log: Option<Rc<RefCell<Log>>>,
     chans: Vec<Chan>,
@@ -140,12 +164,15 @@ impl<R: RngCore> Node<R> {
             geometry,
             log_cap,
             max_channels: MAX_CHANNELS,
+            max_member_channels: 0,
             needed: 0,
             started: None,
             member: None,
             member_secret: None,
             member_hash: None,
             member_records: Vec::new(),
+            members: Vec::new(),
+            member_tx_next: 0,
             depot_records: Vec::new(),
             log: None,
             chans: Vec::new(),
@@ -164,6 +191,20 @@ impl<R: RngCore> Node<R> {
         code
     }
 
+    /// True with `mk_platform.max_member_channels` 1 to 4.
+    pub fn member_role(&self) -> bool {
+        self.max_member_channels != 0
+    }
+
+    /// The event format this node emits.
+    pub fn format(&self) -> u8 {
+        if self.member_role() {
+            FORMAT_2
+        } else {
+            codec::FORMAT
+        }
+    }
+
     /// One stored record, before `start`.
     pub fn restore(&mut self, key: &RecordKey, value: &[u8]) -> Result<(), i32> {
         if self.started.is_some() {
@@ -173,15 +214,34 @@ impl<R: RngCore> Node<R> {
             meshkeep_core::member::CLASS_STREAM
             | meshkeep_core::member::CLASS_MESSAGE
             | meshkeep_core::member::CLASS_SYNC => {
-                self.member_records.retain(|(k, _)| k != key);
-                self.member_records.push((*key, value.to_vec()));
-                // A member built by an earlier invite gets it too. A newer
-                // format is refused here and again by `start`.
-                if let Some(m) = &mut self.member {
-                    m.restore(key, value).map_err(|e| {
-                        self.counters.last_error = code(&e);
-                        code(&e)
-                    })?;
+                if self.member_role() {
+                    // The channel hash in id byte 15 routes the record; the
+                    // member sees the key without it.
+                    self.member_records.retain(|(k, _)| k != key);
+                    self.member_records.push((*key, value.to_vec()));
+                    let hash = key.id[15];
+                    let mut clean = *key;
+                    clean.id[15] = 0;
+                    let result = match self.members.iter_mut().find(|s| s.hash == hash) {
+                        Some(slot) => slot.member.restore(&clean, value).err(),
+                        None => None,
+                    };
+                    if let Some(e) = result {
+                        let c = code(&e);
+                        self.counters.last_error = c;
+                        return Err(c);
+                    }
+                } else {
+                    self.member_records.retain(|(k, _)| k != key);
+                    self.member_records.push((*key, value.to_vec()));
+                    // A member built by an earlier invite gets it too. A newer
+                    // format is refused here and again by `start`.
+                    if let Some(m) = &mut self.member {
+                        m.restore(key, value).map_err(|e| {
+                            self.counters.last_error = code(&e);
+                            code(&e)
+                        })?;
+                    }
                 }
                 Ok(())
             }
@@ -201,7 +261,22 @@ impl<R: RngCore> Node<R> {
         if self.started.is_some() {
             return Err(self.fail(MK_ERR_STATE));
         }
-        if let Some(m) = &mut self.member {
+        if self.member_role() {
+            for i in 0..self.members.len() {
+                if let Err(e) = self.members[i].member.start(now, &mut self.rng) {
+                    let c = code(&e);
+                    self.counters.last_error = c;
+                    return Err(c);
+                }
+            }
+            // Boot is the connect: every started member gets the zero-hop
+            // resend and the reconnect (G9).
+            for i in 0..self.members.len() {
+                self.members[i]
+                    .member
+                    .companion_connected(now, &mut self.rng);
+            }
+        } else if let Some(m) = &mut self.member {
             m.start(now, &mut self.rng).map_err(|e| {
                 self.counters.last_error = code(&e);
                 code(&e)
@@ -260,6 +335,38 @@ impl<R: RngCore> Node<R> {
             valid_until: invite.valid_until,
             region,
         };
+        if self.member_role() {
+            let hash = meshkeep_core::channel_hash(&invite.secret);
+            if let Some(i) = self.members.iter().position(|s| s.hash == hash) {
+                if self.members[i].secret.0 != invite.secret.0 {
+                    return Err(MK_ERR_FULL);
+                }
+                if self.started.is_none() {
+                    let m = self.build_member_for(hash, &invite, terms);
+                    self.members[i].member = m;
+                    return Ok(());
+                }
+                self.members[i]
+                    .member
+                    .invite_changed(now, terms, &mut self.rng)
+                    .map_err(|e| code(&e))?;
+                return Ok(());
+            }
+            if self.members.len() >= self.max_member_channels {
+                return Err(MK_ERR_FULL);
+            }
+            let mut m = self.build_member_for(hash, &invite, terms);
+            if self.started.is_some() {
+                m.start(now, &mut self.rng).map_err(|e| code(&e))?;
+                m.companion_connected(now, &mut self.rng);
+            }
+            self.members.push(MemberSlot {
+                hash,
+                secret: invite.secret,
+                member: m,
+            });
+            return Ok(());
+        }
         if let Some(secret) = &self.member_secret {
             if secret.0 != invite.secret.0 {
                 return Err(MK_ERR_STATE);
@@ -292,6 +399,24 @@ impl<R: RngCore> Node<R> {
             // A damaged record is skipped by the member; a newer one makes
             // start refuse, which is how it is reported.
             let _ = m.restore(k, v);
+        }
+        m
+    }
+
+    /// A member channel on the radio memory profile, with the records for
+    /// its channel hash and the key cleared of that hash.
+    #[inline(never)]
+    fn build_member_for(&self, hash: u8, invite: &Invite, terms: MemberTerms) -> Box<Member> {
+        let mut cfg = MemberConfig::new(MemberKeys::derive(&invite.secret), self.own_prefix, terms);
+        cfg.limits = MemberLimits::radio();
+        let mut m = new_member(cfg);
+        for (k, v) in &self.member_records {
+            if k.id[15] != hash {
+                continue;
+            }
+            let mut clean = *k;
+            clean.id[15] = 0;
+            let _ = m.restore(&clean, v);
         }
         m
     }
@@ -472,21 +597,70 @@ impl<R: RngCore> Node<R> {
             return Err(self.fail(MK_ERR_STATE));
         }
         let c = Command::decode(cmd).map_err(|e| self.fail(code(&e)))?;
-        let m = self.member.as_mut().ok_or(MK_ERR_STATE);
-        let m = match m {
-            Ok(m) => m,
-            Err(c) => return Err(self.fail(c)),
+        if !self.member_role() {
+            let m = self.member.as_mut().ok_or(MK_ERR_STATE);
+            let m = match m {
+                Ok(m) => m,
+                Err(c) => return Err(self.fail(c)),
+            };
+            let r = match c {
+                Command::Send { text, .. } => m.send(now, text, &mut self.rng).map(|_| ()),
+                Command::Discard { id, .. } => m.discard(now, id, &mut self.rng),
+                Command::TryAgain { id, .. } => m.retry(now, id, &mut self.rng),
+                Command::FetchHistory { depot, .. } => m.fetch_older(now, depot, &mut self.rng),
+                Command::Transmitted { handle } => {
+                    m.transmitted(now, handle, &mut self.rng);
+                    Ok(())
+                }
+                // ReportState is #313.
+                Command::ReportState { .. } => Ok(()),
+            };
+            return r.map_err(|e| self.fail(code(&e)));
+        }
+        if let Command::Transmitted { handle } = c {
+            let slot = (handle >> 30) as usize;
+            let Some(s) = self.members.get_mut(slot) else {
+                return Err(self.fail(MK_ERR_INPUT));
+            };
+            s.member
+                .transmitted(now, handle & 0x3fff_ffff, &mut self.rng);
+            return Ok(());
+        }
+        if let Command::ReportState { all: true, .. } = c {
+            if self.members.is_empty() {
+                return Err(self.fail(MK_ERR_STATE));
+            }
+            return Ok(());
+        }
+        let ch = match c {
+            Command::Send { channel, .. }
+            | Command::Discard { channel, .. }
+            | Command::TryAgain { channel, .. }
+            | Command::FetchHistory { channel, .. }
+            | Command::ReportState { channel, .. } => channel,
+            Command::Transmitted { .. } => unreachable!(),
         };
+        let idx = match ch {
+            Some(ch) => match self.members.iter().position(|s| s.hash == ch) {
+                Some(i) => i,
+                None => return Err(self.fail(MK_ERR_INPUT)),
+            },
+            None => {
+                if self.members.len() == 1 {
+                    0
+                } else {
+                    return Err(self.fail(MK_ERR_INPUT));
+                }
+            }
+        };
+        let m = &mut self.members[idx].member;
         let r = match c {
             Command::Send { text, .. } => m.send(now, text, &mut self.rng).map(|_| ()),
             Command::Discard { id, .. } => m.discard(now, id, &mut self.rng),
             Command::TryAgain { id, .. } => m.retry(now, id, &mut self.rng),
             Command::FetchHistory { depot, .. } => m.fetch_older(now, depot, &mut self.rng),
-            Command::Transmitted { handle } => {
-                m.transmitted(now, handle, &mut self.rng);
-                Ok(())
-            }
-            // Format 2 routing is #311; ReportState is #313.
+            Command::Transmitted { .. } => unreachable!(),
+            // ReportState is #313.
             Command::ReportState { .. } => Ok(()),
         };
         r.map_err(|e| self.fail(code(&e)))
@@ -505,12 +679,25 @@ impl<R: RngCore> Node<R> {
         let hash_in = (pkt.payload_type == PT_GRP_DATA)
             .then(|| pkt.payload.first().copied())
             .flatten();
-        if let Some(m) = &mut self.member {
+        let meta = meshkeep_core::RxMeta {
+            snr_x4,
+            rssi: rssi.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8,
+        };
+        if self.member_role() {
+            for i in 0..self.members.len() {
+                let hash = self.members[i].hash;
+                let before = self.members[i].member.status();
+                let decoded =
+                    self.members[i]
+                        .member
+                        .on_rx_with(now, raw, Some(meta), &mut self.rng);
+                let after = self.members[i].member.status();
+                let acted = (after.outputs_waiting, after.tx_waiting, after.unsaved)
+                    != (before.outputs_waiting, before.tx_waiting, before.unsaved);
+                taken |= decoded && (acted || hash_in.is_some() && hash_in == Some(hash));
+            }
+        } else if let Some(m) = &mut self.member {
             let before = m.status();
-            let meta = meshkeep_core::RxMeta {
-                snr_x4,
-                rssi: rssi.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8,
-            };
             let decoded = m.on_rx_with(now, raw, Some(meta), &mut self.rng);
             let after = m.status();
             let acted = (after.outputs_waiting, after.tx_waiting, after.unsaved)
@@ -536,7 +723,11 @@ impl<R: RngCore> Node<R> {
         if self.started.is_none() {
             return Err(self.fail(MK_ERR_STATE));
         }
-        if let Some(m) = &mut self.member {
+        if self.member_role() {
+            for i in 0..self.members.len() {
+                self.members[i].member.tick(now, &mut self.rng);
+            }
+        } else if let Some(m) = &mut self.member {
             m.tick(now, &mut self.rng);
         }
         for i in 0..self.chans.len() {
@@ -550,7 +741,13 @@ impl<R: RngCore> Node<R> {
     pub fn next_deadline(&self) -> Option<u64> {
         let mut d: Option<u64> = None;
         let mut take = |t: u64| d = Some(d.map_or(t, |x| x.min(t)));
-        if let Some(t) = self.member.as_deref().and_then(Member::next_deadline) {
+        if self.member_role() {
+            for s in &self.members {
+                if let Some(t) = s.member.next_deadline() {
+                    take(t);
+                }
+            }
+        } else if let Some(t) = self.member.as_deref().and_then(Member::next_deadline) {
             take(t);
         }
         for c in &self.chans {
@@ -590,11 +787,20 @@ impl<R: RngCore> Node<R> {
                 }
                 DepotOutput::StateChanged(s) => {
                     let hash = self.chans.iter().find(|c| c.id == id).map_or(0, |c| c.hash);
+                    let value = if self.member_role() {
+                        ApiEvent::DepotState {
+                            channel: Some(hash),
+                            state: s,
+                        }
+                        .encode()
+                    } else {
+                        codec::depot_state_event(hash, s)
+                    };
                     self.out.push_back(Held {
                         out: Output {
                             kind: MK_OUT_EVENT,
                             key: [0; 17],
-                            value: codec::depot_state_event(hash, s),
+                            value,
                         },
                         src: Src::None,
                     });
@@ -604,12 +810,34 @@ impl<R: RngCore> Node<R> {
     }
 
     fn output_waiting(&self) -> bool {
-        self.held_out.is_some()
-            || !self.out.is_empty()
-            || self
-                .member
+        if self.held_out.is_some() || !self.out.is_empty() {
+            return true;
+        }
+        if self.member_role() {
+            self.members
+                .iter()
+                .any(|s| s.member.status().outputs_waiting > 0)
+        } else {
+            self.member
                 .as_ref()
                 .is_some_and(|m| m.status().outputs_waiting > 0)
+        }
+    }
+
+    fn next_member_output(&mut self) -> Option<(Option<u8>, MemberOutput)> {
+        if self.member_role() {
+            for i in 0..self.members.len() {
+                if let Some(o) = self.members[i].member.poll_output() {
+                    return Some((Some(i as u8), o));
+                }
+            }
+            None
+        } else {
+            self.member
+                .as_deref_mut()
+                .and_then(Member::poll_output)
+                .map(|o| (None, o))
+        }
     }
 
     /// The next output. After a persist nothing more comes until
@@ -623,24 +851,44 @@ impl<R: RngCore> Node<R> {
                 Some(h) => Some(h),
                 None => {
                     let mut held = None;
-                    while let Some(o) = self.member.as_deref_mut().and_then(Member::poll_output) {
+                    while let Some((slot, o)) = self.next_member_output() {
                         held = match o {
-                            MemberOutput::Persist { key, value } => Some(Held {
-                                out: Output {
-                                    kind: MK_OUT_PERSIST,
-                                    key: key_bytes(key.class, &key.id),
-                                    value,
-                                },
-                                src: Src::Member,
-                            }),
-                            MemberOutput::Event(e) => codec::member_event(&e).map(|value| Held {
-                                out: Output {
-                                    kind: MK_OUT_EVENT,
-                                    key: [0; 17],
-                                    value,
-                                },
-                                src: Src::None,
-                            }),
+                            MemberOutput::Persist { key, value } => {
+                                let mut kb = key_bytes(key.class, &key.id);
+                                let src = match slot {
+                                    Some(i) => {
+                                        kb[16] = self.members[usize::from(i)].hash;
+                                        Src::Slot(i)
+                                    }
+                                    None => Src::Member,
+                                };
+                                Some(Held {
+                                    out: Output {
+                                        kind: MK_OUT_PERSIST,
+                                        key: kb,
+                                        value,
+                                    },
+                                    src,
+                                })
+                            }
+                            MemberOutput::Event(e) => {
+                                let value = match slot {
+                                    Some(i) => encode_member_event(
+                                        &e,
+                                        Some(self.members[usize::from(i)].hash),
+                                        FORMAT_2,
+                                    ),
+                                    None => codec::member_event(&e),
+                                };
+                                value.map(|value| Held {
+                                    out: Output {
+                                        kind: MK_OUT_EVENT,
+                                        key: [0; 17],
+                                        value,
+                                    },
+                                    src: Src::None,
+                                })
+                            }
                         };
                         if held.is_some() {
                             break;
@@ -674,6 +922,11 @@ impl<R: RngCore> Node<R> {
                     m.persist_done(now, ok);
                 }
             }
+            Src::Slot(i) => {
+                if let Some(s) = self.members.get_mut(usize::from(i)) {
+                    s.member.persist_done(now, ok);
+                }
+            }
             Src::Depot(h) => {
                 if let Some(i) = self.chans.iter().position(|c| c.id == h) {
                     let outs = self.chans[i]
@@ -697,15 +950,34 @@ impl<R: RngCore> Node<R> {
             return Ok(None);
         }
         if self.held_tx.is_none() {
-            self.held_tx = if let Some((p, raw, from)) = self.tx.pop_front() {
-                Some(Tx {
+            if let Some((p, raw, from)) = self.tx.pop_front() {
+                self.held_tx = Some(Tx {
                     raw,
                     class: p as u8,
                     handle: None,
                     from: Some(from),
-                })
+                });
+            } else if self.member_role() {
+                let n = self.members.len();
+                let mut held = None;
+                for k in 0..n {
+                    let i = (self.member_tx_next + k) % n;
+                    if let Some(t) = self.members[i].member.poll_transmit(now) {
+                        let handle = t.handle.map(|h| ((i as u32) << 30) | (h & 0x3fff_ffff));
+                        self.member_tx_next = (i + 1) % n;
+                        held = Some(Tx {
+                            raw: t.raw,
+                            class: TX_MEMBER,
+                            handle,
+                            from: None,
+                        });
+                        break;
+                    }
+                }
+                self.held_tx = held;
             } else {
-                self.member
+                self.held_tx = self
+                    .member
                     .as_mut()
                     .and_then(|m| m.poll_transmit(now))
                     .map(|t| Tx {
@@ -713,8 +985,8 @@ impl<R: RngCore> Node<R> {
                         class: TX_MEMBER,
                         handle: t.handle,
                         from: None,
-                    })
-            };
+                    });
+            }
         }
         let Some(t) = self.held_tx.as_ref() else {
             return Ok(None);
@@ -749,11 +1021,30 @@ impl<R: RngCore> Node<R> {
     }
 
     pub fn roles(&self) -> u8 {
-        u8::from(self.member.is_some()) | (u8::from(!self.chans.is_empty()) << 1)
+        u8::from(self.member_role() || self.member.is_some())
+            | (u8::from(!self.chans.is_empty()) << 1)
     }
 
     pub fn member_status(&self) -> Option<meshkeep_core::member::MemberStatus> {
-        self.member.as_deref().map(Member::status)
+        if !self.member_role() {
+            return self.member.as_deref().map(Member::status);
+        }
+        if self.members.is_empty() {
+            return None;
+        }
+        let mut s = meshkeep_core::member::MemberStatus::default();
+        for slot in &self.members {
+            let m = slot.member.status();
+            s.started |= m.started;
+            s.storage_fault |= m.storage_fault;
+            s.outputs_waiting = s.outputs_waiting.saturating_add(m.outputs_waiting);
+            s.tx_waiting = s.tx_waiting.saturating_add(m.tx_waiting);
+            s.unsaved = s.unsaved.saturating_add(m.unsaved);
+            s.outbox_messages = s.outbox_messages.saturating_add(m.outbox_messages);
+            s.tx_dropped = s.tx_dropped.saturating_add(m.tx_dropped);
+            s.events_dropped = s.events_dropped.saturating_add(m.events_dropped);
+        }
+        Some(s)
     }
 
     /// Depot channels in slot order.
@@ -884,4 +1175,36 @@ pub fn record_key(bytes: &[u8; 17]) -> RecordKey {
         class: bytes[0],
         id,
     }
+}
+
+/// A member event at `format`, with the member channel in format 2.
+fn encode_member_event(
+    e: &meshkeep_core::MemberEvent,
+    ch: Option<u8>,
+    format: u8,
+) -> Option<Vec<u8>> {
+    if format != FORMAT_2 {
+        return codec::member_event(e);
+    }
+    let mut ev = ApiEvent::from(e);
+    match &mut ev {
+        ApiEvent::Queued { channel, .. }
+        | ApiEvent::State { channel, .. }
+        | ApiEvent::Refused { channel, .. }
+        | ApiEvent::DepotNotStoring { channel, .. }
+        | ApiEvent::DepotStoring { channel, .. }
+        | ApiEvent::Heard { channel, .. }
+        | ApiEvent::Message { channel, .. }
+        | ApiEvent::Gap { channel, .. }
+        | ApiEvent::InviteUpdate { channel, .. }
+        | ApiEvent::CheckedAt { channel, .. }
+        | ApiEvent::DepotState { channel, .. }
+        | ApiEvent::EarlierOnDepot { channel, .. }
+        | ApiEvent::Channel { channel, .. }
+        | ApiEvent::ChannelRemoved { channel }
+        | ApiEvent::References { channel, .. }
+        | ApiEvent::ReportDone { channel, .. } => *channel = ch,
+        ApiEvent::StorageFault | ApiEvent::StorageRecovered => {}
+    }
+    Some(ev.encode())
 }
