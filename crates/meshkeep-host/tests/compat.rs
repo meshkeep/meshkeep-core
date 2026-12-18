@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use meshkeep_companion::FakeClock;
 use meshkeep_core::ChannelSecret;
-use meshkeep_host::bench::compat::{self, Compat};
+use meshkeep_host::bench::compat::{self, Compat, Heard};
 use meshkeep_host::bench::fake::{FakeAir, FakeSettings};
 use meshkeep_host::bench::{BenchFile, Connector, Nodes, Outcome, Planned, Scenario, Verdict, run};
 use meshkeep_host::clock::HostClock;
@@ -351,4 +351,97 @@ async fn a_cli_transmit_rereads_the_settings_first() {
             .any(|l| l.starts_with("set") || l == "reboot" || l.starts_with("tempradio"))
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The companion's rx log from the first bench run (2026-12-18): stock repeater key c858..,
+/// depot key 1827..., depot ID 08829348, depot adverts with flags 0x92 and a zero location block.
+fn fixture() -> Vec<Heard> {
+    include_str!("fixtures/compat-run-1.txt")
+        .lines()
+        .map(|l| {
+            let t: u64 = l
+                .strip_prefix("companion heard at ")
+                .and_then(|r| r.split(' ').next())
+                .unwrap()
+                .parse()
+                .unwrap();
+            let hex = l.rsplit(": ").next().unwrap();
+            let raw = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            Heard::new(t, raw)
+        })
+        .collect()
+}
+
+const REP_KEY0: u8 = 0xc8;
+
+#[test]
+fn the_real_runs_announcements_are_found_and_the_forward_is_through_the_stock_repeater() {
+    let heard = fixture();
+    assert!(heard.iter().all(|h| h.pkt.is_some()));
+    let anns = compat::announcements(&heard);
+    assert_eq!(anns.len(), 5);
+    assert!(
+        anns.iter()
+            .all(|(_, a)| a.depot == [0x08, 0x82, 0x93, 0x48])
+    );
+    assert_eq!(anns[0].1.counter, 1);
+    assert_eq!(
+        compat::forwarded_via(&anns, &[REP_KEY0]),
+        Some((260_648, 261_589))
+    );
+    // No announcement went along some other hash.
+    assert_eq!(compat::forwarded_via(&anns, &[0x99]), None);
+}
+
+#[test]
+fn the_real_runs_depot_adverts_differed_from_stock_only_in_flags_and_location() {
+    let heard = fixture();
+    let advert = |first: u8, flood: bool| {
+        heard
+            .iter()
+            .filter_map(|h| h.pkt.clone())
+            .find(|p| {
+                p.payload_type == 4
+                    && p.payload[0] == first
+                    && p.path.hops() == 0
+                    && (p.route == meshkeep_core::Route::Direct) != flood
+            })
+            .unwrap()
+    };
+    let stock = advert(REP_KEY0, true);
+    let depot = advert(0x18, true);
+    let d = compat::compare_adverts(&stock, &depot);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(
+        d[0].contains("flags and location 82 vs 920000000000000000"),
+        "{d:?}"
+    );
+    assert!(!compat::compare_adverts(&advert(REP_KEY0, false), &advert(0x18, false)).is_empty());
+    // With the depot on policy none its advert is the stock form: flags 0x82, no block.
+    let mut fixed = depot.clone();
+    let name: Vec<u8> = fixed.payload[109..].to_vec();
+    fixed.payload.truncate(100);
+    fixed.payload.push(0x82).unwrap();
+    fixed.payload.extend_from_slice(&name).unwrap();
+    assert!(compat::compare_adverts(&stock, &fixed).is_empty());
+    // The stock repeater relayed the depot advert as it should.
+    let relay = heard
+        .iter()
+        .filter_map(|h| h.pkt.as_ref())
+        .find(|p| p.payload_type == 4 && p.payload[0] == 0x18 && p.path.bytes() == [REP_KEY0])
+        .unwrap();
+    assert!(compat::compare_relays(&depot, relay).is_empty());
+}
+
+#[test]
+fn announcements_from_another_depot_id_do_not_count() {
+    let heard = fixture();
+    let anns = compat::announcements(&heard);
+    let ours: Vec<_> = anns
+        .iter()
+        .filter(|(_, a)| a.depot == [1, 2, 3, 4])
+        .collect();
+    assert!(ours.is_empty());
 }

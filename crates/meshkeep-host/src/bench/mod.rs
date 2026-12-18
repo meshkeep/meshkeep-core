@@ -1227,7 +1227,8 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
             )
             .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
             run(
-                &mut compat::Compat::new(clock.unix(), invite.secret),
+                &mut compat::Compat::new(clock.unix(), invite.secret)
+                    .with_depots(invite.depots.iter().map(|d| d.0).collect()),
                 &bench,
                 RealConnector,
                 clock,
