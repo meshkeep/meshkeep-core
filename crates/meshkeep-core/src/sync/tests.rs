@@ -1429,42 +1429,178 @@ fn garbage_never_panics_and_memory_stays_bounded() {
 }
 
 #[test]
-fn smaller_known_never_refetches_a_held_packet_in_the_catch_up_window() {
-    // The radio profile's known is 256, well above 2 * CATCHUP_LORA. Even a
-    // configured known below that floor is raised, so every held packet in
-    // the newest 64 is still remembered as held.
-    for known in [256usize, 8] {
-        let limits = SyncLimits {
-            known,
+fn known_covers_the_catch_up_window_until_further_prefixes_evict_it() {
+    // A configured known below 2 * CATCHUP_LORA is raised to that floor, so
+    // one complete window of held packets (two known entries each, the
+    // content hash and attempt 0 prefix) fits without evicting itself. With
+    // no further prefixes noted, the whole window stays known.
+    let mut d = Depot::new(E1);
+    d.fill(0, 500);
+    let mut h = H::with(MemberSync::with_limits(
+        keys(),
+        D,
+        prompt(),
+        SyncLimits {
+            known: 8,
             attempts: 256,
             lacking: 64,
-        };
-        let mut h = H::with(MemberSync::with_limits(keys(), D, prompt(), limits));
-        let mut d = Depot::new(E1);
-        d.fill(0, 500);
-        // Hold every packet of the newest 64 (indices 437 to 500).
-        for p in &d.store[436..500] {
-            h.heard(&flood(p));
-        }
-        assert_eq!(h.ms.known.len(), 64, "one entry per held attempt-0 packet");
-        let out = h.heard(&d.announce(0));
-        let (_, req, _) = d.request_in(&out).expect("a confirming list");
-        assert!(matches!(req.op, Op::List { since: 432, .. }));
-        let all = converse(&mut h, &d, out);
-        for o in &all {
-            if let Some((_, req, _)) = d.request_in(core::slice::from_ref(o)) {
-                assert!(
-                    !matches!(req.op, Op::Get { .. }),
-                    "known {known}: fetched a held packet: {:?}",
-                    req.op
-                );
-            }
-        }
-        assert_eq!(delivered(&all).len(), 0);
-        assert_eq!(h.ms.lacking().count(), 0);
-        assert_eq!(h.ms.cursor(), 500);
-        assert_eq!(h.ms.state(), SyncState::Idle);
+        },
+    ));
+    assert_eq!(h.ms.test_limits().known, 128);
+    for p in &d.store[436..500] {
+        let rec = channel::open(&keys(), p).unwrap();
+        let held = message::attempt(&keys(), &rec, 1).unwrap().0;
+        h.heard(&flood(&held));
     }
+    assert_eq!(h.ms.known.len(), 128, "two entries per held packet");
+    let out = h.heard(&d.announce(0));
+    let (_, req, _) = d.request_in(&out).expect("a confirming list");
+    assert!(matches!(req.op, Op::List { since: 432, .. }));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(delivered(&all).len(), 0);
+    assert_eq!(h.ms.lacking().count(), 0);
+    assert_eq!(h.ms.state(), SyncState::Idle);
+
+    // The real condition: with the radio known of 256 and a window filling
+    // 128 entries, 128 further prefixes still fit (known - 2 *
+    // CATCHUP_LORA) and the held packets are not fetched.
+    let mut d = Depot::new(E1);
+    d.fill(0, 500);
+    let mut h = H::with(MemberSync::with_limits(
+        keys(),
+        D,
+        prompt(),
+        SyncLimits {
+            known: 256,
+            attempts: 256,
+            lacking: 64,
+        },
+    ));
+    for p in &d.store[436..500] {
+        let rec = channel::open(&keys(), p).unwrap();
+        let held = message::attempt(&keys(), &rec, 1).unwrap().0;
+        h.heard(&flood(&held));
+    }
+    for i in 0..128u32 {
+        h.input(SyncInput::PacketHeld {
+            hash: crate::types::PacketHash([0x70, (i >> 8) as u8, i as u8, 0x5a, 0, 0, 0, 0]),
+        });
+    }
+    assert_eq!(h.ms.known.len(), 256);
+    let out = h.heard(&d.announce(0));
+    let all = converse(&mut h, &d, out);
+    assert_eq!(delivered(&all).len(), 0);
+    assert_eq!(h.ms.lacking().count(), 0);
+
+    // Beyond that slack, packets the depot never stored push the window
+    // out: with radio known 256, holding the newest 64 (one entry each)
+    // and then noting 300 prefixes makes sync fetch held packets again.
+    let mut d = Depot::new(E1);
+    d.fill(0, 500);
+    let mut h = H::with(MemberSync::with_limits(
+        keys(),
+        D,
+        prompt(),
+        SyncLimits {
+            known: 256,
+            attempts: 256,
+            lacking: 64,
+        },
+    ));
+    for p in &d.store[436..500] {
+        h.heard(&flood(p));
+    }
+    assert_eq!(h.ms.known.len(), 64);
+    for i in 0..300u32 {
+        h.input(SyncInput::PacketHeld {
+            hash: crate::types::PacketHash([0x71, (i >> 8) as u8, i as u8, 0x5a, 0, 0, 0, 0]),
+        });
+    }
+    assert_eq!(h.ms.known.len(), 256);
+    let out = h.heard(&d.announce(0));
+    let all = converse(&mut h, &d, out);
+    assert!(
+        !delivered(&all).is_empty(),
+        "300 unstored prefixes evict the held window"
+    );
+}
+
+#[test]
+fn radio_sync_tables_are_pinned_to_their_limits() {
+    let limits = SyncLimits {
+        known: 256,
+        attempts: 256,
+        lacking: 64,
+    };
+    let mut h = H::with(MemberSync::with_limits(keys(), D, prompt(), limits));
+    let mut d = Depot::new(E1);
+    d.fill(0, 400);
+    for p in &d.store {
+        h.heard(&flood(p));
+    }
+    assert_eq!(h.ms.known.len(), 256, "known stays at its radio limit");
+    assert_eq!(
+        h.ms.attempts.len(),
+        256,
+        "attempts stays at its radio limit"
+    );
+
+    // Put the sync in a confirmed epoch so announcements add lacking.
+    let _ = h.ms.epochs.push(E1);
+    for n in 0..8u32 {
+        let pres: Vec<Prefix> = (0..16u32)
+            .map(|j| Prefix([0x60 | n as u8, j as u8, 0x51, 0x03]))
+            .collect();
+        let ann = d.announce_raw(E1, n + 1, d.time, 0, &pres);
+        h.heard(&ann);
+    }
+    assert_eq!(
+        h.ms.lacking().count(),
+        64,
+        "lacking stays at its radio limit"
+    );
+    h.input(SyncInput::PacketHeld {
+        hash: crate::types::PacketHash([0x6f; 8]),
+    });
+    assert_eq!(h.ms.known.len(), 256);
+    assert_eq!(h.ms.attempts.len(), 256);
+    assert_eq!(h.ms.lacking().count(), 64);
+}
+
+#[test]
+fn radio_lacking_limit_gates_the_next_list_page() {
+    let (mut h, d) = synced(5);
+    h.ms.limits.lacking = 64;
+    // Forty lacking prefixes: 40 + a 32-entry page fits 128 but not 64.
+    for i in 0..40u8 {
+        h.ms.lacking.push(Lack {
+            prefix: Prefix([0x55, i, 0x01, 0x03]),
+            index: None,
+            due: h.now,
+            tries: 0,
+            alone: false,
+        });
+    }
+    let out = h.input(SyncInput::SequenceGap {
+        stream: ([1, 2, 3, 4], 0x5151),
+    });
+    let (_, req, _) = d.request_in(&out).expect("the list request");
+    let list = List {
+        more: true,
+        through: 5,
+        prefixes: heapless::Vec::new(),
+    };
+    let reply = d.sealed(LinkKind::List, E1, req.tag, &list.encode_body());
+    let out = h.heard(&reply);
+    for o in &out {
+        if let Some((_, req, _)) = d.request_in(core::slice::from_ref(o)) {
+            assert!(
+                !matches!(req.op, Op::List { .. }),
+                "another page waits while 40 lacking cannot fit a page under the radio limit"
+            );
+        }
+    }
+    assert_eq!(h.ms.lacking().count(), 40);
 }
 
 #[test]

@@ -95,7 +95,10 @@ pub const PUSH_ABOVE: usize = 8;
 /// Per-sync memory limits. [`Default`] gives today's constants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SyncLimits {
-    /// Held packet prefixes remembered.
+    /// Held packet prefixes remembered, FIFO in this member's hearing order.
+    /// A held packet in a depot's newest `CATCHUP_LORA` stays known for at
+    /// least `known - 2 * CATCHUP_LORA` further prefixes; see
+    /// [`MemberSync::with_limits`].
     pub known: usize,
     /// Attempt prefix slots remembered.
     pub attempts: usize,
@@ -550,12 +553,17 @@ impl MemberSync {
 
     /// A sync with explicit memory limits.
     ///
-    /// Invariant: the `known` capacity is never smaller than two entries per
-    /// packet in the newest `CATCHUP_LORA` (`2 * timers.catchup_lora`). A held
-    /// packet can take two entries there (its content hash and its attempt 0
-    /// prefix), so a smaller configured value is raised to that floor. Thus
-    /// shrinking `known` never forgets a packet the member holds inside a
-    /// depot's newest `CATCHUP_LORA`, and sync never fetches it back.
+    /// The `known` capacity is never smaller than two entries per packet in
+    /// the newest `CATCHUP_LORA` (`2 * timers.catchup_lora`), so one full
+    /// catch-up window always fits without evicting itself: a held packet can
+    /// take two entries (its content hash and its attempt 0 prefix). `known`
+    /// is FIFO in this member's hearing order, not depot index order, so a
+    /// held packet stays known while fewer than
+    /// `known - 2 * CATCHUP_LORA` further prefixes have been noted since. With
+    /// the radio profile (known 256, CATCHUP_LORA 64) that is 128 further
+    /// prefixes. Packets a depot never stored still count as noted prefixes
+    /// and can push the window out after that, after which sync may fetch a
+    /// held packet again.
     pub fn with_limits(
         keys: MemberKeys,
         depot: DepotId,
@@ -768,6 +776,16 @@ impl MemberSync {
 
     pub fn lacking(&self) -> impl Iterator<Item = Prefix> + '_ {
         self.lacking.iter().map(|l| l.prefix)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_counts(&self) -> (usize, usize, usize) {
+        (self.known.len(), self.attempts.len(), self.lacking.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_limits(&self) -> SyncLimits {
+        self.limits
     }
 
     /// What was last heard from the depot.

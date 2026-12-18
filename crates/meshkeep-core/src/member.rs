@@ -101,7 +101,9 @@ pub const MAX_HEARD: usize = 1024;
 pub struct MemberLimits {
     /// Most view sequences kept; 0 keeps no view items at all.
     pub view_slots: usize,
-    /// Content hashes remembered for `Heard`.
+    /// Content hashes remembered for `Heard`, and with `view_slots` 0 the
+    /// message identities remembered for `Message` dedupe. Zero is treated as
+    /// one so a repeated packet is not reported again.
     pub heard: usize,
     /// Held packet prefixes remembered per depot sync.
     pub known: usize,
@@ -441,6 +443,14 @@ enum Heard {
     Long(String),
 }
 
+/// One message identity kept in the radio profile's bounded dedupe ring.
+#[derive(Clone, Copy, Debug)]
+struct RecentMessage {
+    id: MessageId,
+    #[cfg_attr(not(feature = "raptorq"), allow(dead_code))]
+    long_done: bool,
+}
+
 /// The member side of one channel.
 pub struct Member {
     keys: MemberKeys,
@@ -469,9 +479,13 @@ pub struct Member {
     /// Depots with earlier messages not fetched.
     earlier: Vec<DepotId>,
     /// Message identity index. None with view_slots 0: the view keeps
-    /// nothing, so Message events dedupe on the remembered content hashes
-    /// instead and no per-message entry is kept.
+    /// nothing, so a bounded ring of `heard` recent message identities
+    /// dedupes Message and long-message events instead, and no per-message
+    /// table grows without limit.
     index: Option<MessageIndex>,
+    /// Recent message identities with view_slots 0 (cap `heard`), each with
+    /// whether its long message was already decoded and reported.
+    recent: VecDeque<RecentMessage>,
     gaps: BTreeMap<StreamKey, StreamGaps>,
     #[cfg(feature = "raptorq")]
     long: Vec<(MessageId, crate::fec::coded::LongAssembler)>,
@@ -567,7 +581,7 @@ impl Member {
             sync_timers: cfg.sync_timers,
             persist_timers: cfg.persist_timers,
             sync_limits,
-            heard_limit: cfg.limits.heard,
+            heard_limit: cfg.limits.heard.max(1),
             #[cfg(feature = "raptorq")]
             long_limit: cfg.limits.long,
             started: false,
@@ -582,6 +596,7 @@ impl Member {
             view: ChannelView::with_limit(cfg.limits.view_slots),
             earlier: Vec::new(),
             index: (cfg.limits.view_slots > 0).then(MessageIndex::new),
+            recent: VecDeque::new(),
             gaps: BTreeMap::new(),
             #[cfg(feature = "raptorq")]
             long: Vec::new(),
@@ -1444,14 +1459,62 @@ impl Member {
         if self.heard.contains(&h) {
             return false;
         }
-        if self.heard_limit == 0 {
-            return true;
-        }
         if self.heard.len() >= self.heard_limit {
             self.heard.pop_front();
         }
         self.heard.push_back(h);
         true
+    }
+
+    /// True the first time this message identity is seen. The default app
+    /// profile uses the unbounded message index; the radio profile uses a
+    /// bounded ring of `heard` recent identities so resends and other
+    /// attempts of one message stay one message within the radio limits.
+    fn note_message(&mut self, id: MessageId) -> bool {
+        if let Some(index) = &mut self.index {
+            return index.insert(id) != Seen::Duplicate;
+        }
+        if self.recent.iter().any(|r| r.id == id) {
+            return false;
+        }
+        if self.recent.len() >= self.heard_limit {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(RecentMessage {
+            id,
+            long_done: false,
+        });
+        true
+    }
+
+    /// True when this long message was already decoded and reported within
+    /// the current profile's limits.
+    #[cfg(feature = "raptorq")]
+    fn long_already_done(&self, id: &MessageId) -> bool {
+        if self.shown.contains(id) {
+            return true;
+        }
+        match &self.index {
+            Some(index) => index.long_done(id),
+            None => self.recent.iter().any(|r| r.id == *id && r.long_done),
+        }
+    }
+
+    /// Notes a decoded long message and keeps the recent shown ring bounded.
+    #[cfg(feature = "raptorq")]
+    fn remember_long_done(&mut self, id: MessageId) {
+        if self.long_limit == 0 {
+            return;
+        }
+        if let Some(index) = &mut self.index {
+            index.mark_long_done(&id);
+        } else if let Some(r) = self.recent.iter_mut().find(|r| r.id == id) {
+            r.long_done = true;
+        }
+        if self.shown.len() >= self.long_limit {
+            self.shown.pop_front();
+        }
+        self.shown.push_back(id);
     }
 
     fn track_gap(&mut self, stream: StreamKey, seq: u32) -> Vec<(StreamKey, u32)> {
@@ -1471,9 +1534,7 @@ impl Member {
     }
 
     fn add_own(&mut self, id: &MessageId, sender_ts: u32, text: &str, received: u32) {
-        if let Some(index) = &mut self.index {
-            index.insert(*id);
-        }
+        self.note_message(*id);
         self.view.insert_own(id, sender_ts, text, received);
         let _ = self.track_gap((id.sender_prefix, id.sender_epoch), id.sequence);
     }
@@ -1494,10 +1555,7 @@ impl Member {
             Opened::Unreadable { hdr } => (hdr, [0u8; 8]),
         };
         let id = MessageId::from_header(hdr, digest);
-        let first = match &mut self.index {
-            Some(index) => index.insert(id) != Seen::Duplicate,
-            None => true,
-        };
+        let first = self.note_message(id);
         let mut gaps = Vec::new();
         if first {
             self.view.insert_record(opened, received);
@@ -1508,8 +1566,8 @@ impl Member {
             content: Content::Coded { f, .. },
             ..
         } = opened
-            && !self.shown.contains(&id)
             && self.long_limit > 0
+            && !self.long_already_done(&id)
         {
             use crate::fec::coded::{LONG_T, LongAssembler};
             let at = match self.long.iter().position(|(m, _)| *m == id) {
@@ -1525,10 +1583,7 @@ impl Member {
             };
             if let Ok(Some(text)) = self.long[at].1.add(&self.keys, rec) {
                 self.long.remove(at);
-                if self.shown.len() >= self.long_limit {
-                    self.shown.pop_front();
-                }
-                self.shown.push_back(id);
+                self.remember_long_done(id);
                 self.view.insert_decoded(hdr, digest, &text, received);
                 return (Heard::Long(text), gaps);
             }
