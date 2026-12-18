@@ -312,7 +312,9 @@ pub struct mk_platform {
     /// `sizeof(mk_platform)`.
     pub size: u32,
     pub ctx: *mut c_void,
-    /// Fill `len` bytes from the hardware random source.
+    /// Fill `len` bytes from a cryptographic random source. Must give true
+    /// random bytes from the first call: the core draws keys and nonces from
+    /// this hook.
     pub random: Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize)>,
     /// Allocate, or return NULL if it cannot.
     pub alloc: Option<unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void>,
