@@ -202,8 +202,10 @@ impl Step {
     }
 }
 
-/// A Meshkeep reply: op, tag, status and body.
-#[wasm_bindgen]
+/// A Meshkeep reply: op, tag, status and body. Exported as `ProvResponse`:
+/// a JS class named `Response` would shadow the global one inside the glue,
+/// whose loader tests `instanceof Response`.
+#[wasm_bindgen(js_name = ProvResponse)]
 pub struct Response(core::Response);
 
 /// The frame as a Meshkeep reply, or `undefined` if it is not one, such as
@@ -213,7 +215,7 @@ pub fn parse_response(frame: &[u8]) -> Option<Response> {
     core::Response::parse(frame).map(Response)
 }
 
-#[wasm_bindgen]
+#[wasm_bindgen(js_class = ProvResponse)]
 impl Response {
     #[wasm_bindgen(getter)]
     pub fn op(&self) -> u8 {
