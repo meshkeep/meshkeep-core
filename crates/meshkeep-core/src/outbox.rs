@@ -1553,9 +1553,9 @@ impl Outbox {
     }
 
     /// Seeking a depot (state machines, "Seeking a depot"). While a message
-    /// is `Waiting` and no pinned depot has a path to ask along, not even
-    /// one dropped as stale, the oldest such message is resent zero-hop with
-    /// a new attempt value: first at once, then after `SEEK0`, doubling per
+    /// is `Waiting`, a depot is pinned and none has a path to ask along, not
+    /// even one dropped as stale, one piece of the oldest such message is
+    /// resent zero-hop with a new attempt value: first at once, then after `SEEK0`, doubling per
     /// resend to `ZERO_HOP_GAP`, with jitter, one message at a time for the
     /// whole outbox, and never within `SEEK0` of another zero-hop resend of
     /// that message. A depot in earshot stores and announces it, whether or
@@ -1573,6 +1573,10 @@ impl Outbox {
         out: &mut Vec<OutboxOutput>,
     ) {
         self.seek_at = None;
+        // With no depot pinned there is none to find.
+        if self.depots.is_empty() {
+            return;
+        }
         if self
             .depots
             .iter()
@@ -1836,11 +1840,13 @@ impl Outbox {
         }
     }
 
-    /// Zero-hop resend of each piece not held with a new attempt value,
-    /// written to the record first. A depot ignores a packet it holds, so
-    /// only a new value makes one that holds an earlier attempt announce
-    /// again. A piece with [`SEEK_ATTEMPTS`] values used, or with values to
-    /// reuse for a new store, sends its newest again instead.
+    /// Zero-hop resend of the first piece not held with a new attempt value,
+    /// written to the record first. One piece is enough: its announcement
+    /// brings the path, and checks along it supply the rest. A depot ignores
+    /// a packet it holds, so only a new value makes one that holds an
+    /// earlier attempt announce again. A piece with [`SEEK_ATTEMPTS`] values
+    /// used, or with values to reuse for a new store, sends its newest again
+    /// instead.
     fn zero_hop_new(&mut self, i: usize, now: Millis, out: &mut Vec<OutboxOutput>) {
         let mut payloads: Vec<heapless::Vec<u8, 184>> = Vec::new();
         {
@@ -1861,6 +1867,7 @@ impl Outbox {
                     spent = true;
                 }
                 payloads.push(payload);
+                break;
             }
             if spent {
                 persist(m, out);

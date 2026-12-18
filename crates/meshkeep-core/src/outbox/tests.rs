@@ -1009,6 +1009,84 @@ fn a_seeking_resend_keeps_seek0_clear_of_a_try_again_resend() {
     assert_eq!(attempt_of(&r[0]), newest + 1);
 }
 
+#[test]
+fn no_pinned_depot_means_no_seeking() {
+    let mut h = H::new(&[]);
+    let (id, _) = h.send("hello");
+    let until = h.now + h.timers.check0 + h.timers.no_depot_wait;
+    assert!(seek_log(&mut h, until).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+/// A sender that has never heard a depot still resends on a connect, with
+/// the newest attempt value, `ZERO_HOP_GAP` after the message's last
+/// zero-hop resend, and the next seeking resend keeps `SEEK0` clear of it.
+#[test]
+fn a_connect_while_seeking_resends_once_and_seeking_waits_seek0() {
+    let mut h = H::new(&[D1]);
+    h.send("hello");
+    let out = h.advance(h.timers.check0);
+    assert_eq!(attempt_of(&resends(&out)[0]), 1);
+    // Straight after a seeking resend a connect sends nothing.
+    assert!(resends(&h.input(OutboxInput::CompanionConnected)).is_empty());
+    // Step to a seeking resend whose jittered gap is longer than
+    // ZERO_HOP_GAP: only at the ceiling can a connect find the gap passed.
+    let (newest, next) = loop {
+        let t = h.ob.next_deadline().expect("still seeking");
+        let out = h.run_until(t);
+        if let Some(r) = resends(&out).first() {
+            let next = h.ob.seek_at.unwrap();
+            if next - h.now > h.timers.zero_hop_gap {
+                break (attempt_of(r), next);
+            }
+        }
+    };
+    assert!(resends(&h.advance(h.timers.zero_hop_gap - 1)).is_empty());
+    h.advance(1);
+    let r = resends(&h.input(OutboxInput::CompanionConnected));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].path.hops(), 0);
+    assert_eq!(attempt_of(&r[0]), newest, "the newest attempt again");
+    // The next seeking resend goes when its own gap is up, and no sooner
+    // than SEEK0 after the connect resend.
+    let due = next.max(h.now + h.timers.seek0);
+    assert!(resends(&h.run_until(due - 1)).is_empty());
+    let r = resends(&h.advance(1));
+    assert_eq!(r.len(), 1);
+    assert_eq!(attempt_of(&r[0]), newest + 1);
+}
+
+/// One piece is enough to find the depot: its announcement brings the path,
+/// and the check along it names the other pieces.
+#[cfg(feature = "raptorq")]
+#[test]
+fn seeking_resends_one_piece_of_a_long_message() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    let text: String = core::iter::repeat_n('x', 200).collect();
+    let (id, out) = h.send(&text);
+    let pieces = floods(&out).len();
+    assert!(pieces > 1);
+    let out = h.advance(h.timers.check0);
+    let r = resends(&out);
+    assert_eq!(r.len(), 1, "one piece, not {pieces}");
+    assert_eq!(attempt_of(&r[0]), 1);
+    d.store(&out);
+    let listed = [d.held[0].prefix()];
+    h.heard(&d.announce_via(&empty_path(), &empty_path(), &listed));
+    h.confirm(D1, E1);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
+    let out = next_check(&mut h, &d);
+    let (req, _, _) = d.check_in(&out).unwrap();
+    let Op::Check { hashes } = &req.op else {
+        panic!()
+    };
+    assert_eq!(hashes.len(), pieces - 1, "the pieces the depot lacks");
+    // Not held: each goes along the path, here zero-hop.
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    assert_eq!(resends(&h.heard(&st)).len(), pieces - 1);
+}
+
 // ---- Checking ----
 
 #[test]

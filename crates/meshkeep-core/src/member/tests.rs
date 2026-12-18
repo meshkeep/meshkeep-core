@@ -326,9 +326,11 @@ fn a_persist_acknowledged_late_delays_the_transmit() {
 
 #[test]
 fn a_failed_persist_is_retried_then_faults_with_no_transmit() {
-    // CHECK0 is put beyond this test: once the message waits for a depot
-    // with nowhere to ask, each seeking resend rewrites its record, and a
-    // newer value is offered at once, not at the retry times checked here.
+    // CHECK0 is put beyond this test. The outbox has flooded in its own
+    // view, so at CHECK0 it would wait with nowhere to ask and seek; each
+    // seeking resend rewrites the record, and a newer value is offered at
+    // once, not at the retry times checked here. During a storage fault
+    // that means a write per seeking resend, and still nothing on air.
     let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&[D1]));
     cfg.outbox_timers.check0 = 3600 * S;
     let mut h = H::fresh_with(cfg, 0x5eed_0001_d00d_beef);

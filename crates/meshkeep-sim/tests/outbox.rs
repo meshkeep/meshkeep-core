@@ -204,8 +204,12 @@ fn a_sender_one_or_two_repeaters_out_reaches_stored_on_clean_links() {
 /// back off to an hour (worst of 201 seeds: 63530 s through one repeater,
 /// 115887 s through two), so the run is 48 hours and no time is asserted.
 /// Seeking a depot (meshkeep-spec#236) cannot help a sender beyond earshot
-/// and does not slow her: over 1501 seeds the mean went from 3547 s to
-/// 3613 s through one repeater and from 17175 s to 17465 s through two.
+/// and does not slow her. The worst of 201 through one repeater was 33096 s
+/// before it: seeking draws random numbers and adds attempt values, so each
+/// run goes differently, and the worst of a long tail moves. Over 1501
+/// seeds, before and after: mean 3547 and 3613 s, 99 in 100 within 27052
+/// and 26666 s through one repeater; mean 17175 and 17465 s, 99 in 100
+/// within 102937 and 103029 s through two.
 /// Every tenth seed here; all 201 in the ignored test below.
 #[test]
 fn a_sender_behind_lossy_repeaters_is_never_left_held_for_good() {
@@ -263,6 +267,8 @@ fn a_sender_in_earshot_that_never_heard_the_depot_is_stored_at_one_in_five_lost(
 /// Prints the table for meshkeep-spec#236: one message, 40 minutes, seeds 0
 /// to 200, with the airtime each kind of node spends per run.
 /// `cargo test -p meshkeep-sim --test outbox seek_evidence -- --ignored --nocapture`.
+/// `MK_SEEDS=2000` runs seeds 0 to 2000, as the figures in the spec's
+/// airtime.md and ADR 0038 were.
 #[test]
 #[ignore = "evidence table, a minute or two"]
 fn seek_evidence() {
@@ -277,10 +283,14 @@ fn seek_evidence() {
         (2, 0.0),
         (2, 0.2),
     ] {
-        let n = SEEDS.count() as f64;
+        let last: u64 = std::env::var("MK_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(*SEEDS.end());
+        let n = (last + 1) as f64;
         let mut secs = Vec::new();
         let (mut a, mut r, mut d) = (0u64, 0u64, 0u64);
-        for seed in SEEDS {
+        for seed in 0..=last {
             let mut w = world(seed, hops, loss);
             let id = say(&mut w, "report").expect("the outbox takes it");
             let at = w.sim.now();
