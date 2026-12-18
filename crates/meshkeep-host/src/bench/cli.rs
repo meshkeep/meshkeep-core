@@ -82,7 +82,7 @@ const MAX_LINES: usize = 64;
 pub fn cli_allowed(line: &str, armed: bool) -> bool {
     match line {
         "get radio" | "get tx" | "get repeat" | "get public.key" | "get name" | "ver"
-        | "neighbors" | "stats-packets" => true,
+        | "neighbors" | "stats-packets" | "stats-radio" => true,
         "advert" | "advert.zerohop" => armed,
         _ => false,
     }
@@ -237,6 +237,7 @@ mod tests {
             "ver",
             "neighbors",
             "stats-packets",
+            "stats-radio",
         ] {
             assert!(cli_allowed(l, false), "{l}");
             assert!(cli_allowed(l, true), "{l}");
