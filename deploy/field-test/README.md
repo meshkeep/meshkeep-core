@@ -2,7 +2,7 @@
 
 Runs one host depot unattended on a small Linux computer with a stock MeshCore companion on USB serial. Design: [ADR 0029](https://github.com/meshkeep/meshkeep-spec/blob/main/docs/adr/0029-early-field-test.md). Issue: meshkeep/meshkeep-spec#100.
 
-Nothing goes on air before bench test 4 (meshkeep/meshkeep-spec#32) passes.
+Bench test 4 passed on 2026-12-17 ([bench results](https://github.com/meshkeep/meshkeep-spec/blob/main/docs/bench-results/2026-12-17-r3/README.md)).
 
 ## What you need
 
