@@ -17,13 +17,15 @@
 //! 2. The same for zero-hop adverts, and each repeater must list the other as a neighbour.
 //! 3. The companion floods an advert and a channel message. The stock repeater relays both; if the
 //!    depot has repeat on it relays them too, and its relay must equal the stock relay but for the
-//!    last path hash. The depot's packet counter must grow. A depot with repeat off (every bench
-//!    image) cannot relay, so its relay checks are recorded as not run.
+//!    last path hash. The depot's packet counter must grow. A depot with repeat off
+//!    cannot relay, so its relay checks are recorded as not run (bench images repeat).
 //! 4. A direct trace through the stock repeater comes back with its hash and an SNR; through the
 //!    depot too, if its repeat is on.
 //! 5. The companion puts a sealed Meshkeep record on air, flood, with the stock repeater's hash as
-//!    its path. The depot admits it and announces it along the reversed path and zero-hop: the
-//!    companion must hear an announcement, and one that has passed through the stock repeater.
+//!    its path. The depot admits it and announces it along the reversed path and zero-hop. An
+//!    announcement is a `RAW_CUSTOM` link packet (marker 0x6B, version 1, link kind 1): the companion
+//!    must hear them, from the invite's depot ID when it names one, and one sent along the stock
+//!    repeater's hash must be heard again with the hop used up.
 //!
 //! What is not checked: advert signatures (the host has no Ed25519; the companion accepting the
 //! depot's advert is the evidence), and the radio settings of a node beyond `get radio` and
@@ -32,7 +34,9 @@
 use meshkeep_companion::Event;
 use meshkeep_companion::codes::push;
 use meshkeep_core::channel;
-use meshkeep_core::{ChannelSecret, MemberKeys, PT_GRP_DATA, Path, RawPacket, Route, record};
+use meshkeep_core::{
+    ChannelSecret, MemberKeys, PT_GRP_DATA, PT_RAW_CUSTOM, Path, RawPacket, Route, record,
+};
 
 use super::cli::CliReport;
 use super::{BenchError, Connector, Nodes, Planned, Scenario, Verdict};
@@ -255,6 +259,54 @@ pub fn lists_neighbour(reply: &str, key: &[u8; 32]) -> bool {
     })
 }
 
+/// The fields of an announcement the run reads (wire format section 5, common layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Announce {
+    pub depot: [u8; 4],
+    pub epoch: u16,
+    pub counter: u32,
+}
+
+/// An announcement is a `RAW_CUSTOM` packet: marker 0x6B, version 1 and link kind 1 in the next
+/// byte, depot ID, store epoch, send counter. The MAC is not checked here.
+pub fn parse_announce(p: &RawPacket) -> Option<Announce> {
+    let b = &p.payload;
+    if p.payload_type != PT_RAW_CUSTOM || b.len() < 12 || b[0] != 0x6b || b[1] != 0x11 {
+        return None;
+    }
+    Some(Announce {
+        depot: b[2..6].try_into().ok()?,
+        epoch: u16::from_le_bytes([b[6], b[7]]),
+        counter: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+    })
+}
+
+/// Every announcement in `heard`, with when it was heard.
+pub fn announcements(heard: &[Heard]) -> Vec<(&Heard, Announce)> {
+    heard
+        .iter()
+        .filter_map(|h| Some((h, parse_announce(h.pkt.as_ref()?)?)))
+        .collect()
+}
+
+/// An announcement heard going along `hash` (the stock repeater's) and heard again, same payload,
+/// with that hop used up, after it in the log: it went through the repeater. Returns both times.
+pub fn forwarded_via(anns: &[(&Heard, Announce)], hash: &[u8]) -> Option<(u64, u64)> {
+    for (i, (h, _)) in anns.iter().enumerate() {
+        let p = h.pkt.as_ref()?;
+        if p.route != Route::Direct || p.path.bytes() != hash {
+            continue;
+        }
+        for (g, _) in &anns[i + 1..] {
+            let q = g.pkt.as_ref()?;
+            if q.path.hops() == 0 && q.payload == p.payload {
+                return Some((h.t_ms, g.t_ms));
+            }
+        }
+    }
+    None
+}
+
 /// A `PUSH_CODE_TRACE_DATA` body: `[0, path_len, flags, tag, auth, hashes..., snrs..., final snr]`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Trace {
@@ -293,6 +345,8 @@ enum Step {
 pub struct Compat {
     run: u32,
     invite_keys: MemberKeys,
+    /// Depot IDs the invite names; empty accepts an announcement from any depot.
+    depots: Vec<[u8; 4]>,
 }
 
 impl Compat {
@@ -302,7 +356,14 @@ impl Compat {
         Compat {
             run,
             invite_keys: MemberKeys::derive(&invite_secret),
+            depots: Vec::new(),
         }
+    }
+
+    /// Only announcements from these depot IDs count.
+    pub fn with_depots(mut self, depots: Vec<[u8; 4]>) -> Self {
+        self.depots = depots;
+        self
     }
 
     /// The record the companion puts on air to make the depot announce.
@@ -700,50 +761,53 @@ impl Compat {
         nodes.send_raw(co, &trigger).await?;
         listen(nodes, &mut ctx, ANNOUNCE_WAIT_MS).await?;
         note_heard(nodes, &ctx.rx[mark..]);
-        let ann: Vec<&Heard> = ctx.rx[mark..]
+        let all = announcements(&ctx.rx[mark..]);
+        let ours: Vec<(&Heard, Announce)> = all
             .iter()
-            .filter(|h| {
-                h.pkt
-                    .as_ref()
-                    .is_some_and(|p| p.payload_type == PT_GRP_DATA && p.route == Route::Direct)
-            })
+            .filter(|(_, a)| self.depots.is_empty() || self.depots.contains(&a.depot))
+            .cloned()
             .collect();
         result(
             nodes,
             "depot announces",
-            match ann
-                .iter()
-                .filter_map(|h| h.pkt.as_ref())
-                .find(|p| channel::open(&self.invite_keys, &p.payload).is_err())
-            {
-                _ if ann.is_empty() => Step::Fail(
+            if ours.is_empty() && all.is_empty() {
+                Step::Fail(
                     "no announcement heard (depot provisioned with this invite, depot on?)".into(),
-                ),
-                Some(_) => {
-                    Step::Fail("an announcement does not open under the invite's keys".into())
-                }
-                None => Step::Pass(format!(
-                    "{} announcement packets, all sealed under the invite",
-                    ann.len()
-                )),
+                )
+            } else if ours.is_empty() {
+                Step::Fail(format!(
+                    "announcements from depot {} only, the invite names {}",
+                    hex(&all[0].1.depot),
+                    self.depots
+                        .iter()
+                        .map(|d| hex(d))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            } else {
+                let from = hex(&ours[0].1.depot);
+                Step::Pass(format!(
+                    "{} announcement packets from depot {from}{}",
+                    ours.len(),
+                    if self.depots.is_empty() {
+                        " (the invite names no depot)"
+                    } else {
+                        ""
+                    }
+                ))
             },
         );
-        let via = ann.iter().filter_map(|h| h.pkt.as_ref()).any(|p| {
-            p.path.bytes() == hash1(&ctx.rep_key)
-                && ann
-                    .iter()
-                    .filter_map(|h| h.pkt.as_ref())
-                    .any(|q| q.path.hops() == 0 && q.payload == p.payload)
-        });
         result(
             nodes,
             "stock repeater forwards a depot announcement",
-            if via {
-                Step::Pass("the same announcement heard with the path used up".into())
-            } else {
-                Step::Fail(
-                    "no announcement was heard both from the depot and after the repeater".into(),
-                )
+            match forwarded_via(&ours, &hash1(&ctx.rep_key)) {
+                Some((sent, fwd)) => Step::Pass(format!(
+                    "sent along the stock repeater's hash at {sent} ms, forwarded at {fwd} ms"
+                )),
+                None => Step::Fail(
+                    "no announcement was heard both along the stock repeater's hash and after it"
+                        .into(),
+                ),
             },
         );
 

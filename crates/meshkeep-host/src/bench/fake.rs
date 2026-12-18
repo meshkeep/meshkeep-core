@@ -391,13 +391,19 @@ fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
         && p.payload_type == PT_GRP_DATA
         && channel::open(keys, &p.payload).is_ok()
     {
+        let depot_id = [r.pubkey[0]; 4];
         let ann = |path: meshkeep_core::Path, n: u32| {
-            let rec = super::b4::build_record(keys, 7, n, "announce", 0);
+            // Link kind 1: marker, version and kind, depot ID, epoch, send counter, filler.
+            let mut body = vec![0x6b, 0x11];
+            body.extend_from_slice(&depot_id);
+            body.extend_from_slice(&[0xe0, 0xce]);
+            body.extend_from_slice(&(n + 1).to_le_bytes());
+            body.extend_from_slice(&[0x5a; 30]);
             RawPacket {
                 route: meshkeep_core::Route::Direct,
-                payload_type: PT_GRP_DATA,
+                payload_type: meshkeep_core::PT_RAW_CUSTOM,
                 path,
-                payload: channel::seal(keys, &rec).expect("fits"),
+                payload: heapless::Vec::from_slice(&body).expect("fits"),
             }
             .encode()
             .expect("encodes")
