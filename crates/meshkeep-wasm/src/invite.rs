@@ -84,8 +84,11 @@ impl Invite {
 
     /// The text form, `MESHKEEP:` and base32.
     #[wasm_bindgen(js_name = toText)]
-    pub fn to_text(&self) -> String {
-        self.inner.to_text()
+    pub fn to_text(&self) -> js_sys::JsString {
+        let mut text = self.inner.to_text();
+        let js = js_sys::JsString::from(text.as_str());
+        text.zeroize();
+        js
     }
 
     #[wasm_bindgen(getter)]
@@ -167,9 +170,12 @@ impl Invite {
         &self,
         depot_id: &[u8],
         area_paths: Vec<Uint8Array>,
-    ) -> Result<Vec<u8>, JsError> {
+    ) -> Result<Uint8Array, JsError> {
         let paths: Vec<Vec<u8>> = area_paths.iter().map(Uint8Array::to_vec).collect();
         let refs: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
-        self.record(depot_id, &refs).map_err(js_error)
+        let mut record = self.record(depot_id, &refs).map_err(js_error)?;
+        let js = Uint8Array::from(&record[..]);
+        record.zeroize();
+        Ok(js)
     }
 }

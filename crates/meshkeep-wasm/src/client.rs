@@ -176,9 +176,10 @@ impl Step {
     }
 
     #[wasm_bindgen(getter)]
-    pub fn frame(&self) -> Option<Vec<u8>> {
+    pub fn frame(&self) -> Option<js_sys::Uint8Array> {
+        // Copied straight into JS memory: no Rust copy is left unwiped.
         match &self.0 {
-            core::Step::Send(f) => Some(f.clone()),
+            core::Step::Send(f) => Some(js_sys::Uint8Array::from(&f[..])),
             _ => None,
         }
     }
@@ -270,6 +271,7 @@ impl HelloReply {
     pub fn core_version(&self) -> Vec<u16> {
         self.0.core_version.to_vec()
     }
+    /// A `BigInt`: the field is 64 bits.
     #[wasm_bindgen(getter)]
     pub fn capabilities(&self) -> u64 {
         self.0.capabilities

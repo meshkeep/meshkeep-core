@@ -9,8 +9,10 @@
 //! The spec puts this crate on `meshkeep-api`, which does not exist yet: it
 //! wraps `meshkeep-core` directly and keeps the JS API it will keep then.
 //!
-//! The channel secret never leaves the module: an [`Invite`] holds it, no
-//! call returns it, and it is wiped when the invite is freed. Randomness
+//! The raw channel secret never leaves the module: an [`Invite`] holds it,
+//! no call returns it on its own (`toText` gives the invite text, which the
+//! page already had), and it is wiped when the invite is freed. Copies of
+//! secrets, passwords and records made here are wiped before they are freed. Randomness
 //! comes from `crypto.getRandomValues` through `getrandom`; nothing uses
 //! `crypto.subtle`, which the page's insecure context withholds.
 

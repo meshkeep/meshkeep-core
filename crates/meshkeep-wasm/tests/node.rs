@@ -43,7 +43,7 @@ fn the_invite_vector_opens() {
         inv.channel_hash(),
         meshkeep_core::keys::channel_hash(&ChannelSecret(SECRET))
     );
-    assert_eq!(inv.to_text(), vector_text());
+    assert_eq!(String::from(inv.to_text()), vector_text());
 }
 
 #[wasm_bindgen_test]
@@ -54,7 +54,7 @@ fn with_depot_equals_the_rust_result() {
         .unwrap()
         .with_depot(DepotId([9, 8, 7, 6]))
         .unwrap();
-    assert_eq!(next.to_text(), rust.to_text());
+    assert_eq!(String::from(next.to_text()), rust.to_text());
     assert_eq!(next.version(), 4);
     assert!(inv.with_depot(&[1, 2, 3, 4]).is_err());
     assert!(inv.with_depot(&[1, 2, 3]).is_err());
@@ -66,10 +66,13 @@ fn depot_record_equals_the_rust_result() {
     // Two area paths: hash size 1 with 2 hops, hash size 2 with 1 hop.
     let paths: [&[u8]; 2] = [&[0x02, 0xA1, 0xB2], &[0x41, 0xC3, 0xD4]];
     let js: Vec<Uint8Array> = paths.iter().map(|p| Uint8Array::from(*p)).collect();
-    let ours = inv.depot_record(&[9, 8, 7, 6], js).unwrap();
+    let ours = inv.depot_record(&[9, 8, 7, 6], js).unwrap().to_vec();
     let rust = depot_record(&ChannelSecret(SECRET), DepotId([9, 8, 7, 6]), &paths).unwrap();
     assert_eq!(ours, rust);
-    let none = inv.depot_record(&[9, 8, 7, 6], Vec::new()).unwrap();
+    let none = inv
+        .depot_record(&[9, 8, 7, 6], Vec::new())
+        .unwrap()
+        .to_vec();
     assert_eq!(
         none,
         depot_record(&ChannelSecret(SECRET), DepotId([9, 8, 7, 6]), &[]).unwrap()
@@ -95,7 +98,7 @@ fn ours(mut e: Exchange, op: u8) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut s: Step = e.start();
     while s.kind() == "send" {
-        out.push(s.frame().unwrap());
+        out.push(s.frame().unwrap().to_vec());
         s = e.on_frame(&reply(op, e.tag(), CONTINUE, &[(out.len() - 1) as u8]));
     }
     out
