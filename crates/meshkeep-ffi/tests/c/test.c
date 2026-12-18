@@ -101,6 +101,8 @@ static void test_abi_checks(void) {
     mk_platform p = platform(NULL);
     mk_core *c = NULL;
     CHECK(mk_abi_version() == ((MK_ABI_MAJOR << 16) | MK_ABI_MINOR));
+    CHECK(MK_ABI_MINOR == 8);
+    CHECK(MK_EV_EARLIER_ON_DEPOT == 14);
     CHECK(mk_init(MK_ABI_MAJOR + 1, 0, &p, &c) == MK_ERR_ABI);
     CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR + 1, &p, &c) == MK_ERR_ABI);
     CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, NULL, &c) == MK_ERR_ARG);

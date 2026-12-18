@@ -19,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 7
+#define MK_ABI_MINOR 8
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -334,6 +334,13 @@ typedef struct mk_core mk_core;
  `depot (4)`.
  */
 #define MK_EV_DEPOT_STORING 13
+
+/*
+ Event kind, added in ABI 0.8: show or withdraw "earlier messages on the
+ depot". Body `depot (4)`, `earlier (1)` (0 withdrawn, 1 shown). Sent again
+ at start for a depot that still has them after a restart.
+ */
+#define MK_EV_EARLIER_ON_DEPOT 14
 
 /*
  The depot log as a block device (depot-store.md). With all four callbacks
