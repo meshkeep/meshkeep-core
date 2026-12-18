@@ -60,7 +60,8 @@ impl<R: RngCore> Backend for Node<R> {
     }
 
     fn configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
-        Node::configure(self, now, kind, bytes)
+        // The server takes the depot kinds only.
+        Node::configure_depot(self, now, kind, bytes)
     }
 
     fn depot_channel(&self, index: u8) -> Option<ChannelRead> {

@@ -25,6 +25,7 @@
 //! window, so a packet is never released early: the limit applies for at
 //! least the stated time and at most 10 seconds longer.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -167,43 +168,62 @@ impl Freshness {
     }
 }
 
-/// A rolling count over `N` buckets of `BUCKET_MS`.
+/// A rolling count over `counts.len()` buckets of `BUCKET_MS`: an array
+/// inline, or a boxed slice for the hour windows.
 #[derive(Clone, Debug)]
-struct Rolling<const N: usize> {
+struct Rolling<C> {
     head: u64,
-    counts: [u16; N],
+    counts: C,
 }
 
-impl<const N: usize> Rolling<N> {
+impl<const N: usize> Rolling<[u16; N]> {
     fn new(now: Millis) -> Self {
         Self {
             head: now / BUCKET_MS,
             counts: [0; N],
         }
     }
+}
 
+impl Rolling<Box<[u16]>> {
+    /// Zeroed straight on the heap, never on the stack.
+    fn boxed(buckets: usize) -> Self {
+        Self {
+            head: 0,
+            counts: alloc::vec![0; buckets].into_boxed_slice(),
+        }
+    }
+}
+
+impl<C: AsRef<[u16]> + AsMut<[u16]>> Rolling<C> {
     fn advance(&mut self, now: Millis) {
         let idx = now / BUCKET_MS;
         if idx <= self.head {
             return;
         }
-        if idx - self.head >= N as u64 {
-            self.counts = [0; N];
+        let counts = self.counts.as_mut();
+        let n = counts.len() as u64;
+        if idx - self.head >= n {
+            counts.fill(0);
         } else {
             for i in self.head + 1..=idx {
-                self.counts[(i % N as u64) as usize] = 0;
+                counts[(i % n) as usize] = 0;
             }
         }
         self.head = idx;
     }
 
     fn total(&self) -> u16 {
-        self.counts.iter().fold(0u16, |a, &c| a.saturating_add(c))
+        self.counts
+            .as_ref()
+            .iter()
+            .fold(0u16, |a, &c| a.saturating_add(c))
     }
 
     fn add(&mut self, n: u16) {
-        let slot = (self.head % N as u64) as usize;
-        self.counts[slot] = self.counts[slot].saturating_add(n);
+        let counts = self.counts.as_mut();
+        let slot = (self.head % counts.len() as u64) as usize;
+        counts[slot] = counts[slot].saturating_add(n);
     }
 }
 
@@ -215,7 +235,7 @@ const HOUR_BUCKETS: usize = (HOUR_MS / BUCKET_MS) as usize + 1;
 #[derive(Clone, Debug)]
 struct PathState {
     path: Path,
-    sent: Rolling<PATH_BUCKETS>,
+    sent: Rolling<[u16; PATH_BUCKETS]>,
     last_status: Option<Millis>,
     last_stale: Option<Millis>,
     last_active: Millis,
@@ -255,9 +275,11 @@ pub enum Grant {
 #[derive(Clone, Debug)]
 pub struct ReplyLimits {
     paths: Vec<PathState>,
-    hourly: Rolling<HOUR_BUCKETS>,
-    stale_hourly: Rolling<HOUR_BUCKETS>,
-    over_hourly: Rolling<HOUR_BUCKETS>,
+    /// The hour windows are boxed: inline they are about 2 KB, which every
+    /// `Depot` move and constructor frame would carry (issue 296).
+    hourly: Rolling<Box<[u16]>>,
+    stale_hourly: Rolling<Box<[u16]>>,
+    over_hourly: Rolling<Box<[u16]>>,
 }
 
 impl Default for ReplyLimits {
@@ -270,9 +292,9 @@ impl ReplyLimits {
     pub fn new() -> Self {
         Self {
             paths: Vec::new(),
-            hourly: Rolling::new(0),
-            stale_hourly: Rolling::new(0),
-            over_hourly: Rolling::new(0),
+            hourly: Rolling::boxed(HOUR_BUCKETS),
+            stale_hourly: Rolling::boxed(HOUR_BUCKETS),
+            over_hourly: Rolling::boxed(HOUR_BUCKETS),
         }
     }
 

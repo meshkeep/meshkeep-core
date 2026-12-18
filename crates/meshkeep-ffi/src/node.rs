@@ -107,7 +107,9 @@ pub struct Node<R: RngCore> {
     pub max_channels: usize,
     needed: usize,
     started: Option<Now>,
-    member: Option<Member>,
+    /// Boxed: a member is several KB, and `Node` lives in a static that
+    /// `mk_init` builds on the stack first.
+    member: Option<Box<Member>>,
     member_secret: Option<ChannelSecret>,
     member_hash: Option<u8>,
     member_records: Vec<(RecordKey, Vec<u8>)>,
@@ -212,13 +214,26 @@ impl<R: RngCore> Node<R> {
         Ok(())
     }
 
+    /// Each kind has its own frame: inlined together they once made a frame
+    /// of about 7 KB, which overflowed the 8 KB ESP32 loop task (issue 296).
     pub fn configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
         let r = match kind {
-            MK_CFG_DEPOT_CHANNEL => self.add_depot(now, bytes),
             MK_CFG_INVITE => self.set_invite(now, bytes),
             // The member's leave, which this node does not do yet. It never
             // touches depot channels: those go by kind 4 only.
             MK_CFG_REMOVE_CHANNEL => Err(MK_ERR_INPUT),
+            _ => return self.configure_depot(now, kind, bytes),
+        };
+        r.map_err(|c| self.fail(c))
+    }
+
+    /// The depot kinds of [`Self::configure`], all the depot protocol
+    /// server takes; the others are `MK_ERR_INPUT`. Not inlined, so the
+    /// stack check in CI finds it by name.
+    #[inline(never)]
+    pub fn configure_depot(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        let r = match kind {
+            MK_CFG_DEPOT_CHANNEL => self.add_depot(now, bytes),
             MK_CFG_DEPOT_REMOVE => match bytes {
                 [a, b, c, d] => self.remove_depot(DepotId([*a, *b, *c, *d])),
                 _ => Err(MK_ERR_INPUT),
@@ -228,6 +243,7 @@ impl<R: RngCore> Node<R> {
         r.map_err(|c| self.fail(c))
     }
 
+    #[inline(never)]
     fn set_invite(&mut self, now: Now, bytes: &[u8]) -> Result<(), i32> {
         let text = core::str::from_utf8(bytes).map_err(|_| MK_ERR_INPUT)?;
         let invite = Invite::from_text(text).map_err(|e| code(&e))?;
@@ -266,9 +282,10 @@ impl<R: RngCore> Node<R> {
         Ok(())
     }
 
-    fn build_member(&mut self, invite: &Invite, terms: MemberTerms) -> Member {
+    #[inline(never)]
+    fn build_member(&mut self, invite: &Invite, terms: MemberTerms) -> Box<Member> {
         let cfg = MemberConfig::new(MemberKeys::derive(&invite.secret), self.own_prefix, terms);
-        let mut m = Member::new(cfg);
+        let mut m = new_member(cfg);
         for (k, v) in &self.member_records {
             // A damaged record is skipped by the member; a newer one makes
             // start refuse, which is how it is reported.
@@ -339,7 +356,25 @@ impl<R: RngCore> Node<R> {
 
     /// Depot provisioning rules, keyed by depot ID (wire format section 8,
     /// "Depot ID").
+    #[inline(never)]
     fn add_depot(&mut self, now: Now, bytes: &[u8]) -> Result<(), i32> {
+        // Built in its own frame, gone before the first tick, which goes
+        // deep into the log.
+        let Some(id) = self.provision(bytes)? else {
+            return Ok(());
+        };
+        if self.started.is_some() {
+            let i = self.chans.len() - 1;
+            let outs = self.chans[i].depot.on_tick(now.mono, &mut self.rng);
+            self.absorb(id, outs);
+        }
+        Ok(())
+    }
+
+    /// The channel from a provisioning record, added last in `chans`: its
+    /// depot ID, or `None` when it was held and only its area paths changed.
+    #[inline(never)]
+    fn provision(&mut self, bytes: &[u8]) -> Result<Option<DepotId>, i32> {
         let prov = Provisioning::from_bytes(bytes).map_err(|e| code(&e))?;
         let id = prov.keys.depot_id;
         if let Some(c) = self.chans.iter_mut().find(|c| c.id == id) {
@@ -349,7 +384,7 @@ impl<R: RngCore> Node<R> {
                 return Err(MK_ERR_INPUT);
             }
             c.depot.set_area_paths(prov.area_paths);
-            return Ok(());
+            return Ok(None);
         }
         // One channel is never held twice, under another D.
         if self
@@ -380,16 +415,12 @@ impl<R: RngCore> Node<R> {
             }
         };
         self.chans.push(Chan { id, hash, depot });
-        if self.started.is_some() {
-            let i = self.chans.len() - 1;
-            let outs = self.chans[i].depot.on_tick(now.mono, &mut self.rng);
-            self.absorb(id, outs);
-        }
-        Ok(())
+        Ok(Some(id))
     }
 
     /// Deletes the depot channel `id`: its record and keys, and its packets
     /// stop being served. Also `Ok` when it is not held.
+    #[inline(never)]
     fn remove_depot(&mut self, id: DepotId) -> Result<(), i32> {
         let stale = self.depot_records.len();
         self.depot_records.retain(|(d, _)| *d != id);
@@ -515,7 +546,7 @@ impl<R: RngCore> Node<R> {
     pub fn next_deadline(&self) -> Option<u64> {
         let mut d: Option<u64> = None;
         let mut take = |t: u64| d = Some(d.map_or(t, |x| x.min(t)));
-        if let Some(t) = self.member.as_ref().and_then(Member::next_deadline) {
+        if let Some(t) = self.member.as_deref().and_then(Member::next_deadline) {
             take(t);
         }
         for c in &self.chans {
@@ -588,7 +619,7 @@ impl<R: RngCore> Node<R> {
                 Some(h) => Some(h),
                 None => {
                     let mut held = None;
-                    while let Some(o) = self.member.as_mut().and_then(Member::poll_output) {
+                    while let Some(o) = self.member.as_deref_mut().and_then(Member::poll_output) {
                         held = match o {
                             MemberOutput::Persist { key, value } => Some(Held {
                                 out: Output {
@@ -718,7 +749,7 @@ impl<R: RngCore> Node<R> {
     }
 
     pub fn member_status(&self) -> Option<meshkeep_core::member::MemberStatus> {
-        self.member.as_ref().map(Member::status)
+        self.member.as_deref().map(Member::status)
     }
 
     /// Depot channels in slot order.
@@ -825,6 +856,14 @@ fn depot_key(id: DepotId) -> [u8; 17] {
     k[0] = CLASS_DEPOT;
     k[1..5].copy_from_slice(&id.0);
     k
+}
+
+/// A member on the heap. A member is about 3 KB: built in its own frame,
+/// that frame is gone before its records are restored, whose calls go
+/// deep too.
+#[inline(never)]
+fn new_member(cfg: MemberConfig) -> Box<Member> {
+    Box::new(Member::new(cfg))
 }
 
 fn key_bytes(class: u8, id: &[u8; 16]) -> [u8; 17] {
