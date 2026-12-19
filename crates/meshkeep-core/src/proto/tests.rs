@@ -1088,7 +1088,13 @@ fn set_clock_unix_and_take() {
         h.status(0, 1, t, &cmd(OP_SET_CLOCK, 1, &[1, 2, 3, 4, 5])),
         BAD_FRAME
     );
+    // Unix time 0 is not a clock.
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_SET_CLOCK, 1, &[0, 0, 0, 0])),
+        BAD_FRAME
+    );
     assert_eq!(h.s.unix(at(5_000)), None);
+    assert_eq!(h.s.clock_take(), None);
     // Forward: set 1_800_000_000 at mono 10_000 ms, whatever unix_s says.
     let r = h.ask_at(
         Now::new(10_000, Some(42)),
@@ -1113,22 +1119,57 @@ fn set_clock_unix_and_take() {
     // A second set still arms the take once.
     assert_eq!(h.s.clock_take(), Some(1_700_000_000));
     assert_eq!(h.s.clock_take(), None);
-    // Two sets before any take are both returned, in order, once each.
+    // A zero SET_CLOCK is BAD_FRAME and changes neither clock nor pending.
+    h.ask_at(
+        Now::new(25_000, None),
+        1,
+        t,
+        &cmd(OP_SET_CLOCK, 4, &1_650_000_000u32.to_le_bytes()),
+    );
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_SET_CLOCK, 5, &[0, 0, 0, 0])),
+        BAD_FRAME
+    );
+    assert_eq!(h.s.unix(Now::new(25_000, None)), Some(1_650_000_000));
+    assert_eq!(h.s.clock_take(), Some(1_650_000_000));
+    assert_eq!(h.s.clock_take(), None);
+    // Two sets before any take keep only the latest, once.
     h.ask_at(
         Now::new(30_000, None),
         1,
         t,
-        &cmd(OP_SET_CLOCK, 4, &1_600_000_000u32.to_le_bytes()),
+        &cmd(OP_SET_CLOCK, 6, &1_600_000_000u32.to_le_bytes()),
     );
     h.ask_at(
         Now::new(40_000, None),
         1,
         t,
-        &cmd(OP_SET_CLOCK, 5, &1_650_000_000u32.to_le_bytes()),
+        &cmd(OP_SET_CLOCK, 7, &1_550_000_000u32.to_le_bytes()),
     );
-    assert_eq!(h.s.unix(Now::new(40_000, None)), Some(1_650_000_000));
-    assert_eq!(h.s.clock_take(), Some(1_600_000_000));
-    assert_eq!(h.s.clock_take(), Some(1_650_000_000));
+    assert_eq!(h.s.unix(Now::new(40_000, None)), Some(1_550_000_000));
+    assert_eq!(h.s.clock_take(), Some(1_550_000_000));
+    assert_eq!(h.s.clock_take(), None);
+}
+
+#[test]
+fn many_set_clock_frames_without_take_stay_bounded() {
+    let mut h = depot();
+    let t = Transport::Station;
+    h.hello(0, 1, t, 173);
+    let mut last = 0;
+    for i in 1..=2000u32 {
+        let unix = 1_800_000_000 + i;
+        last = unix;
+        let r = h.ask(
+            0,
+            1,
+            t,
+            &cmd(OP_SET_CLOCK, (i & 0x7f) as u8, &unix.to_le_bytes()),
+        );
+        assert_eq!(r[3], OK);
+    }
+    assert_eq!(h.s.unix(at(0)), Some(last));
+    assert_eq!(h.s.clock_take(), Some(last));
     assert_eq!(h.s.clock_take(), None);
 }
 

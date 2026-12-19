@@ -355,8 +355,8 @@ pub struct Server {
     pbkdf2_runs: u32,
     /// Meshkeep wall clock offset over `mono` milliseconds, once `SET_CLOCK`.
     clock_offset_ms: Option<i64>,
-    /// Unix times set by `SET_CLOCK`, in order, until `clock_take`.
-    clock_pending: VecDeque<u32>,
+    /// The latest Unix time set by `SET_CLOCK`, until `clock_take`.
+    clock_pending: Option<u32>,
     /// The last `Now` seen had a non-zero `unix_s`.
     saw_unix: bool,
 }
@@ -411,7 +411,7 @@ impl Server {
             wiping: false,
             pbkdf2_runs: 0,
             clock_offset_ms: None,
-            clock_pending: VecDeque::new(),
+            clock_pending: None,
             saw_unix: false,
         }
     }
@@ -427,9 +427,9 @@ impl Server {
         Some((ms / 1000).min(i64::from(u32::MAX)) as u32)
     }
 
-    /// Takes the time of the oldest pending `SET_CLOCK`, once per set.
+    /// Takes the latest time set by `SET_CLOCK`, once.
     pub fn clock_take(&mut self) -> Option<u32> {
-        self.clock_pending.pop_front()
+        self.clock_pending.take()
     }
 
     /// How many times a password has been through PBKDF2 since `new`.
@@ -721,11 +721,15 @@ impl Server {
                     Some(BAD_FRAME)
                 } else {
                     let unix = u32::from_le_bytes([frame[3], frame[4], frame[5], frame[6]]);
-                    let mono = i64::try_from(now.mono).unwrap_or(i64::MAX);
-                    self.clock_offset_ms = Some((i64::from(unix) * 1000).saturating_sub(mono));
-                    self.clock_pending.push_back(unix);
-                    self.reply(client, OP_SET_CLOCK, tag, OK, &[], None);
-                    None
+                    if unix == 0 {
+                        Some(BAD_FRAME)
+                    } else {
+                        let mono = i64::try_from(now.mono).unwrap_or(i64::MAX);
+                        self.clock_offset_ms = Some((i64::from(unix) * 1000).saturating_sub(mono));
+                        self.clock_pending = Some(unix);
+                        self.reply(client, OP_SET_CLOCK, tag, OK, &[], None);
+                        None
+                    }
                 }
             }
             OP_DEPOT_INFO
@@ -840,7 +844,7 @@ impl Server {
         b.push(h.faults | self.faults());
         let clock = if self.clock_offset_ms.is_some() {
             2
-        } else if self.saw_unix || h.clock == 1 {
+        } else if self.saw_unix {
             1
         } else {
             0

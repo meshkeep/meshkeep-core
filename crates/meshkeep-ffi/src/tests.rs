@@ -3131,6 +3131,12 @@ fn hello_clock_reads_0_1_2_and_ops_work_on_every_transport() {
                 4,
                 "3-byte SET_CLOCK is BAD_FRAME on {tr}"
             );
+            let zero_time = [0xD0, 0x03, 0x33, 0, 0, 0, 0];
+            assert_eq!(
+                ask_now(c, &mut recs, zero, client, tr, &zero_time)[3],
+                4,
+                "SET_CLOCK 0 is BAD_FRAME on {tr}"
+            );
         }
         // 2: after SET_CLOCK, whatever the last unix_s says.
         let r = ask_now(c, &mut recs, zero, 1, MK_TRANSPORT_SERIAL, &hello);
