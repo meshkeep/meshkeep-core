@@ -5333,7 +5333,7 @@ fn refused_send_carries_the_reference() {
     let invite = invite_for([7; 16]);
     let ha = hash_of(7);
     let reference = client_ref(0x3333_4444_5555_6666, 12);
-    let text = "x".repeat(200);
+    let text = "x".repeat(400);
     let mut c: *mut mk_core = core::ptr::null_mut();
     let mut recs = Records::default();
     // SAFETY: valid platform, node and buffers throughout.
