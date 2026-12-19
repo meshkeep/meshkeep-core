@@ -80,6 +80,13 @@ pub struct Tx {
     pub from: Option<DepotId>,
 }
 
+/// A long-message Send that this build cannot encode: within the long
+/// message limit but past the one-record limit.
+fn long_send_unsupported(text: &str) -> bool {
+    text.len() > meshkeep_core::outbox::MAX_SEND_TEXT
+        && text.len() <= meshkeep_core::outbox::MAX_LONG_MESSAGE_TEXT
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Src {
     /// The legacy ABI 0.8 member (max_member_channels 0).
@@ -992,7 +999,7 @@ impl<R: RngCore> Node<R> {
             };
             let r = match c {
                 Command::Send { text, .. } => {
-                    if text.len() > meshkeep_core::outbox::MAX_SEND_TEXT {
+                    if long_send_unsupported(text) {
                         Err(Error::TooLong)
                     } else {
                         m.send(now, text, &mut self.rng).map(|_| ())
@@ -1048,7 +1055,7 @@ impl<R: RngCore> Node<R> {
             Command::Send {
                 text, reference, ..
             } => {
-                if text.len() > meshkeep_core::outbox::MAX_SEND_TEXT {
+                if long_send_unsupported(text) {
                     return Err(self.fail(MK_ERR_INPUT));
                 }
                 if reference != [0; 12]

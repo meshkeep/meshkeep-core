@@ -80,8 +80,12 @@ const MAX_TEXT: usize = crate::fec::coded::MAX_LONG_TEXT;
 #[cfg(not(feature = "raptorq"))]
 const MAX_TEXT: usize = MAX_SINGLE_TEXT;
 /// Longest text a `Send` command accepts on this build: 101 bytes, or 359
-/// with the `raptorq` feature. A longer one is `MK_ERR_INPUT`.
+/// with the `raptorq` feature.
 pub const MAX_SEND_TEXT: usize = MAX_TEXT;
+/// Longest text a long message carries (a `raptorq` build only). A text
+/// between `MAX_SEND_TEXT` and this on a build without `raptorq` is
+/// `MK_ERR_INPUT`; one above this is the outbox's `Refused` event.
+pub const MAX_LONG_MESSAGE_TEXT: usize = 359;
 /// Floods and zero-hop sends carry 2-byte path hashes (ADR 0009).
 const HASH_SIZE: u8 = 2;
 const RECORD_VERSION: u8 = 2;
