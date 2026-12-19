@@ -141,6 +141,24 @@ async fn c2_passes_on_a_good_fake() {
 }
 
 #[tokio::test]
+async fn c2_passes_when_the_reset_before_the_reply_loses_the_flood() {
+    // The record is durable but the flood is still in the radio's queue when
+    // the reset comes, as on the Heltec and Wio benches (spec issue 339).
+    let air = air();
+    air.delay_mk_air(500);
+    let (r, notes) = go(C2::new(RUN, invite()), &air, "c2lost").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        notes.contains("run reset-before-ack: exactly one message announced: pass"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("listed by the depot before any Sent"),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
 async fn c2_fails_when_the_message_is_duplicated() {
     let air = air();
     air.duplicate_messages();
@@ -372,6 +390,18 @@ async fn c2_passes_with_a_host_depot_observer() {
     let (r, notes) = go_host(C2::new(RUN, invite()), &air, "c2host").await;
     assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
     assert!(notes.contains("announced on air once: pass"), "{notes}");
+}
+
+#[tokio::test]
+async fn c2_passes_with_a_host_depot_when_the_reset_loses_the_flood() {
+    let air = host_depot_air();
+    air.delay_mk_air(500);
+    let (r, notes) = go_host(C2::new(RUN, invite()), &air, "c2hostlost").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        notes.contains("run reset-before-ack: announced on air once: pass"),
+        "{notes}"
+    );
 }
 
 #[tokio::test]

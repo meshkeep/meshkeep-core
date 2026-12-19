@@ -1593,3 +1593,92 @@ fn s13_6_journal_failing_from_start_blocks_all_transmits_until_recovery() {
         "COMMAND reply after recovery"
     );
 }
+
+/// Spec issue 339, as on the companion bench: a message already Stored, then
+/// a Send whose records are all durable but whose flood is still in the
+/// radio's queue when power goes, then the same reference again after the
+/// restart. The message is never flooded again: nothing goes out for it
+/// until `CHECK0` after the boot, then a zero-hop seeking resend reaches the
+/// depot, whose announcement lists it, and the journal shows Stored (1).
+#[test]
+fn s13_7_reboot_before_flood_leaves_air_resend_same_ref_seeks_then_stored() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = Rig::new(0x5130_0000_0000_0007, 1_800_000_000);
+    let ha = hash_of(7);
+    let _hello = app_hello(&mut rig, 0x10);
+    app_configure_invite(&mut rig, 0x11, &invite_text(0, u32::MAX));
+    let earlier = client_ref(0x5130_0000_0000_0007, 1);
+    let _ = app_command(&mut rig, 0x12, &send_ref_cmd(ha, earlier, "earlier"));
+    let earlier_id = message_for_ref(&rig.journal_events(), earlier);
+    assert_eq!(run_until_stored(&mut rig, earlier_id, 600_000), 1);
+    rig.run_for(60_000);
+
+    let reference = client_ref(0x5130_0000_0000_0007, 2);
+    let cmd = send_ref_cmd(ha, reference, "lost flood");
+    let boot_at = rig.with_radio(|r, now| {
+        let _ = r.raw_send(now, SERIAL, CLIENT, &chunk_frames(0x05, 0x13, &cmd)[0]);
+        assert!(
+            !r.pending_tx.is_empty(),
+            "the flood was handed to the radio"
+        );
+        r.pending_tx.clear();
+        r.boot(now);
+        now
+    });
+    assert!(
+        rig.records.borrow().keys().any(|k| k[0] == MK_CLASS_REFS),
+        "the references record was durable"
+    );
+    assert!(
+        radio_on_air(&rig).iter().all(|p| p.text != "lost flood"),
+        "the flood never left the radio"
+    );
+
+    let _hello2 = app_hello(&mut rig, 0x20);
+    let before = rig.journal_events().len();
+    let frames = app_command(&mut rig, 0x21, &send_ref_cmd(ha, reference, "lost flood"));
+    assert_eq!(response(&frames, 0x05, 0x21).expect("OK").0, 0);
+    let id = message_for_ref(&rig.journal_events(), reference);
+    let queued_again = rig.journal_events()[before..]
+        .iter()
+        .filter(|(_, ev)| matches!(decode_event(ev), ApiEvent::Queued { id: got, .. } if got == id))
+        .count();
+    assert_eq!(queued_again, 1, "the resend reports the restored message");
+    assert_eq!(
+        rig.radio().status().outbox_messages,
+        2,
+        "nothing new queued"
+    );
+
+    let n = run_until_stored(&mut rig, id, boot_at + 600_000);
+    assert_eq!(n, 1);
+    let air: Vec<OnAir> = radio_on_air(&rig)
+        .into_iter()
+        .filter(|p| p.text == "lost flood")
+        .collect();
+    assert!(!air.is_empty(), "the message went on air");
+    assert!(
+        air.iter()
+            .all(|p| p.route == Route::Direct && p.hops == 0 && p.attempt > 0),
+        "never flooded again, only seeking resends: {air:?}"
+    );
+    assert!(
+        air[0].at >= boot_at + 180_000,
+        "the first resend waits CHECK0 from the boot, went at {}",
+        air[0].at - boot_at
+    );
+    assert_eq!(air[0].attempt, 1);
+    let states: Vec<OutboxState> = rig
+        .journal_events()
+        .iter()
+        .filter_map(|(_, ev)| match decode_event(ev) {
+            ApiEvent::State { id: got, state, .. } if got == id => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states.last(),
+        Some(&OutboxState::Stored(1)),
+        "journal states {states:?}"
+    );
+}
