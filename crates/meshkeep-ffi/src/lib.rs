@@ -17,6 +17,7 @@ extern crate alloc;
 mod codec;
 mod node;
 mod proto;
+mod refs;
 mod rt;
 mod store;
 
@@ -121,6 +122,12 @@ pub const MK_CLASS_DEPOT_RECORD: u8 = 7;
 /// channel hash in byte 15; the value is version 1 then the invite text.
 /// Written after `mk_start` and restored before it. Leaving deletes it.
 pub const MK_CLASS_INVITE: u8 = 8;
+
+/// Record class of a member channel's client reference list: the id is zeros
+/// with the channel hash in byte 15; the value is version 1, count, then
+/// `ref, id` per entry, oldest first, at most 32. Restored before `mk_start`
+/// and deleted with the channel.
+pub const MK_CLASS_REFS: u8 = 9;
 
 /// `mk_proto_rx` transport: USB or hardware serial.
 pub const MK_TRANSPORT_SERIAL: u8 = 0;

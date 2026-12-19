@@ -72,6 +72,8 @@ pub use message::{
 #[cfg(feature = "alloc")]
 pub use observe::DepotObservation;
 #[cfg(feature = "alloc")]
+pub use outbox::OutboxMessage;
+#[cfg(feature = "alloc")]
 pub use paths::PathBook;
 pub use raw::{MAX_APP_RX_LOG, MAX_APP_TX, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 pub use record::{Content, Opened, RecordHeader};

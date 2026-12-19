@@ -15,6 +15,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -24,22 +25,25 @@ use meshkeep_core::depot::store::{MAX_CHANNELS, MemStore, Store, StoreError};
 use meshkeep_core::depot::{
     AnnouncementLog, Depot, DepotOutput, DepotPersist, DepotState, Priority, Provisioning,
 };
+use meshkeep_core::outbox::OutboxState;
 use meshkeep_core::raw::PT_GRP_DATA;
 use meshkeep_core::{
     ChannelSecret, DepotId, Error, Invite, Member, MemberConfig, MemberKeys, MemberLimits,
-    MemberOutput, MemberTerms, Now, RawPacket, RecordKey,
+    MemberOutput, MemberTerms, MessageId, Now, RawPacket, RecordKey,
 };
 use rand_core::RngCore;
 
 use meshkeep_core::api::{Command, Event as ApiEvent, FORMAT_2};
 
 use crate::codec;
+use crate::refs::{self, Aux};
 use crate::rt::PlatformRng;
 use crate::store::{CCeilings, CStorage, Log, Shared};
 use crate::{
     CLASS_DEPOT, MK_CFG_DEPOT_CHANNEL, MK_CFG_DEPOT_REMOVE, MK_CFG_INVITE, MK_CFG_REMOVE_CHANNEL,
-    MK_CLASS_INVITE, MK_ERR_ARG, MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT, MK_ERR_STATE,
-    MK_ERR_STORAGE, MK_ERR_VERSION, MK_OUT_EVENT, MK_OUT_PERSIST, MK_TX_MEMBER as TX_MEMBER,
+    MK_CLASS_INVITE, MK_CLASS_REFS, MK_ERR_ARG, MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT,
+    MK_ERR_STATE, MK_ERR_STORAGE, MK_ERR_VERSION, MK_OUT_EVENT, MK_OUT_PERSIST,
+    MK_TX_MEMBER as TX_MEMBER,
 };
 
 /// Map a core error to the ABI code. Variants a newer core adds are input
@@ -151,6 +155,13 @@ pub struct Node<R: RngCore> {
     /// A restored invite record of a newer version was refused: `start`
     /// refuses the whole node as it does for newer member records.
     invite_newer: bool,
+    /// A restored class 9 reference record of a newer version was refused.
+    refs_newer: bool,
+    /// Per-channel client references and report state, keyed by hash.
+    aux: Vec<Aux>,
+    /// The channel hash and message whose class 2 record was offered while a
+    /// new reference waited for it to become durable.
+    refs_after_message: Option<(u8, MessageId)>,
     /// Keys of stored records of the member channels (classes 1 to 3, 8 and
     /// 9), for the deletes a leave queues.
     record_keys: Vec<[u8; 17]>,
@@ -207,6 +218,9 @@ impl<R: RngCore> Node<R> {
             member_records: Vec::new(),
             invite_records: Vec::new(),
             invite_newer: false,
+            refs_newer: false,
+            aux: Vec::new(),
+            refs_after_message: None,
             record_keys: Vec::new(),
             last_now: Now::new(0, None),
             node_failed: Vec::new(),
@@ -233,6 +247,30 @@ impl<R: RngCore> Node<R> {
     fn fail(&mut self, code: i32) -> i32 {
         self.counters.last_error = code;
         code
+    }
+
+    fn aux_for(&self, hash: u8) -> Option<&Aux> {
+        self.aux.iter().find(|a| a.hash == hash)
+    }
+
+    fn aux_for_mut(&mut self, hash: u8) -> &mut Aux {
+        if let Some(i) = self.aux.iter().position(|a| a.hash == hash) {
+            &mut self.aux[i]
+        } else {
+            self.aux.push(Aux::new(hash));
+            self.aux.last_mut().expect("just pushed")
+        }
+    }
+
+    fn push_event(&mut self, ev: ApiEvent) {
+        self.out.push_back(Held {
+            out: Output {
+                kind: MK_OUT_EVENT,
+                key: [0; 17],
+                value: ev.encode(),
+            },
+            src: Src::None,
+        });
     }
 
     /// True with `mk_platform.max_member_channels` 1 to 4.
@@ -331,6 +369,27 @@ impl<R: RngCore> Node<R> {
                 self.note_record_key(key_bytes(key.class, &key.id), true);
                 Ok(())
             }
+            MK_CLASS_REFS => {
+                if !self.member_role() || key.id[..15].iter().any(|&b| b != 0) {
+                    return Err(self.fail(MK_ERR_INPUT));
+                }
+                let hash = key.id[15];
+                match refs::decode(value) {
+                    Err(refs::DecodeError::Newer) => {
+                        self.refs_newer = true;
+                        self.note_record_key(key_bytes(key.class, &key.id), true);
+                        Err(self.fail(MK_ERR_VERSION))
+                    }
+                    Err(refs::DecodeError::Invalid) => Err(self.fail(MK_ERR_INPUT)),
+                    Ok(entries) => {
+                        self.note_record_key(key_bytes(key.class, &key.id), true);
+                        let aux = self.aux_for_mut(hash);
+                        aux.refs = entries;
+                        aux.dirty = false;
+                        Ok(())
+                    }
+                }
+            }
             CLASS_DEPOT => {
                 let p = DepotPersist::from_bytes(value).map_err(|e| self.fail(code(&e)))?;
                 let id = DepotId([key.id[0], key.id[1], key.id[2], key.id[3]]);
@@ -349,7 +408,7 @@ impl<R: RngCore> Node<R> {
             return Err(self.fail(MK_ERR_STATE));
         }
         if self.member_role() {
-            if self.invite_newer {
+            if self.invite_newer || self.refs_newer {
                 let c = MK_ERR_VERSION;
                 self.counters.last_error = c;
                 return Err(c);
@@ -670,6 +729,10 @@ impl<R: RngCore> Node<R> {
                 src: Src::None,
             });
         }
+        self.aux.retain(|a| a.hash != hash);
+        if self.refs_after_message.is_some_and(|(h, _)| h == hash) {
+            self.refs_after_message = None;
+        }
         Ok(())
     }
 
@@ -936,7 +999,7 @@ impl<R: RngCore> Node<R> {
                     m.transmitted(now, handle, &mut self.rng);
                     Ok(())
                 }
-                // ReportState is #313.
+                // ReportState is format 2 with the member role only.
                 Command::ReportState { .. } => Ok(()),
             };
             return r.map_err(|e| self.fail(code(&e)));
@@ -950,19 +1013,16 @@ impl<R: RngCore> Node<R> {
                 .transmitted(now, handle & 0x3fff_ffff, &mut self.rng);
             return Ok(());
         }
-        if let Command::ReportState { all: true, .. } = c {
-            if self.members.is_empty() {
-                return Err(self.fail(MK_ERR_STATE));
-            }
-            return Ok(());
+        if let Command::ReportState { all, channel } = c {
+            return self.report_state(all, channel).map_err(|e| self.fail(e));
         }
+
         let ch = match c {
             Command::Send { channel, .. }
             | Command::Discard { channel, .. }
             | Command::TryAgain { channel, .. }
-            | Command::FetchHistory { channel, .. }
-            | Command::ReportState { channel, .. } => channel,
-            Command::Transmitted { .. } => unreachable!(),
+            | Command::FetchHistory { channel, .. } => channel,
+            Command::ReportState { .. } | Command::Transmitted { .. } => unreachable!(),
         };
         let idx = match ch {
             Some(ch) => match self.members.iter().position(|s| s.hash == ch) {
@@ -977,17 +1037,297 @@ impl<R: RngCore> Node<R> {
                 }
             }
         };
-        let m = &mut self.members[idx].member;
+        let hash = self.members[idx].hash;
         let r = match c {
-            Command::Send { text, .. } => m.send(now, text, &mut self.rng).map(|_| ()),
-            Command::Discard { id, .. } => m.discard(now, id, &mut self.rng),
-            Command::TryAgain { id, .. } => m.retry(now, id, &mut self.rng),
-            Command::FetchHistory { depot, .. } => m.fetch_older(now, depot, &mut self.rng),
-            Command::Transmitted { .. } => unreachable!(),
-            // ReportState is #313.
-            Command::ReportState { .. } => Ok(()),
+            Command::Send {
+                text, reference, ..
+            } => {
+                if reference != [0; 12]
+                    && let Some(entry) = self
+                        .aux_for(hash)
+                        .and_then(|a| a.find_ref(&reference))
+                        .cloned()
+                {
+                    let held = {
+                        let m = &self.members[idx].member;
+                        m.outbox_messages()
+                            .find(|m| m.id == entry.id)
+                            .map(|m| (m.sender_ts, m.state, alloc::string::String::from(m.text)))
+                    };
+                    if let Some((sender_ts, state_now, text)) = held {
+                        self.aux_for_mut(hash).set_ref_state(&entry.id, state_now);
+                        self.push_event(ApiEvent::Queued {
+                            channel: Some(hash),
+                            id: entry.id,
+                            reference: entry.reference,
+                            sender_ts,
+                            text,
+                        });
+                    } else {
+                        // The class 9 record has no state field and after a
+                        // reboot the core cannot say how this message left
+                        // the outbox. Spec issue #336 asks for an explicit
+                        // unknown state; until then Discarded is the least
+                        // wrong existing answer: no copy is held, and
+                        // Retired would invent a specific stored history.
+                        let state = entry.state.unwrap_or(OutboxState::Discarded);
+                        self.push_event(ApiEvent::State {
+                            channel: Some(hash),
+                            id: entry.id,
+                            state,
+                        });
+                    }
+                    return Ok(());
+                }
+                match self.members[idx].member.send(now, text, &mut self.rng) {
+                    Ok(Some(id)) => {
+                        if reference != [0; 12] {
+                            let aux = self.aux_for_mut(hash);
+                            aux.add_ref(reference, id);
+                            aux.dirty = true;
+                        }
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        self.aux_for_mut(hash).refused.push(reference);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Command::Discard { id, .. } => {
+                let r = self.members[idx].member.discard(now, id, &mut self.rng);
+                let state = self.members[idx]
+                    .member
+                    .outbox_state(&id)
+                    .unwrap_or(OutboxState::Discarded);
+                if let Some(aux) = self.aux.iter_mut().find(|a| a.hash == hash) {
+                    for e in &mut aux.refs {
+                        if e.id == id {
+                            e.state = Some(state);
+                        }
+                    }
+                }
+                r
+            }
+            Command::TryAgain { id, .. } => self.members[idx].member.retry(now, id, &mut self.rng),
+            Command::FetchHistory { depot, .. } => {
+                self.members[idx]
+                    .member
+                    .fetch_older(now, depot, &mut self.rng)
+            }
+            Command::ReportState { .. } | Command::Transmitted { .. } => unreachable!(),
         };
         r.map_err(|e| self.fail(code(&e)))
+    }
+
+    /// `ReportState` for one channel or every channel, in the order the
+    /// protocol fixes: `Channel`, each outbox message `Queued` then `State`,
+    /// `CheckedAt`, `EarlierOnDepot` and `DepotNotStoring` where showing,
+    /// `References`, then once `StorageFault` if set and `ReportDone`.
+    fn report_state(&mut self, all: bool, channel: Option<u8>) -> Result<(), i32> {
+        if !self.member_role() {
+            return Ok(());
+        }
+        let indices: Vec<usize> = if all {
+            if self.members.is_empty() {
+                return Err(MK_ERR_STATE);
+            }
+            (0..self.members.len()).collect()
+        } else {
+            let idx = match channel {
+                Some(ch) => self
+                    .members
+                    .iter()
+                    .position(|s| s.hash == ch)
+                    .ok_or(MK_ERR_INPUT)?,
+                None => {
+                    if self.members.len() == 1 {
+                        0
+                    } else {
+                        return Err(MK_ERR_INPUT);
+                    }
+                }
+            };
+            alloc::vec![idx]
+        };
+        let fault = self.node_fault || self.members.iter().any(|s| s.member.status().storage_fault);
+        let done_channel = indices.first().map_or(0, |&i| self.members[i].hash);
+        for idx in indices {
+            let hash = self.members[idx].hash;
+            let mut payloads: Vec<Vec<u8>> = Vec::new();
+            {
+                let member = &self.members[idx].member;
+                let invite = &self.members[idx].invite;
+                let refs = self
+                    .aux_for(hash)
+                    .map(|a| a.refs.clone())
+                    .unwrap_or_default();
+                payloads.push(
+                    ApiEvent::Channel {
+                        channel: Some(hash),
+                        invite_version: invite.version,
+                        valid_from: invite.valid_from,
+                        valid_until: invite.valid_until,
+                        depots: invite.depots.to_vec(),
+                        name: String::from(invite.event_name.as_str()),
+                    }
+                    .encode(),
+                );
+                for m in member.outbox_messages() {
+                    let reference = refs
+                        .iter()
+                        .find(|e| e.id == m.id)
+                        .map_or([0; 12], |e| e.reference);
+                    payloads.push(
+                        ApiEvent::Queued {
+                            channel: Some(hash),
+                            id: m.id,
+                            reference,
+                            sender_ts: m.sender_ts,
+                            text: String::from(m.text),
+                        }
+                        .encode(),
+                    );
+                    payloads.push(
+                        ApiEvent::State {
+                            channel: Some(hash),
+                            id: m.id,
+                            state: m.state,
+                        }
+                        .encode(),
+                    );
+                }
+                let depots = member.depots();
+                // The core keeps CheckedAt and "not storing" in RAM only:
+                // after a reboot neither is set until the next check, so
+                // both are reported only when the core has them. CheckedAt
+                // is learned from events; earlier and not-storing are
+                // queried from the member.
+                if let Some(aux) = self.aux_for(hash) {
+                    for d in &depots {
+                        if let Some((_, unix)) = aux.checked.iter().find(|(dd, _)| dd == d) {
+                            payloads.push(
+                                ApiEvent::CheckedAt {
+                                    channel: Some(hash),
+                                    depot: *d,
+                                    unix: *unix,
+                                }
+                                .encode(),
+                            );
+                        }
+                    }
+                }
+                for d in &depots {
+                    if member.earlier_on_depot(*d) {
+                        payloads.push(
+                            ApiEvent::EarlierOnDepot {
+                                channel: Some(hash),
+                                depot: *d,
+                                earlier: true,
+                            }
+                            .encode(),
+                        );
+                    }
+                    if member.depot_not_storing(*d) {
+                        payloads.push(
+                            ApiEvent::DepotNotStoring {
+                                channel: Some(hash),
+                                depot: *d,
+                            }
+                            .encode(),
+                        );
+                    }
+                }
+                payloads.push(
+                    ApiEvent::References {
+                        channel: Some(hash),
+                        references: refs.iter().map(|e| (e.reference, e.id)).collect(),
+                    }
+                    .encode(),
+                );
+            }
+            for value in payloads {
+                self.out.push_back(Held {
+                    out: Output {
+                        kind: MK_OUT_EVENT,
+                        key: [0; 17],
+                        value,
+                    },
+                    src: Src::None,
+                });
+            }
+        }
+        if fault {
+            self.push_event(ApiEvent::StorageFault);
+        }
+        self.push_event(ApiEvent::ReportDone {
+            all,
+            channel: Some(if all { 0 } else { done_channel }),
+        });
+        Ok(())
+    }
+
+    /// Queues the class 9 record with the latest reference list, replacing a
+    /// queued copy of the same record if there is one.
+    fn queue_refs_persist(&mut self, hash: u8) {
+        let Some(aux) = self.aux_for(hash) else {
+            return;
+        };
+        let value = refs::encode(&aux.refs);
+        let key = refs::record_key(hash);
+        if let Some(i) = self.aux.iter().position(|a| a.hash == hash) {
+            self.aux[i].dirty = false;
+        }
+        self.note_record_key(key, true);
+        if let Some(h) = self
+            .out
+            .iter_mut()
+            .find(|h| h.out.kind == MK_OUT_PERSIST && h.out.key == key)
+        {
+            h.out.value = value;
+        } else if let Some(p) = self
+            .node_failed
+            .iter_mut()
+            .find(|p| p.out.kind == MK_OUT_PERSIST && p.out.key == key)
+        {
+            p.out.value = value;
+        } else {
+            self.out.push_back(Held {
+                out: Output {
+                    kind: MK_OUT_PERSIST,
+                    key,
+                    value,
+                },
+                src: Src::Node,
+            });
+        }
+    }
+
+    /// The reference a `Queued` event carries and the reference a `Refused`
+    /// event carries, and updates the per-channel report state from events.
+    fn note_member_event(&mut self, idx: usize, e: &meshkeep_core::MemberEvent) -> [u8; 12] {
+        let hash = self.members[idx].hash;
+        match e {
+            meshkeep_core::MemberEvent::Queued { message, .. } => {
+                let aux = self.aux_for_mut(hash);
+                aux.set_ref_state(message, OutboxState::Queued);
+                aux.ref_for_id(message)
+            }
+            meshkeep_core::MemberEvent::State { message, state } => {
+                self.aux_for_mut(hash).set_ref_state(message, *state);
+                [0; 12]
+            }
+            meshkeep_core::MemberEvent::Refused { .. } => {
+                let r = &mut self.aux_for_mut(hash).refused;
+                if r.is_empty() { [0; 12] } else { r.remove(0) }
+            }
+            meshkeep_core::MemberEvent::CheckedAt { depot, unix } => {
+                self.aux_for_mut(hash).set_checked(*depot, *unix);
+                [0; 12]
+            }
+            _ => [0; 12],
+        }
     }
 
     /// Every raw packet the radio decoded. True if a role took it.
@@ -1146,7 +1486,7 @@ impl<R: RngCore> Node<R> {
         self.node_failed.iter().any(|r| {
             let k = r.out.key;
             matches!(k[0], 1..=3 | 8 | 9) && k[16] == hash
-        })
+        }) || self.aux_for(hash).is_some_and(|a| a.dirty)
     }
 
     fn depot_pending(&self, id: DepotId) -> bool {
@@ -1262,8 +1602,36 @@ impl<R: RngCore> Node<R> {
                             let mut kb = key_bytes(key.class, &key.id);
                             let src = match slot {
                                 Some(i) => {
-                                    kb[16] = self.members[usize::from(i)].hash;
+                                    let idx = usize::from(i);
+                                    let hash = self.members[idx].hash;
+                                    kb[16] = hash;
                                     self.note_record_key(kb, !value.is_empty());
+                                    if key.class == meshkeep_core::member::CLASS_MESSAGE {
+                                        let hit = self.aux_for(hash).and_then(|a| {
+                                            a.pending_ref_ids
+                                                .iter()
+                                                .find(|id| RecordKey::message(id) == key)
+                                                .copied()
+                                        });
+                                        if let Some(id) = hit {
+                                            if value.is_empty() {
+                                                // The message left the outbox
+                                                // before its record was
+                                                // written: stop waiting and
+                                                // write the list with its
+                                                // outcome (see #336).
+                                                let ready =
+                                                    self.aux_for_mut(hash).ref_message_durable(&id);
+                                                if ready
+                                                    && self.aux_for(hash).is_some_and(|a| a.dirty)
+                                                {
+                                                    self.queue_refs_persist(hash);
+                                                }
+                                            } else {
+                                                self.refs_after_message = Some((hash, id));
+                                            }
+                                        }
+                                    }
                                     Src::Slot(i)
                                 }
                                 None => Src::Member,
@@ -1283,11 +1651,16 @@ impl<R: RngCore> Node<R> {
                             {
                                 self.accept_invite_update(usize::from(i), u);
                             }
+                            let reference = match slot {
+                                Some(i) => self.note_member_event(usize::from(i), &e),
+                                None => [0; 12],
+                            };
                             let value = match slot {
                                 Some(i) => encode_member_event(
                                     &e,
                                     Some(self.members[usize::from(i)].hash),
                                     FORMAT_2,
+                                    reference,
                                 ),
                                 None => codec::member_event(&e),
                             };
@@ -1341,8 +1714,18 @@ impl<R: RngCore> Node<R> {
                 }
             }
             Src::Slot(i) => {
+                let hash = self.members.get(usize::from(i)).map(|s| s.hash);
                 if let Some(s) = self.members.get_mut(usize::from(i)) {
                     s.member.persist_done(now, ok);
+                }
+                if let Some((h, id)) = self.refs_after_message.take()
+                    && hash == Some(h)
+                    && ok
+                {
+                    let ready = self.aux_for_mut(h).ref_message_durable(&id);
+                    if ready && self.aux_for(h).is_some_and(|a| a.dirty) {
+                        self.queue_refs_persist(h);
+                    }
                 }
             }
             Src::Depot(h) => {
@@ -1697,15 +2080,27 @@ fn encode_member_event(
     e: &meshkeep_core::MemberEvent,
     ch: Option<u8>,
     format: u8,
+    reference: [u8; 12],
 ) -> Option<Vec<u8>> {
     if format != FORMAT_2 {
         return codec::member_event(e);
     }
     let mut ev = ApiEvent::from(e);
     match &mut ev {
-        ApiEvent::Queued { channel, .. }
-        | ApiEvent::State { channel, .. }
-        | ApiEvent::Refused { channel, .. }
+        ApiEvent::Queued {
+            channel,
+            reference: r,
+            ..
+        }
+        | ApiEvent::Refused {
+            channel,
+            reference: r,
+            ..
+        } => {
+            *channel = ch;
+            *r = reference;
+        }
+        ApiEvent::State { channel, .. }
         | ApiEvent::DepotNotStoring { channel, .. }
         | ApiEvent::DepotStoring { channel, .. }
         | ApiEvent::Heard { channel, .. }

@@ -522,6 +522,15 @@ struct Check {
     on_air: bool,
 }
 
+/// One outbox message as a host query sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct OutboxMessage<'a> {
+    pub id: MessageId,
+    pub sender_ts: u32,
+    pub text: &'a str,
+    pub state: OutboxState,
+}
+
 /// The sender's outbox for one channel.
 #[derive(Clone, Debug)]
 pub struct Outbox {
@@ -687,6 +696,25 @@ impl Outbox {
             .iter()
             .find(|m| m.id == *message)
             .map(Message::state)
+    }
+
+    /// Messages held, oldest first, excluding retired ones.
+    pub fn messages(&self) -> impl Iterator<Item = OutboxMessage<'_>> + '_ {
+        self.messages
+            .iter()
+            .filter(|m| !m.retired)
+            .map(|m| OutboxMessage {
+                id: m.id,
+                sender_ts: m.timestamp,
+                text: m.text.as_str(),
+                state: m.state(),
+            })
+    }
+
+    /// True while "Depot D is not storing" is showing for a pinned depot.
+    pub fn depot_not_storing(&self, depot: DepotId) -> bool {
+        self.depot_index(depot)
+            .is_some_and(|i| self.depots[i].noticed)
     }
 
     /// The internal phase, which can be ahead of the state shown.
