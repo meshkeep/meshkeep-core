@@ -172,6 +172,7 @@ fn only_the_commands_the_harness_uses_pass() {
         meshkeep_host::bench::CMD_SEND_TXT_MSG,
         meshkeep_host::bench::CMD_ADD_UPDATE_CONTACT,
         meshkeep_host::bench::CMD_SET_ADVERT_NAME,
+        meshkeep_host::bench::CMD_RESET_PATH,
     ];
     let reboot = [meshkeep_host::bench::CMD_REBOOT];
     let meshkeep = [meshkeep_core::proto::CMD_MESHKEEP];
@@ -578,8 +579,8 @@ async fn the_connector_blocks_every_disallowed_code_to_a_meshkeep_companion() {
 
     use meshkeep_companion::Transport;
     use meshkeep_host::bench::{
-        CMD_ADD_UPDATE_CONTACT, CMD_REBOOT, CMD_SEND_TXT_MSG, CMD_SET_ADVERT_NAME, Log, NodeSpec,
-        Recorder,
+        CMD_ADD_UPDATE_CONTACT, CMD_REBOOT, CMD_RESET_PATH, CMD_SEND_TXT_MSG, CMD_SET_ADVERT_NAME,
+        Log, NodeSpec, Recorder,
     };
 
     async fn phase(armed: bool, may_set_channel: bool) -> (Vec<u8>, Vec<u8>) {
@@ -645,6 +646,7 @@ async fn the_connector_blocks_every_disallowed_code_to_a_meshkeep_companion() {
         CMD_SEND_TXT_MSG,
         CMD_ADD_UPDATE_CONTACT,
         CMD_SET_ADVERT_NAME,
+        CMD_RESET_PATH,
         CMD_REBOOT,
         meshkeep_core::proto::CMD_MESHKEEP,
     ];
@@ -666,6 +668,7 @@ async fn the_connector_blocks_every_disallowed_code_to_a_meshkeep_companion() {
         CMD_SEND_TXT_MSG,
         CMD_ADD_UPDATE_CONTACT,
         CMD_SET_ADVERT_NAME,
+        CMD_RESET_PATH,
         CMD_REBOOT,
         meshkeep_core::proto::CMD_MESHKEEP,
     ];

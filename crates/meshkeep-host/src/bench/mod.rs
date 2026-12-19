@@ -76,6 +76,7 @@ pub const CMD_SEND_TXT_MSG: u8 = 2;
 pub const CMD_GET_CONTACTS: u8 = 4;
 pub const CMD_SET_ADVERT_NAME: u8 = 8;
 pub const CMD_ADD_UPDATE_CONTACT: u8 = 9;
+pub const CMD_RESET_PATH: u8 = 13;
 pub const CMD_REBOOT: u8 = 19;
 
 // ---------------------------------------------------------------------------
@@ -416,7 +417,7 @@ pub type SharedLog = Arc<Mutex<Log>>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub may_set_channel: bool,
-    /// SET_ADVERT_NAME, ADD_UPDATE_CONTACT and SEND_TXT_MSG.
+    /// SET_ADVERT_NAME, ADD_UPDATE_CONTACT, SEND_TXT_MSG and RESET_PATH.
     pub may_admin: bool,
     /// CMD_REBOOT.
     pub may_reboot: bool,
@@ -435,7 +436,9 @@ pub fn command_allowed(code: u8, armed: bool, scope: Scope) -> bool {
         | cmd::SEND_SELF_ADVERT
         | cmd::SEND_CHANNEL_TXT_MSG
         | cmd::SEND_TRACE_PATH => armed,
-        CMD_SEND_TXT_MSG | CMD_ADD_UPDATE_CONTACT | CMD_SET_ADVERT_NAME => armed && scope.may_admin,
+        CMD_SEND_TXT_MSG | CMD_ADD_UPDATE_CONTACT | CMD_SET_ADVERT_NAME | CMD_RESET_PATH => {
+            armed && scope.may_admin
+        }
         CMD_REBOOT => armed && scope.may_reboot,
         meshkeep_core::proto::CMD_MESHKEEP => armed && scope.may_meshkeep,
         cmd::SET_CHANNEL => armed && scope.may_set_channel,
