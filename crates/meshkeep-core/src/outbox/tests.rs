@@ -1321,19 +1321,22 @@ fn checks_stamp_exactly_the_largest_depot_time_learned() {
 }
 
 #[test]
-fn a_depot_time_learned_over_two_hours_ago_stamps_zero() {
+fn a_depot_time_over_two_hours_old_is_tried_once_then_0_until_23_hours() {
     let (mut h, d, mut out) = timed_setup(5000);
     let learned = h.now - h.timers.check0;
     let mut stamps = Vec::new();
-    while h.now < learned + 3 * 3_600_000 {
+    while h.now < learned + 25 * 3_600_000 {
         stamps.push((h.now - learned, d.check_in(&out).unwrap().0.depot_time));
         over_limit_at_zero(&mut h, &out);
         out = next_check(&mut h, &d);
     }
-    assert!(stamps.iter().any(|&(age, _)| age > 2 * 3_600_000));
-    for (age, stamp) in stamps {
-        let want = if age <= 2 * 3_600_000 { 5000 } else { 0 };
-        assert_eq!(stamp, want, "age {age}");
+    let two_h = 2 * 3_600_000;
+    assert!(stamps.iter().any(|&(age, _)| age > 23 * 3_600_000));
+    let old: Vec<_> = stamps.iter().filter(|(age, _)| *age > two_h).collect();
+    assert_eq!(old.first().map(|x| x.1), Some(5000), "tried once");
+    assert!(old[1..].iter().all(|x| x.1 == 0), "then 0: {old:?}");
+    for (age, stamp) in stamps.iter().filter(|(age, _)| *age <= two_h) {
+        assert_eq!(*stamp, 5000, "age {age}");
     }
 }
 
@@ -2907,4 +2910,45 @@ fn a_send_sweeps_retired_entries_before_taking_room() {
     assert_eq!(h.ob.len(), 4, "retired entry was not swept before push");
     assert_eq!(h.ob.messages.capacity(), 4);
     assert_eq!(h.ob.state(&ids[1]), None);
+}
+
+#[test]
+fn a_held_time_the_depot_finds_over_24_hours_old_is_dropped_once_then_the_message_is_stored() {
+    // The depot's running time moves on faster than the member's clock (each
+    // start adds minutes, the member's clock may stop in sleep), so a stamp
+    // the member holds as 3 hours old is over 24 hours old to the depot,
+    // which drops it with no status. Stamped 0 it answers, and the member
+    // takes the fresh time.
+    let (mut h, mut d, out) = timed_setup(5000);
+    let id =
+        h.ob.messages()
+            .next()
+            .map(|m| m.id)
+            .unwrap_or_else(|| panic!("a message"));
+    let learned = h.now - h.timers.check0;
+    d.held.push(match &d.check_in(&out).unwrap().0.op {
+        Op::Check { hashes } => hashes[0],
+        _ => panic!("not a check"),
+    });
+    d.time = 90_000;
+    let mut out = out;
+    // Two hours of unanswered requests, the depot unreachable.
+    while h.now <= learned + 2 * 3_600_000 {
+        over_limit_at_zero(&mut h, &out);
+        out = next_check(&mut h, &d);
+    }
+    // First over 2 hours old: the held 5000, which this depot drops.
+    let (req, _, _) = d.check_in(&out).unwrap();
+    assert_eq!(req.depot_time, 5000);
+    out = next_check(&mut h, &d);
+    // Then 0, which it answers with the fresh time.
+    let (req, _, _) = d.check_in(&out).unwrap();
+    assert_eq!(req.depot_time, 0);
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    let (req, _, _) = d.check_in(&out).expect("resent with a fresh tag");
+    assert_eq!(req.depot_time, 90_000);
+    let st = d.answer(&out, StatusCode::Done).unwrap();
+    h.heard(&st);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
 }

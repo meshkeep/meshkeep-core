@@ -26,7 +26,7 @@
 //! **Depot time.** Requests are stamped with exactly the largest depot time
 //! learned from MAC-verified announcements in the current confirmed epoch and
 //! from statuses answering this member's tags, or 0 when none is held or it
-//! was learned over 2 hours ago by the local clock. A confirmed new epoch
+//! was learned over 23 hours ago by the local clock. A confirmed new epoch
 //! replaces the value with the reply's. A list carries no depot time, so a
 //! list that confirms an epoch replaces it with the time the confirming list
 //! was stamped with, which that depot reported and has now answered.
@@ -76,8 +76,17 @@ use crate::time::{Millis, jitter};
 use crate::types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
 
 /// A depot time learned longer ago than this, by the local clock, is not
-/// used: requests are stamped 0 (wire format, Request freshness).
-pub const DEPOT_TIME_TTL: Millis = 2 * 3_600_000;
+/// used: requests are stamped 0 (wire format, Request freshness). Under 24 h
+/// because a depot drops a stamp over 24 h old without a status. The depot's
+/// own view of a stamp's age can exceed the member's: each depot start adds
+/// up to 32 minutes of running time, and a member clock may stop in sleep. So
+/// a held value over [`DEPOT_TIME_FRESH`] old is tried once and, unanswered,
+/// followed by stamps of 0 (see [`DepotTime::stamp`]); a depot answers a
+/// stamp of 0, or one 2 to 24 hours old, with a code 1 status, and one ahead
+/// of its clock shows the depot went back.
+pub const DEPOT_TIME_TTL: Millis = 23 * 3_600_000;
+/// A held depot time this young is always stamped: the depot answers it.
+pub const DEPOT_TIME_FRESH: Millis = 2 * 3_600_000;
 /// Confirmed epochs remembered per depot, current last.
 pub const MAX_EPOCHS: usize = 8;
 /// Held packet prefixes remembered (the packet heard and its attempt 0).
@@ -214,7 +223,10 @@ impl Default for SyncTimers {
 /// (wire format, Request freshness).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct DepotTime {
-    value: Option<(u32, Millis)>,
+    /// Value, whether a request was already stamped with it while over
+    /// [`DEPOT_TIME_FRESH`] old (the next one is stamped 0), and when it was
+    /// learned. Packed so the Option takes the bool's niche.
+    value: Option<(u32, bool, Millis)>,
 }
 
 impl DepotTime {
@@ -223,14 +235,14 @@ impl DepotTime {
     /// tag is current, a replayed announcement may not be.
     pub fn learn(&mut self, now: Millis, t: u32, refresh: bool) {
         match self.value {
-            Some((v, _)) if t < v || (t == v && !refresh) => {}
-            _ => self.value = Some((t, now)),
+            Some((v, _, _)) if t < v || (t == v && !refresh) => {}
+            _ => self.value = Some((t, false, now)),
         }
     }
 
     /// Takes `t` whatever is held: a new epoch's log may restart lower.
     pub fn replace(&mut self, now: Millis, t: u32) {
-        self.value = Some((t, now));
+        self.value = Some((t, false, now));
     }
 
     /// Forgets the value.
@@ -238,14 +250,36 @@ impl DepotTime {
         self.value = None;
     }
 
-    /// What to stamp a request with: exactly the value held, never
-    /// extrapolated, or 0 if there is none or it was learned over 2 hours
-    /// ago.
-    pub fn stamp(&self, now: Millis) -> u32 {
+    /// What the next request would be stamped with, without taking it.
+    pub fn peek(&self, now: Millis) -> u32 {
         match self.value {
-            Some((v, at)) if now.saturating_sub(at) <= DEPOT_TIME_TTL => v,
-            _ => 0,
+            Some((v, tried, at)) => {
+                let age = now.saturating_sub(at);
+                if age <= DEPOT_TIME_FRESH || (age <= DEPOT_TIME_TTL && !tried) {
+                    v
+                } else {
+                    0
+                }
+            }
+            None => 0,
         }
+    }
+
+    /// What to stamp a request with, and note it was used: exactly the value
+    /// held, never extrapolated. A value over 2 hours old is tried once; if
+    /// nothing is learned from the depot afterwards, requests are stamped 0
+    /// (they are answered with a status, which a stamp the depot finds over
+    /// 24 hours old is not) until a fresh time is learned. 0 too if there is
+    /// none or it was learned over 23 hours ago.
+    pub fn stamp(&mut self, now: Millis) -> u32 {
+        let v = self.peek(now);
+        if let Some((_, tried, at)) = &mut self.value
+            && v != 0
+            && now.saturating_sub(*at) > DEPOT_TIME_FRESH
+        {
+            *tried = true;
+        }
+        v
     }
 }
 
@@ -738,7 +772,7 @@ impl MemberSync {
 
     /// What a request sent now would be stamped with.
     pub fn stamp(&self, now: Millis) -> u32 {
-        self.time.stamp(now)
+        self.time.peek(now)
     }
 
     pub fn state(&self) -> SyncState {
