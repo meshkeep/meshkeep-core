@@ -15,6 +15,10 @@ use meshkeep_core::Millis;
 /// its own start.
 pub trait HostClock: Clock {
     fn now_ms(&self) -> Millis;
+    /// The same clock as a [`FakeClock`], when it is one, so fake radios can tick on it.
+    fn fake_clock(&self) -> Option<FakeClock> {
+        None
+    }
 }
 
 /// Host time: monotonic milliseconds and the wall clock, both injected.
@@ -71,5 +75,8 @@ impl Time for MonotonicClock {
 impl HostClock for FakeClock {
     fn now_ms(&self) -> Millis {
         FakeClock::now_ms(self)
+    }
+    fn fake_clock(&self) -> Option<FakeClock> {
+        Some(self.clone())
     }
 }

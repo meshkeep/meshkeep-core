@@ -159,12 +159,20 @@ fn only_the_commands_the_harness_uses_pass() {
         cmd::DEVICE_QUERY,
         cmd::SYNC_NEXT_MESSAGE,
         cmd::GET_CHANNEL,
+        meshkeep_host::bench::CMD_GET_CONTACTS,
+        meshkeep_host::bench::CMD_GET_DEVICE_TIME,
     ];
     let sends = [
         cmd::SEND_RAW_PACKET,
         cmd::SEND_SELF_ADVERT,
         cmd::SEND_CHANNEL_TXT_MSG,
         cmd::SEND_TRACE_PATH,
+        meshkeep_host::bench::CMD_SEND_TXT_MSG,
+        meshkeep_host::bench::CMD_ADD_UPDATE_CONTACT,
+        meshkeep_host::bench::CMD_SET_ADVERT_NAME,
+        meshkeep_host::bench::CMD_REBOOT,
+        meshkeep_host::bench::CMD_SET_DEVICE_TIME,
+        meshkeep_core::proto::CMD_MESHKEEP,
     ];
     for code in 0..=255u8 {
         let read = reads.contains(&code);

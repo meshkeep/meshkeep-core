@@ -9,7 +9,9 @@
 //! Nothing here transmits except through [`Nodes::send_raw`], which re-reads the sender's radio
 //! settings and refuses off the bench settings.
 
-use meshkeep_companion::Event;
+use std::collections::VecDeque;
+
+use meshkeep_companion::{Event, Transport};
 use meshkeep_core::record::{self, Content, RecordHeader};
 use meshkeep_core::{ChannelSecret, MemberKeys, RawPacket};
 
@@ -314,4 +316,388 @@ pub fn direct_custom(path: meshkeep_core::Path, payload: &[u8]) -> RawPacket {
         path,
         payload: heapless::Vec::from_slice(payload).expect("payload fits"),
     }
+}
+
+/// The bench file role of our Meshkeep companion build.
+pub const MKCOMPANION: &str = "mkcompanion";
+
+/// A status line from a stock or Meshkeep companion link, with clock deadlines.
+pub struct LinkSession<'a, T: Transport, C: HostClock> {
+    t: &'a mut T,
+    clock: C,
+    client: meshkeep_core::proto::client::Client,
+    pushes: VecDeque<Vec<u8>>,
+    /// Raw packets heard in PUSH_CODE_LOG_RX_DATA pushes, in order.
+    pub heard: Vec<Heard>,
+    /// Every frame received during the last stock exchange.
+    pub last_frames: Vec<Vec<u8>>,
+    /// Stock pushes seen (code, body after the code).
+    pub stock_pushes: Vec<(u8, Vec<u8>)>,
+    pub hello: Option<meshkeep_core::proto::client::HelloReply>,
+}
+
+impl<'a, T: Transport, C: HostClock> LinkSession<'a, T, C> {
+    pub fn new(t: &'a mut T, clock: C) -> Self {
+        Self {
+            t,
+            clock,
+            client: meshkeep_core::proto::client::Client::new(meshkeep_core::proto::F_MAX, 1),
+            pushes: VecDeque::new(),
+            heard: Vec::new(),
+            last_frames: Vec::new(),
+            stock_pushes: Vec::new(),
+            hello: None,
+        }
+    }
+
+    fn note_frame(&mut self, frame: &[u8]) {
+        if frame.is_empty() {
+            return;
+        }
+        if frame.len() >= 3 && frame[0] == meshkeep_companion::codes::push::LOG_RX_DATA {
+            self.heard
+                .push(Heard::new(self.clock.now_ms(), frame[3..].to_vec()));
+        } else if frame[0] >= 0x80 && frame[0] != meshkeep_core::proto::PUSH_CODE_MESHKEEP {
+            self.stock_pushes.push((frame[0], frame[1..].to_vec()));
+        }
+    }
+
+    /// One frame from the radio, or `None` after `ms` on the clock.
+    async fn recv_raw(&mut self, ms: u64) -> Option<Vec<u8>> {
+        let clock = self.clock.clone();
+        let sleep = clock.sleep_ms(ms);
+        tokio::pin!(sleep);
+        let f = tokio::select! {
+            biased;
+            r = self.t.recv() => r.ok()?,
+            _ = &mut sleep => return None,
+        };
+        self.note_frame(&f);
+        Some(f)
+    }
+
+    /// Waits up to `ms` on the clock and records every rx-log push heard.
+    pub async fn listen(&mut self, ms: u64) {
+        let deadline = self.clock.now_ms().saturating_add(ms);
+        loop {
+            let now = self.clock.now_ms();
+            if now >= deadline {
+                return;
+            }
+            let _ = self.recv_raw(deadline - now).await;
+        }
+    }
+
+    async fn wait_exchange(
+        &mut self,
+        ex: &mut meshkeep_core::proto::client::Exchange,
+    ) -> Result<meshkeep_core::proto::client::Step, String> {
+        let clock = self.clock.clone();
+        let sleep = clock.sleep_ms(meshkeep_core::proto::client::REPLY_TIMEOUT_MS);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                r = self.t.recv() => {
+                    let f = r.map_err(|e| e.to_string())?;
+                    self.note_frame(&f);
+                    if f.first() == Some(&meshkeep_core::proto::PUSH_CODE_MESHKEEP) {
+                        self.pushes.push_back(f);
+                        continue;
+                    }
+                    match ex.on_frame(&f) {
+                        meshkeep_core::proto::client::Step::Wait => {}
+                        s => return Ok(s),
+                    }
+                }
+                _ = &mut sleep => return Ok(ex.on_timeout()),
+            }
+        }
+    }
+
+    pub async fn exchange(
+        &mut self,
+        mut ex: meshkeep_core::proto::client::Exchange,
+    ) -> Result<meshkeep_core::proto::client::Response, String> {
+        use meshkeep_core::proto::client::{Failure, Step};
+        let mut step = ex.start();
+        loop {
+            match step {
+                Step::Send(f) => {
+                    self.t.send(&f).await.map_err(|e| e.to_string())?;
+                    step = self.wait_exchange(&mut ex).await?;
+                }
+                Step::Done(r) => return Ok(r),
+                Step::Failed(Failure::NoReply) => return Err("no reply".into()),
+                Step::Failed(Failure::LostReply) => return Err("lost reply".into()),
+                Step::Failed(Failure::Sequence) => return Err("bad sequence".into()),
+                Step::Wait => step = self.wait_exchange(&mut ex).await?,
+            }
+        }
+    }
+
+    pub async fn hello(&mut self) -> Result<meshkeep_core::proto::client::HelloReply, String> {
+        let ex = self.client.hello(meshkeep_core::api::FORMAT_2);
+        let r = self.exchange(ex).await?;
+        if r.status != meshkeep_core::proto::OK {
+            return Err(format!(
+                "HELLO refused: {}",
+                meshkeep_core::proto::client::status_name(r.status)
+            ));
+        }
+        let h = meshkeep_core::proto::client::HelloReply::parse(&r.body)
+            .ok_or_else(|| "HELLO reply not understood".to_string())?;
+        self.hello = Some(h);
+        Ok(h)
+    }
+
+    pub async fn set_clock(&mut self, unix: u32) -> Result<(), String> {
+        let ex = self.client.set_clock(unix);
+        let r = self.exchange(ex).await?;
+        if r.status != meshkeep_core::proto::OK {
+            return Err(format!(
+                "SET_CLOCK refused: {}",
+                meshkeep_core::proto::client::status_name(r.status)
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn configure_invite(&mut self, text: &[u8]) -> Result<(), String> {
+        let ex = self.client.configure_invite(text);
+        let r = self.exchange(ex).await?;
+        if r.status != meshkeep_core::proto::OK {
+            return Err(format!(
+                "CONFIGURE refused: {}",
+                meshkeep_core::proto::client::status_name(r.status)
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn command(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let ex = self.client.command(bytes);
+        let r = self.exchange(ex).await?;
+        if r.status != meshkeep_core::proto::OK {
+            return Err(format!(
+                "COMMAND refused: {}",
+                meshkeep_core::proto::client::status_name(r.status)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Starts `COMMAND` and writes its first frame without waiting for the reply.
+    pub async fn command_start_only(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut ex = self.client.command(bytes);
+        match ex.start() {
+            meshkeep_core::proto::client::Step::Send(f) => {
+                self.t.send(&f).await.map_err(|e| e.to_string())
+            }
+            _ => Err("command has no first frame".into()),
+        }
+    }
+
+    pub async fn read_events(
+        &mut self,
+        journal: u32,
+        cursor: u32,
+    ) -> Result<(u8, meshkeep_core::proto::client::ReadEventsReply), String> {
+        let ex = self.client.read_events(journal, cursor);
+        let r = self.exchange(ex).await?;
+        if r.status != meshkeep_core::proto::OK && r.status != meshkeep_core::proto::GAP {
+            return Err(format!(
+                "READ_EVENTS refused: {}",
+                meshkeep_core::proto::client::status_name(r.status)
+            ));
+        }
+        let reply = meshkeep_core::proto::client::ReadEventsReply::parse(&r.body)
+            .ok_or_else(|| "READ_EVENTS reply not understood".to_string())?;
+        Ok((r.status, reply))
+    }
+
+    /// Replays from `cursor` (or first on GAP) and collects events up to the
+    /// `next` the READ_EVENTS reply gave, plus any already pushed.
+    pub async fn read_events_from(
+        &mut self,
+        journal: u32,
+        cursor: u32,
+        wait_ms: u64,
+    ) -> Result<(u8, u32, u32, Vec<(u32, meshkeep_core::api::Event)>), String> {
+        let (status, reply) = self.read_events(journal, cursor).await?;
+        let start = if status == meshkeep_core::proto::OK {
+            cursor
+        } else {
+            reply.first_sequence
+        };
+        let mut reader = meshkeep_core::proto::client::EventReader::new(start);
+        reader.restart(status, &reply);
+        let mut out = Vec::new();
+        let deadline = self.clock.now_ms().saturating_add(wait_ms);
+        loop {
+            if let Some(frame) = self.pushes.pop_front() {
+                if let Some((seq, data)) = reader.on_frame(&frame)
+                    && let Ok(Some(ev)) = meshkeep_core::api::Event::decode(&data)
+                {
+                    out.push((seq, ev));
+                }
+                continue;
+            }
+            if reader.next_sequence() >= reply.next_sequence {
+                break;
+            }
+            let now = self.clock.now_ms();
+            if now >= deadline {
+                break;
+            }
+            match self.recv_raw(deadline - now).await {
+                Some(f) if f.first() == Some(&meshkeep_core::proto::PUSH_CODE_MESHKEEP) => {
+                    self.pushes.push_back(f);
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Ok((status, reply.first_sequence, reply.next_sequence, out))
+    }
+
+    pub async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.t.send(frame).await.map_err(|e| e.to_string())
+    }
+
+    /// Sends a stock command frame and waits for a reply whose first byte is `want`.
+    pub async fn stock_exchange(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, String> {
+        self.last_frames.clear();
+        self.send_frame(frame).await?;
+        let deadline = self
+            .clock
+            .now_ms()
+            .saturating_add(meshkeep_core::proto::client::REPLY_TIMEOUT_MS);
+        loop {
+            let now = self.clock.now_ms();
+            if now >= deadline {
+                return Err(format!("no stock reply code {want}"));
+            }
+            let Some(f) = self.recv_raw(deadline - now).await else {
+                return Err(format!("no stock reply code {want}"));
+            };
+            if f.is_empty() || f[0] == meshkeep_companion::codes::push::LOG_RX_DATA {
+                continue;
+            }
+            self.last_frames.push(f.clone());
+            if f[0] == want {
+                return Ok(f);
+            }
+            if f[0] == meshkeep_companion::codes::resp::ERR {
+                return Err(format!("stock error {}", f.get(1).copied().unwrap_or(0)));
+            }
+        }
+    }
+
+    /// Sends a stock frame and reads every frame until one starts with `end_code`.
+    pub async fn stock_until(
+        &mut self,
+        frame: &[u8],
+        end_code: u8,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        self.last_frames.clear();
+        self.send_frame(frame).await?;
+        let deadline = self
+            .clock
+            .now_ms()
+            .saturating_add(meshkeep_core::proto::client::REPLY_TIMEOUT_MS);
+        loop {
+            let now = self.clock.now_ms();
+            if now >= deadline {
+                return Err(format!("no stock frame code {end_code}"));
+            }
+            let Some(f) = self.recv_raw(deadline - now).await else {
+                return Err(format!("no stock frame code {end_code}"));
+            };
+            if f.is_empty() || f[0] == meshkeep_companion::codes::push::LOG_RX_DATA {
+                continue;
+            }
+            self.last_frames.push(f.clone());
+            if f[0] == end_code {
+                return Ok(self.last_frames.clone());
+            }
+        }
+    }
+}
+
+/// A host depot machine driven over a stock companion by a scenario.
+pub struct HostDepot {
+    depot: meshkeep_core::depot::Depot<meshkeep_core::depot::store::MemStore>,
+    record: Option<meshkeep_core::depot::DepotPersist>,
+    rng: super::fake::TestRng,
+}
+
+impl HostDepot {
+    pub fn new(secret: [u8; 16], depot: meshkeep_core::DepotId) -> Self {
+        let keys = meshkeep_core::DepotChannelKeys::for_depot(
+            &meshkeep_core::MemberKeys::derive(&meshkeep_core::ChannelSecret(secret)),
+            depot,
+        );
+        let store = meshkeep_core::depot::store::MemStore::new(40, 4096).expect("host depot store");
+        Self {
+            depot: meshkeep_core::depot::Depot::new(keys, Vec::new(), store, None),
+            record: None,
+            rng: super::fake::TestRng(0x51a7_c0de_0000_0018),
+        }
+    }
+
+    fn apply(
+        &mut self,
+        now: u64,
+        mut work: Vec<meshkeep_core::depot::DepotOutput>,
+    ) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let mut next = Vec::new();
+            for o in std::mem::take(&mut work) {
+                match o {
+                    meshkeep_core::depot::DepotOutput::Persist => {
+                        self.record = self.depot.persist();
+                        next.extend(self.depot.persist_done(now, true, &mut self.rng));
+                    }
+                    meshkeep_core::depot::DepotOutput::Transmit { raw, .. } => {
+                        out.push(raw.to_vec())
+                    }
+                    _ => {}
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            work = next;
+        }
+        out
+    }
+
+    pub fn on_raw(&mut self, now: u64, raw: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(pkt) = meshkeep_core::RawPacket::decode(raw) else {
+            return Vec::new();
+        };
+        let out = self.depot.on_raw(now, &pkt, &mut self.rng);
+        self.apply(now, out)
+    }
+
+    pub fn on_tick(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let out = self.depot.on_tick(now, &mut self.rng);
+        self.apply(now, out)
+    }
+
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.depot.next_deadline()
+    }
+}
+
+/// Raw bytes of a message id (18 bytes).
+pub fn id_bytes(id: &meshkeep_core::MessageId) -> [u8; 18] {
+    let mut b = [0u8; 18];
+    b[0..4].copy_from_slice(&id.sender_prefix);
+    b[4..6].copy_from_slice(&id.sender_epoch.to_le_bytes());
+    b[6..10].copy_from_slice(&id.sequence.to_le_bytes());
+    b[10..18].copy_from_slice(&id.digest);
+    b
 }
