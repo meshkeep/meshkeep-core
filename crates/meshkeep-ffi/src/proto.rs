@@ -4,10 +4,11 @@
 use alloc::vec::Vec;
 
 use meshkeep_core::Now;
-use meshkeep_core::proto::{Backend, ChannelRead, DepotInfo, HelloInfo};
+use meshkeep_core::proto::{Backend, ChannelRead, DepotInfo, HelloInfo, StatusInfo};
 use rand_core::RngCore;
 
 use crate::node::Node;
+use crate::rt;
 use crate::{MK_CAP_DEPOT, MK_CAP_MEMBER_SYNC, MK_CAP_OUTBOX, mk_abi_version};
 
 /// Capability bits of a node with these roles.
@@ -31,8 +32,9 @@ impl<R: RngCore> Node<R> {
 
 impl<R: RngCore> Backend for Node<R> {
     fn hello(&self) -> HelloInfo {
-        // The event journal and the Meshkeep clock come with #75: until then
-        // the journal reads as empty and the clock as unset.
+        // The event journal comes with #75: until then it reads as empty.
+        // The server answers HELLO's clock from SET_CLOCK and the last
+        // unix_s it saw.
         HelloInfo {
             abi_version: mk_abi_version(),
             capabilities: capabilities(self.roles()),
@@ -44,6 +46,26 @@ impl<R: RngCore> Backend for Node<R> {
             journal_id: 0,
             first_sequence: 0,
             next_sequence: 0,
+        }
+    }
+
+    fn status(&self) -> StatusInfo {
+        let d = self.depot_summary();
+        let m = self.member_status().unwrap_or_default();
+        let (used, peak, budget) = rt::heap();
+        StatusInfo {
+            store_state: d.state,
+            store_epoch: d.epoch,
+            held_packets: d.held,
+            oldest_held_s: d.oldest_s,
+            outbox_messages: m.outbox_messages,
+            rx_taken: self.counters.rx_taken,
+            rx_ignored: self.counters.rx_ignored,
+            heap_budget: budget as u32,
+            heap_used: used as u32,
+            heap_peak: peak as u32,
+            last_error: self.counters.last_error,
+            faults: self.faults(),
         }
     }
 

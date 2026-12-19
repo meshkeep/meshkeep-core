@@ -396,14 +396,14 @@ static void test_proto(void) {
 
     /* HELLO: magic, protocol 1, ABI, core version (skipped), capabilities
      * depot, command and event version 0x81, max transfer 1024, roles depot,
-     * no faults, clock unset, empty journal. */
+     * no faults, clock 1 (the last unix_s was not 0), empty journal. */
     static const uint8_t hello[8] = {0xD0, 0x01, 0x10, 'M', 'K', 1, 0x81, 173};
     n = ask(c, 1, ser, hello, sizeof hello, r, epoch);
     CHECK(n == 44);
     static const uint8_t hello_head[11] = {0x50, 0x01, 0x10, 0, 'M', 'K', 1,
                                            MK_ABI_MINOR, 0, MK_ABI_MAJOR, 0};
     static const uint8_t hello_tail[27] = {4, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x81,
-                                           0x00, 0x04, 0x02, 0, 0};
+                                           0x00, 0x04, 0x02, 0, 1};
     CHECK(memcmp(r, hello_head, 11) == 0);
     CHECK(memcmp(r + 17, hello_tail, 27) == 0);
 

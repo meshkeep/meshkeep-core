@@ -1062,11 +1062,15 @@ fn role_platform(seed: &mut Xorshift, max_member_channels: u32) -> mk_platform {
 }
 
 fn invite_for(secret: [u8; 16]) -> alloc::string::String {
+    invite_window_for(secret, 0, u32::MAX)
+}
+
+fn invite_window_for(secret: [u8; 16], valid_from: u32, valid_until: u32) -> alloc::string::String {
     Invite {
         version: 1,
         secret: ChannelSecret(secret),
-        valid_from: 0,
-        valid_until: u32::MAX,
+        valid_from,
+        valid_until,
         depots: heapless::Vec::from_slice(&[DEPOT]).unwrap(),
         region: heapless::String::new(),
         event_name: heapless::String::try_from("Test").unwrap(),
@@ -1126,14 +1130,28 @@ unsafe fn ask(
     f: &[u8],
 ) -> Vec<u8> {
     // SAFETY: `c` is the node; the buffers are valid.
+    unsafe { ask_now(c, recs, ms(t), client, tr, f) }
+}
+
+/// Sends a frame with a chosen `mk_now`; returns the reply once every write
+/// is answered.
+unsafe fn ask_now(
+    c: *mut mk_core,
+    recs: &mut Records,
+    now: mk_now,
+    client: u8,
+    tr: u8,
+    f: &[u8],
+) -> Vec<u8> {
+    // SAFETY: `c` is the node; the buffers are valid.
     unsafe {
-        assert_eq!(mk_proto_rx(c, ms(t), tr, client, f.as_ptr(), f.len()), 1);
-        recs.drain(c, t);
+        assert_eq!(mk_proto_rx(c, now, tr, client, f.as_ptr(), f.len()), 1);
+        recs.drain(c, now.mono_ms);
         let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
         let mut buf = [0u8; MK_PROTO_FRAME_MAX];
         let r = mk_proto_poll(
             c,
-            ms(t),
+            now,
             &mut via,
             &mut who,
             buf.as_mut_ptr(),
@@ -2730,6 +2748,395 @@ fn after_restart_a_waiting_message_resends_zero_hop() {
         }
         let (_, p) = zero_hop.expect("a zero-hop resend after the reboot");
         assert_eq!(p.payload[0], ha);
+    }
+}
+
+// ---- companion protocol: STATUS, SET_CLOCK and the Meshkeep clock (S08) ----
+
+/// The HELLO reply's clock byte: header 4, then 27 body bytes before clock.
+fn hello_clock(r: &[u8]) -> u8 {
+    assert_eq!((r[0], r[1], r[3]), (0x50, 0x01, 0));
+    r[31]
+}
+
+#[test]
+fn status_body_is_byte_for_byte_against_known_counters() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0001);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+
+        // One ignored packet, one taken packet, one command error, one queued
+        // message. Member only: the depot fields stay zero.
+        let bad = [0u8];
+        assert_eq!(mk_rx(c, ms(1), bad.as_ptr(), 1, 0, 0), MK_RX_IGNORED);
+        let grp = sealed_grp();
+        assert_eq!(
+            mk_rx(c, ms(2), grp.as_ptr(), grp.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        let mut events = Vec::new();
+        recs.drain_into(c, 2, &mut events);
+        let unknown = send_cmd(Some(0x55), FORMAT_2, "nope");
+        assert_eq!(
+            mk_command(c, ms(3), unknown.as_ptr(), unknown.len()),
+            MK_ERR_INPUT
+        );
+        let send = send_cmd(Some(ha), FORMAT_2, "hello");
+        assert_eq!(mk_command(c, ms(4), send.as_ptr(), send.len()), MK_OK);
+        recs.drain(c, 4);
+
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(
+            (
+                st.store_state,
+                st.store_epoch,
+                st.held_packets,
+                st.oldest_held_s,
+                st.outbox_messages,
+                st.rx_taken,
+                st.rx_ignored,
+                st.heap_budget,
+                st.heap_used,
+                st.heap_peak,
+                st.last_error,
+                st.faults,
+            ),
+            (0, 0, 0, 0, 1, 1, 1, 0, 0, 0, MK_ERR_INPUT, 0)
+        );
+
+        let ser = MK_TRANSPORT_SERIAL;
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask(c, &mut recs, 5, 1, ser, &hello)[3], 0);
+        let r = ask(c, &mut recs, 6, 1, ser, &[0xD0, 0x02, 0x11]);
+        assert_eq!(
+            r,
+            [
+                0x50, 0x02, 0x11, 0x00, // reply header
+                0,    // store state
+                0, 0, // store epoch
+                0, 0, 0, 0, // held packets
+                0, 0, 0, 0, // oldest held seconds
+                1, 0, 0, 0, // outbox messages
+                1, 0, 0, 0, // rx taken
+                1, 0, 0, 0, // rx ignored
+                0, 0, 0, 0, // heap budget
+                0, 0, 0, 0, // heap used
+                0, 0, 0, 0, // heap peak
+                0xFB, 0xFF, 0xFF, 0xFF, // last error -5
+                0,    // faults
+            ]
+        );
+        assert_eq!(r.len(), 4 + 40);
+        // Not empty.
+        assert_eq!(ask(c, &mut recs, 7, 1, ser, &[0xD0, 0x02, 0x12, 0])[3], 4);
+    }
+}
+
+#[test]
+fn before_set_clock_zero_unix_is_advisory_and_a_send_floods() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0002);
+    let platform = role_platform(&mut seed, 1);
+    let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let send = send_cmd(Some(ha), FORMAT_2, "advisory");
+        let now = mk_now {
+            mono_ms: 1_000,
+            unix_s: 0,
+        };
+        assert_eq!(mk_command(c, now, send.as_ptr(), send.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_000, &mut events);
+        let queued_ts = events
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued { sender_ts, .. } => Some(sender_ts),
+                _ => None,
+            })
+            .expect("queued");
+        assert_eq!(queued_ts, 0);
+        let (raw, class, _) = next_member_tx(c, 1_000).expect("advisory window floods");
+        assert_eq!(class, MK_TX_MEMBER);
+        assert_eq!(RawPacket::decode(&raw).unwrap().route, Route::Flood);
+    }
+}
+
+#[test]
+fn set_clock_backwards_and_forwards_changes_what_a_member_sees() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0003);
+    let platform = role_platform(&mut seed, 1);
+    let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        // The RTC reads inside the window.
+        let rtc_inside = mk_now {
+            mono_ms: 0,
+            unix_s: 1_800_000_050,
+        };
+        assert_eq!(mk_start(c, rtc_inside), MK_OK);
+        recs.drain(c, 0);
+        let ser = MK_TRANSPORT_SERIAL;
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask_now(c, &mut recs, rtc_inside, 1, ser, &hello)[3], 0);
+
+        // Any transport carries these ops; no session before HELLO.
+        let station = MK_TRANSPORT_STATION;
+        assert_eq!(
+            ask_now(c, &mut recs, rtc_inside, 2, station, &[0xD0, 0x02, 1])[3],
+            6
+        );
+        assert_eq!(
+            ask_now(
+                c,
+                &mut recs,
+                rtc_inside,
+                2,
+                station,
+                &[0xD0, 0x03, 1, 0, 0, 0, 0]
+            )[3],
+            6
+        );
+        assert_eq!(ask_now(c, &mut recs, rtc_inside, 2, station, &hello)[3], 0);
+        assert_eq!(
+            ask_now(c, &mut recs, rtc_inside, 2, station, &[0xD0, 0x02, 2]).len(),
+            4 + 40
+        );
+
+        // SET_CLOCK backwards, below the RTC: before valid_from. A send is
+        // queued with the Meshkeep time and does not flood.
+        let early = 1_799_999_000u32.to_le_bytes();
+        let mut clk = alloc::vec![0xD0, 0x03, 0x20];
+        clk.extend_from_slice(&early);
+        assert_eq!(
+            ask_now(c, &mut recs, rtc_inside, 1, ser, &clk),
+            [0x50, 0x03, 0x20, 0]
+        );
+        let mut taken = 0u32;
+        assert_eq!(mk_clock_take(c, &mut taken), 1);
+        assert_eq!(taken, 1_799_999_000);
+        assert_eq!(mk_clock_take(c, &mut taken), 0);
+        assert_eq!(taken, 1_799_999_000, "a zero leave the value alone");
+        assert_eq!(mk_clock_take(c, core::ptr::null_mut()), MK_ERR_ARG);
+
+        let send_early = send_cmd(Some(ha), FORMAT_2, "early");
+        let now_early = mk_now {
+            mono_ms: 1_000,
+            unix_s: 1_800_000_050,
+        };
+        assert_eq!(
+            mk_command(c, now_early, send_early.as_ptr(), send_early.len()),
+            MK_OK
+        );
+        let mut ev = Vec::new();
+        recs.drain_into(c, 1_000, &mut ev);
+        let ts = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued { sender_ts, .. } => Some(sender_ts),
+                _ => None,
+            })
+            .expect("queued early");
+        assert_eq!(ts, 1_799_999_001, "the member sees the Meshkeep clock");
+        assert!(
+            next_member_tx(c, 1_000).is_none(),
+            "outside the validity window the send does not flood"
+        );
+
+        // SET_CLOCK forwards into the window: the earlier send and a new send
+        // flood.
+        let inside = 1_800_000_050u32.to_le_bytes();
+        let mut clk = alloc::vec![0xD0, 0x03, 0x21];
+        clk.extend_from_slice(&inside);
+        assert_eq!(
+            ask_now(c, &mut recs, rtc_inside, 1, ser, &clk),
+            [0x50, 0x03, 0x21, 0]
+        );
+        let mut taken = 0u32;
+        assert_eq!(mk_clock_take(c, &mut taken), 1);
+        assert_eq!(taken, 1_800_000_050);
+        assert_eq!(mk_clock_take(c, &mut taken), 0);
+
+        let send_in = send_cmd(Some(ha), FORMAT_2, "inside");
+        let now_in = mk_now {
+            mono_ms: 2_000,
+            unix_s: 1_800_000_050,
+        };
+        assert_eq!(
+            mk_command(c, now_in, send_in.as_ptr(), send_in.len()),
+            MK_OK
+        );
+        let mut ev = Vec::new();
+        recs.drain_into(c, 2_000, &mut ev);
+        let ts = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued { sender_ts, .. } => Some(sender_ts),
+                _ => None,
+            })
+            .expect("queued inside");
+        assert_eq!(ts, 1_800_000_052);
+        let mut floods = 0;
+        while let Some((raw, class, _)) = next_member_tx(c, 1_000) {
+            assert_eq!(class, MK_TX_MEMBER);
+            assert_eq!(RawPacket::decode(&raw).unwrap().route, Route::Flood);
+            floods += 1;
+        }
+        assert_eq!(floods, 2, "the waiting send and the new one flood");
+
+        // SET_CLOCK forwards past valid_until: a send does not flood.
+        let late = 1_900_000_000u32.to_le_bytes();
+        let mut clk = alloc::vec![0xD0, 0x03, 0x22];
+        clk.extend_from_slice(&late);
+        assert_eq!(
+            ask_now(c, &mut recs, rtc_inside, 1, ser, &clk),
+            [0x50, 0x03, 0x22, 0]
+        );
+        let mut taken = 0u32;
+        assert_eq!(mk_clock_take(c, &mut taken), 1);
+        assert_eq!(taken, 1_900_000_000);
+        assert_eq!(mk_clock_take(c, &mut taken), 0);
+        let send_late = send_cmd(Some(ha), FORMAT_2, "late");
+        let now_late = mk_now {
+            mono_ms: 3_000,
+            unix_s: 1_800_000_050,
+        };
+        assert_eq!(
+            mk_command(c, now_late, send_late.as_ptr(), send_late.len()),
+            MK_OK
+        );
+        let mut ev = Vec::new();
+        recs.drain_into(c, 3_000, &mut ev);
+        let ts = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued { sender_ts, .. } => Some(sender_ts),
+                _ => None,
+            })
+            .expect("queued late");
+        assert_eq!(ts, 1_900_000_003);
+        assert!(
+            next_member_tx(c, 1_000).is_none(),
+            "past the validity window the send does not flood"
+        );
+    }
+}
+
+#[test]
+fn hello_clock_reads_0_1_2_and_ops_work_on_every_transport() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0004);
+    let platform = role_platform(&mut seed, 1);
+    let invite = invite_for([7; 16]);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        let zero = mk_now {
+            mono_ms: 100,
+            unix_s: 0,
+        };
+        let rtc = mk_now {
+            mono_ms: 100,
+            unix_s: 1_800_000_000,
+        };
+        // 0: unset and unix_s 0.
+        let r = ask_now(c, &mut recs, zero, 1, MK_TRANSPORT_SERIAL, &hello);
+        assert_eq!(hello_clock(&r), 0);
+        // 1: no SET_CLOCK yet and the last unix_s was not 0.
+        let r = ask_now(c, &mut recs, rtc, 1, MK_TRANSPORT_SERIAL, &hello);
+        assert_eq!(hello_clock(&r), 1);
+        // Back to 0 when the last unix_s is 0 again.
+        let r = ask_now(c, &mut recs, zero, 1, MK_TRANSPORT_SERIAL, &hello);
+        assert_eq!(hello_clock(&r), 0);
+
+        // Both ops answer NO_SESSION outside a session, on every transport,
+        // and work inside one. A 3-byte SET_CLOCK body is BAD_FRAME.
+        let trs = [
+            MK_TRANSPORT_SERIAL,
+            MK_TRANSPORT_BLE,
+            MK_TRANSPORT_OWN_AP,
+            MK_TRANSPORT_STATION,
+        ];
+        for (i, tr) in trs.into_iter().enumerate() {
+            let client = 10 + i as u8;
+            let status = [0xD0, 0x02, 0x30];
+            assert_eq!(
+                ask_now(c, &mut recs, zero, client, tr, &status)[3],
+                6,
+                "STATUS NO_SESSION on {tr}"
+            );
+            let mut clk = alloc::vec![0xD0, 0x03, 0x31];
+            clk.extend_from_slice(&1_800_000_000u32.to_le_bytes());
+            assert_eq!(
+                ask_now(c, &mut recs, zero, client, tr, &clk)[3],
+                6,
+                "SET_CLOCK NO_SESSION on {tr}"
+            );
+            assert_eq!(ask_now(c, &mut recs, zero, client, tr, &hello)[3], 0);
+            let r = ask_now(c, &mut recs, zero, client, tr, &status);
+            assert_eq!((r[3], r.len()), (0, 4 + 40), "STATUS on {tr}");
+            assert_eq!(
+                ask_now(c, &mut recs, zero, client, tr, &clk),
+                [0x50, 0x03, 0x31, 0],
+                "SET_CLOCK on {tr}"
+            );
+            let short = [0xD0, 0x03, 0x32, 1, 2, 3];
+            assert_eq!(
+                ask_now(c, &mut recs, zero, client, tr, &short)[3],
+                4,
+                "3-byte SET_CLOCK is BAD_FRAME on {tr}"
+            );
+        }
+        // 2: after SET_CLOCK, whatever the last unix_s says.
+        let r = ask_now(c, &mut recs, zero, 1, MK_TRANSPORT_SERIAL, &hello);
+        assert_eq!(hello_clock(&r), 2);
+        let r = ask_now(c, &mut recs, rtc, 1, MK_TRANSPORT_SERIAL, &hello);
+        assert_eq!(hello_clock(&r), 2);
     }
 }
 

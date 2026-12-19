@@ -454,6 +454,16 @@ fn now(n: mk_now) -> Now {
     n.into()
 }
 
+/// The time a member call sees: the Meshkeep clock once `SET_CLOCK` has set
+/// it, else the caller's `unix_s`. Depots read only `mono`, so are untouched.
+fn member_now(core: &mk_core, n: mk_now) -> Now {
+    let mut t = now(n);
+    if let Some(u) = core.server.unix(t) {
+        t.unix = Some(u);
+    }
+    t
+}
+
 /// Runs `f` on the node `c` names, with the library entered.
 fn with_core<T>(
     c: *const mk_core,
@@ -686,15 +696,17 @@ pub unsafe extern "C" fn mk_start(c: *mut mk_core, n: mk_now) -> i32 {
         if core.node.started() {
             return Err(MK_ERR_STATE);
         }
+        let raw = now(n);
         for rec in core.server.depot_records() {
             // A record the node refuses is logged and skipped; the rest
             // still start.
-            if let Err(e) = core.node.configure(now(n), MK_CFG_DEPOT_CHANNEL, rec) {
+            if let Err(e) = core.node.configure(raw, MK_CFG_DEPOT_CHANNEL, rec) {
                 rt::log(1, format_args!("mk_start: depot channel record: error {e}"));
             }
         }
-        core.node.start(now(n))?;
-        core.server.start(now(n));
+        let t = member_now(core, n);
+        core.node.start(t)?;
+        core.server.start(raw);
         Ok(())
     });
     done("mk_start", r)
@@ -710,7 +722,8 @@ pub unsafe extern "C" fn mk_configure(
     len: usize,
 ) -> i32 {
     let r = with_core(c, |core| {
-        core.node.configure(now(n), kind, slice(bytes, len)?)
+        let t = member_now(core, n);
+        core.node.configure(t, kind, slice(bytes, len)?)
     });
     done("mk_configure", r)
 }
@@ -719,7 +732,10 @@ pub unsafe extern "C" fn mk_configure(
 /// `MK_FORMAT_2`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_command(c: *mut mk_core, n: mk_now, cmd: *const u8, len: usize) -> i32 {
-    let r = with_core(c, |core| core.node.command(now(n), slice(cmd, len)?));
+    let r = with_core(c, |core| {
+        let t = member_now(core, n);
+        core.node.command(t, slice(cmd, len)?)
+    });
     done("mk_command", r)
 }
 
@@ -735,7 +751,8 @@ pub unsafe extern "C" fn mk_rx(
     rssi_dbm: i16,
 ) -> i32 {
     let r = with_core(c, |core| {
-        core.node.on_rx(now(n), slice(raw, len)?, snr_x4, rssi_dbm)
+        let t = member_now(core, n);
+        core.node.on_rx(t, slice(raw, len)?, snr_x4, rssi_dbm)
     });
     match r {
         Ok(true) => MK_RX_TAKEN,
@@ -749,8 +766,10 @@ pub unsafe extern "C" fn mk_rx(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mk_tick(c: *mut mk_core, n: mk_now) -> i32 {
     let r = with_core(c, |core| {
-        core.node.tick(now(n))?;
-        core.server.tick(now(n));
+        let raw = now(n);
+        let t = member_now(core, n);
+        core.node.tick(t)?;
+        core.server.tick(raw);
         Ok(())
     });
     done("mk_tick", r)
@@ -851,7 +870,8 @@ pub unsafe extern "C" fn mk_persist_done(c: *mut mk_core, n: mk_now, ok: bool) -
             core.server.persist_done(now(n), ok);
             Ok(())
         } else {
-            core.node.persist_done(now(n), ok)
+            let t = member_now(core, n);
+            core.node.persist_done(t, ok)
         }
     });
     done("mk_persist_done", r)
@@ -877,7 +897,8 @@ pub unsafe extern "C" fn mk_poll_tx(
         if core.node.started() && (core.server_inflight || core.server.output_ready()) {
             return Ok(0);
         }
-        match core.node.poll_transmit(now(n), cap) {
+        let t = member_now(core, n);
+        match core.node.poll_transmit(t, cap) {
             Err(MK_ERR_BUFFER) => {
                 // SAFETY: `len` is non-null.
                 unsafe { *len = core.node.needed() };
@@ -1142,6 +1163,26 @@ pub unsafe extern "C" fn mk_proto_session_end(c: *mut mk_core, transport: u8, cl
         Ok(())
     });
     done("mk_proto_session_end", r)
+}
+
+/// Takes the Meshkeep wall clock time set by `SET_CLOCK`, once after each
+/// `SET_CLOCK`: returns 1 and writes Unix seconds, or 0 when none is waiting.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_clock_take(c: *mut mk_core, unix_s: *mut u32) -> i32 {
+    let r = with_core(c, |core| {
+        if unix_s.is_null() {
+            return Err(MK_ERR_ARG);
+        }
+        match core.server.clock_take() {
+            Some(u) => {
+                // SAFETY: non-null.
+                unsafe { *unix_s = u };
+                Ok(1)
+            }
+            None => Ok(0),
+        }
+    });
+    r.unwrap_or_else(|e| done("mk_clock_take", Err(e)))
 }
 
 /// The depot settings in effect: ESP-NOW 0 off or 1 on, and its channel 1 to
