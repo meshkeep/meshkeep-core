@@ -76,6 +76,8 @@ struct H {
     stream: SenderStream,
     epochs: Vec<(DepotId, StoreEpoch)>,
     depots: Vec<DepotId>,
+    /// Messages already forgiven their one flood after a restart.
+    reflooded: std::collections::BTreeSet<(u16, u32)>,
 }
 
 impl H {
@@ -97,6 +99,7 @@ impl H {
             stream,
             epochs: Vec::new(),
             depots: depots.to_vec(),
+            reflooded: std::collections::BTreeSet::new(),
         }
     }
 
@@ -239,9 +242,9 @@ impl H {
             self.ob.restore(r).unwrap();
         }
         // A restored flood never confirmed goes once more: it counts as the
-        // same one flood.
+        // same one flood, once per message in the whole test.
         for m in &self.ob.messages {
-            if !m.reflood {
+            if !m.reflood || !self.reflooded.insert((m.id.sender_epoch, m.id.sequence)) {
                 continue;
             }
             for p in &m.pieces {
@@ -1793,6 +1796,51 @@ fn restart_before_flood_confirmed_floods_once_more() {
 }
 
 #[test]
+fn restarts_without_confirmation_flood_twice_in_all() {
+    let mut h = H::new(&[D1]);
+    let (_, out) = h.send("hello");
+    let mut total = floods(&out).len();
+    let mut recs = persists(&out);
+    for _ in 0..5 {
+        let out = h.restart(&recs);
+        total += floods(&out).len();
+        if let Some(r) = persists(&out).pop() {
+            recs = vec![r];
+        }
+        // 40 minutes with nothing heard: no echo, no depot.
+        let out = h.advance(40 * MIN);
+        total += floods(&out).len();
+        if let Some(r) = persists(&out).pop() {
+            recs = vec![r];
+        }
+    }
+    assert_eq!(total, 2, "the flood and one more, however many restarts");
+}
+
+#[test]
+fn record_marks_the_second_flood_in_version_3_only() {
+    let mut h = H::new(&[D1]);
+    let (_, out) = h.send("hello");
+    let first = persists(&out).remove(0);
+    assert_eq!(first[0], 2, "no mark: still version 2 for older readers");
+    assert_eq!(first[1] & 8, 0);
+    let out = h.restart(core::slice::from_ref(&first));
+    let again = persists(&out).remove(0);
+    assert_eq!(again[0], 3);
+    assert_eq!(again[1] & 8, 8, "marked before the second flood");
+    // Bit 3 is unknown in a version 2 record.
+    let mut bad = again.clone();
+    bad[0] = 2;
+    let mut ob = Outbox::new(keys(), PREFIX, h.stream, InviteTerms::open(&[D1]), h.timers);
+    assert!(ob.restore(&bad).is_err());
+    // Bit 3 without the flooded bit is invalid.
+    let mut bad = again;
+    bad[1] &= !1;
+    let mut ob = Outbox::new(keys(), PREFIX, h.stream, InviteTerms::open(&[D1]), h.timers);
+    assert!(ob.restore(&bad).is_err());
+}
+
+#[test]
 fn restart_after_flood_confirmed_never_floods_again() {
     let mut h = H::new(&[D1]);
     let mut d = Depot::new(D1, E1);
@@ -1869,7 +1917,7 @@ fn restore_rejects_bad_records() {
     let (_, out) = h.send("hello");
     let rec = persists(&out).remove(0);
     let mut newer = rec.clone();
-    newer[0] = 3;
+    newer[0] = RECORD_VERSION + 1;
     assert_eq!(h.ob.restore(&newer), Err(Error::UnknownVersion));
     assert!(h.ob.restore(&rec[..rec.len() - 1]).is_err());
     let mut wrong = rec.clone();
@@ -2230,9 +2278,13 @@ fn restarted_long_message_checks_only_values_sent() {
     let text: String = core::iter::repeat_n('z', 300).collect();
     let (id, out) = h.send(&text);
     d.store(&out);
-    let recs = persists(&out);
+    let mut recs = persists(&out);
     for _ in 0..3 {
-        h.restart(&recs);
+        // The host keeps the newest record: the first restart marks the
+        // second flood in it.
+        if let Some(r) = persists(&h.restart(&recs)).pop() {
+            recs = vec![r];
+        }
     }
     h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
     let out = next_check(&mut h, &d);

@@ -519,6 +519,48 @@ fn a_new_stream_avoids_the_epochs_of_restored_messages() {
 }
 
 #[test]
+fn restart_from_records_keeps_a_confirmed_message_and_never_refloods() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    h.drain_ok();
+    let flood = h.floods().remove(0);
+    // A repeater passes the flood on: confirmed transmitted, and written.
+    h.rx(&RawPacket {
+        route: Route::Flood,
+        payload_type: flood.payload_type,
+        path: crate::types::Path::from_wire(0x41, &[0x12, 0x34]).unwrap(),
+        payload: flood.payload.clone(),
+    });
+    h.drain_ok();
+    assert_eq!(h.m.outbox_state(&id), Some(OutboxState::Sent));
+    h.restart(&[D1]);
+    h.drain_ok();
+    assert_eq!(h.m.outbox_state(&id), Some(OutboxState::Sent));
+    h.advance(60 * S);
+    h.drain_ok();
+    assert!(
+        h.floods().is_empty(),
+        "a confirmed flood is not flooded again"
+    );
+}
+
+#[test]
+fn restarts_flood_an_unconfirmed_message_at_most_once_more() {
+    let mut h = H::new(&[D1]);
+    let _ = h.send("hello");
+    h.drain_ok();
+    let mut total = h.floods().len();
+    for _ in 0..3 {
+        h.restart(&[D1]);
+        h.drain_ok();
+        h.advance(60 * S);
+        h.drain_ok();
+        total += h.floods().len();
+    }
+    assert_eq!(total, 2, "the flood and one more");
+}
+
+#[test]
 fn restart_keeps_confirmed_epochs_from_sync_records() {
     let mut h = H::new(&[D1]);
     // Store a sync record with E1 confirmed, as member sync writes it.
