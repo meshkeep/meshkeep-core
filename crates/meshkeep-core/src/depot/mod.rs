@@ -1152,7 +1152,12 @@ impl<S: Store> Depot<S> {
         if self.pending.is_some() || self.state == DepotState::Stuck {
             return;
         }
-        if self.rollback_at != 0 && now_s.saturating_sub(self.rollback_at) < ROLLBACK_GAP_S {
+        // A saved time ahead of the clock (the store and its time ceiling were
+        // lost, the keyed record kept) is from another timeline: no block.
+        if self.rollback_at != 0
+            && self.rollback_at <= now_s
+            && now_s - self.rollback_at < ROLLBACK_GAP_S
+        {
             return;
         }
         self.new_epoch(rng, out);

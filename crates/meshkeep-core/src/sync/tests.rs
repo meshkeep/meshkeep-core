@@ -2586,3 +2586,17 @@ fn a_replay_lost_on_air_never_counts_towards_giving_up() {
         assert_eq!(h.ms.lacking().count(), 2, "round {round}: neither given up");
     }
 }
+
+#[test]
+fn a_held_time_over_2_hours_old_is_tried_once_then_0_until_learned_afresh() {
+    let mut t = DepotTime::default();
+    t.learn(0, 7000, true);
+    assert_eq!(t.stamp(2 * 3_600_000), 7000);
+    let late = 3 * 3_600_000;
+    assert_eq!(t.peek(late), 7000);
+    assert_eq!(t.stamp(late), 7000);
+    assert_eq!(t.stamp(late + 1), 0);
+    assert_eq!(t.peek(late + 2), 0);
+    t.learn(late + 3, 7001, true);
+    assert_eq!(t.stamp(late + 4), 7001);
+}

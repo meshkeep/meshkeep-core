@@ -77,10 +77,16 @@ use crate::types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
 
 /// A depot time learned longer ago than this, by the local clock, is not
 /// used: requests are stamped 0 (wire format, Request freshness). Under 24 h
-/// because a depot drops a stamp over 24 h old without a status; a held value
-/// older than 2 h is answered with a code 1 status like a stamp of 0, and one
-/// ahead of the depot's clock shows the depot went back.
+/// because a depot drops a stamp over 24 h old without a status. The depot's
+/// own view of a stamp's age can exceed the member's: each depot start adds
+/// up to 32 minutes of running time, and a member clock may stop in sleep. So
+/// a held value over [`DEPOT_TIME_FRESH`] old is tried once and, unanswered,
+/// followed by stamps of 0 (see [`DepotTime::stamp`]); a depot answers a
+/// stamp of 0, or one 2 to 24 hours old, with a code 1 status, and one ahead
+/// of its clock shows the depot went back.
 pub const DEPOT_TIME_TTL: Millis = 23 * 3_600_000;
+/// A held depot time this young is always stamped: the depot answers it.
+pub const DEPOT_TIME_FRESH: Millis = 2 * 3_600_000;
 /// Confirmed epochs remembered per depot, current last.
 pub const MAX_EPOCHS: usize = 8;
 /// Held packet prefixes remembered (the packet heard and its attempt 0).
@@ -218,6 +224,9 @@ impl Default for SyncTimers {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct DepotTime {
     value: Option<(u32, Millis)>,
+    /// A request was sent stamped with a held value over [`DEPOT_TIME_FRESH`]
+    /// old and nothing has been learned since: the next one is stamped 0.
+    tried_old: bool,
 }
 
 impl DepotTime {
@@ -227,28 +236,55 @@ impl DepotTime {
     pub fn learn(&mut self, now: Millis, t: u32, refresh: bool) {
         match self.value {
             Some((v, _)) if t < v || (t == v && !refresh) => {}
-            _ => self.value = Some((t, now)),
+            _ => {
+                self.value = Some((t, now));
+                self.tried_old = false;
+            }
         }
     }
 
     /// Takes `t` whatever is held: a new epoch's log may restart lower.
     pub fn replace(&mut self, now: Millis, t: u32) {
         self.value = Some((t, now));
+        self.tried_old = false;
     }
 
     /// Forgets the value.
     pub fn clear(&mut self) {
         self.value = None;
+        self.tried_old = false;
     }
 
-    /// What to stamp a request with: exactly the value held, never
-    /// extrapolated, or 0 if there is none or it was learned over 23 hours
-    /// ago.
-    pub fn stamp(&self, now: Millis) -> u32 {
+    /// What the next request would be stamped with, without taking it.
+    pub fn peek(&self, now: Millis) -> u32 {
         match self.value {
-            Some((v, at)) if now.saturating_sub(at) <= DEPOT_TIME_TTL => v,
-            _ => 0,
+            Some((v, at)) => {
+                let age = now.saturating_sub(at);
+                if age <= DEPOT_TIME_FRESH || (age <= DEPOT_TIME_TTL && !self.tried_old) {
+                    v
+                } else {
+                    0
+                }
+            }
+            None => 0,
         }
+    }
+
+    /// What to stamp a request with, and note it was used: exactly the value
+    /// held, never extrapolated. A value over 2 hours old is tried once; if
+    /// nothing is learned from the depot afterwards, requests are stamped 0
+    /// (they are answered with a status, which a stamp the depot finds over
+    /// 24 hours old is not) until a fresh time is learned. 0 too if there is
+    /// none or it was learned over 23 hours ago.
+    pub fn stamp(&mut self, now: Millis) -> u32 {
+        let v = self.peek(now);
+        if let Some((_, at)) = self.value
+            && v != 0
+            && now.saturating_sub(at) > DEPOT_TIME_FRESH
+        {
+            self.tried_old = true;
+        }
+        v
     }
 }
 
@@ -741,7 +777,7 @@ impl MemberSync {
 
     /// What a request sent now would be stamped with.
     pub fn stamp(&self, now: Millis) -> u32 {
-        self.time.stamp(now)
+        self.time.peek(now)
     }
 
     pub fn state(&self) -> SyncState {

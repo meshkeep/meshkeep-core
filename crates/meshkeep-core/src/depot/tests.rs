@@ -2100,3 +2100,33 @@ fn requests_from_the_future_change_the_epoch_at_most_once_an_hour() {
     let out = d.on_raw(later, &request(3, ahead, second, list, &reply), &mut rng);
     assert_eq!(out, vec![DepotOutput::Persist]);
 }
+
+#[test]
+fn a_saved_limit_ahead_of_the_clock_does_not_block_a_new_epoch() {
+    // The store and its time ceiling are lost, the keyed record is kept:
+    // the clock restarts near 0 while the saved time is from the old timeline.
+    let mut rng = rng();
+    let mut d = running(mem(), &mut rng);
+    let list = Op::List { since: 0, max: 4 };
+    let reply = path(&[1, 2]);
+    let t = 48 * HOUR;
+    advance(&mut d, &mut rng, 0, t);
+    let e = d.epoch().unwrap();
+    let ahead = stamp(t) + 3 * 3600;
+    d.on_raw(t, &request(1, ahead, e, list.clone(), &reply), &mut rng);
+    d.persist_done(t, true, &mut rng);
+    let (mut store, persisted) = d.into_parts();
+    let persisted = persisted.unwrap();
+    assert!(persisted.rollback_at > 40 * 3600);
+    store.lose_log();
+    assert!(matches!(store.restart(), Recovery::NewLog(_)));
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted)).unpaced();
+    assert_eq!(d.on_tick(0, &mut rng), vec![DepotOutput::Persist]);
+    d.persist_done(0, true, &mut rng);
+    let e2 = d.epoch().unwrap();
+    let t2 = 2 * HOUR;
+    advance(&mut d, &mut rng, 0, t2);
+    let ahead = d.running_secs() + 3 * 3600;
+    let out = d.on_raw(t2, &request(2, ahead, e2, list, &reply), &mut rng);
+    assert_eq!(out, vec![DepotOutput::Persist]);
+}
