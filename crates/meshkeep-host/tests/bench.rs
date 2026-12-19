@@ -204,8 +204,9 @@ async fn sent_counter_counts_every_transmitting_command() {
 
     let airtime = log.lock().unwrap().airtime[0];
     assert_eq!(airtime.sent, 5);
-    assert!(
-        airtime.sent_us >= airtime_us(RAW.len()) + airtime_us(trace.len() + 1),
+    assert_eq!(
+        airtime.sent_us,
+        airtime_us(RAW.len()) + airtime_us(trace.len() + 1),
         "{airtime:?}"
     );
 }
@@ -453,6 +454,38 @@ async fn a_dummy_scenario_writes_the_evidence_directory() {
     for f in ["frames.txt", "notes.txt", "summary.txt"] {
         assert!(fs::read_to_string(dir.join(f)).unwrap().is_ascii());
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn summary_records_the_hello_reply() {
+    use meshkeep_host::bench::write_evidence;
+
+    let bench = bench_file(&[("a", "companion")]);
+    let mut nodes = Nodes::new(&bench, &[], FakeAir::new(), FakeClock::new());
+    nodes.nodes[0].hello = Some(meshkeep_core::proto::client::HelloReply {
+        protocol: 1,
+        abi_version: 9,
+        core_version: [11, 0, 0],
+        capabilities: 0,
+        command_version: 0x82,
+        event_version: 0x82,
+        max_transfer: 1024,
+        roles: 1,
+        faults: 0,
+        clock: 0,
+        journal_id: 0,
+        first_sequence: 0,
+        next_sequence: 0,
+    });
+    let dir = temp_dir("hello");
+    fs::create_dir_all(&dir).unwrap();
+    write_evidence(&dir, "hello", &nodes, &Outcome::Ran(Verdict::Pass)).unwrap();
+    let summary = fs::read_to_string(dir.join("summary.txt")).unwrap();
+    assert!(
+        summary.contains("hello a protocol 1 abi 9 core 11.0.0 roles 0x01\n"),
+        "{summary}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

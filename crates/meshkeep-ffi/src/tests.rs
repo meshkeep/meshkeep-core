@@ -3313,7 +3313,7 @@ fn set_clock_backwards_does_not_flood_early_or_reflood() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0315_0000_0006);
     let platform = role_platform(&mut seed, 1);
-    let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+    let invite = invite_text_with([7; 16], 1, 1_800_000_000, 1_800_000_100, &[]);
     let ha = hash_of(7);
     let mut c: *mut mk_core = core::ptr::null_mut();
     let mut recs = Records::default();
@@ -3337,7 +3337,19 @@ fn set_clock_backwards_does_not_flood_early_or_reflood() {
         // A message floods inside the window.
         let send = send_cmd(Some(ha), FORMAT_2, "flooded");
         assert_eq!(mk_command(c, inside, send.as_ptr(), send.len()), MK_OK);
-        recs.drain(c, inside.mono_ms);
+        let mut ev = Vec::new();
+        recs.drain_into(c, inside.mono_ms, &mut ev);
+        let id = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued");
         let (_, class, handle) =
             next_member_tx(c, inside.mono_ms).expect("floods inside the window");
         assert_eq!(class, MK_TX_MEMBER);
@@ -3345,22 +3357,48 @@ fn set_clock_backwards_does_not_flood_early_or_reflood() {
         assert_eq!(mk_command(c, inside, trans.as_ptr(), trans.len()), MK_OK);
         recs.drain(c, inside.mono_ms);
 
-        // SET_CLOCK backwards below valid_from: the flooded message is not
-        // flooded again, and a new message waits.
+        // SET_CLOCK backwards below valid_from, once CHECK0 is due: the
+        // backwards re-check runs (the message leaves Sent for Waiting), puts
+        // nothing on air before the window, and does not reflood it.
         let set = mk_now {
-            mono_ms: 2_000,
-            unix_s: 1_800_000_050,
+            mono_ms: 1_000 + 180_000,
+            unix_s: 0,
         };
         let mut clk = alloc::vec![0xD0, 0x03, 0x42];
         clk.extend_from_slice(&1_799_999_000u32.to_le_bytes());
-        assert_eq!(
-            ask_now(c, &mut recs, set, 1, ser, &clk),
-            [0x50, 0x03, 0x42, 0]
+        assert_eq!(mk_proto_rx(c, set, ser, 1, clk.as_ptr(), clk.len()), 1);
+        let mut ev = Vec::new();
+        recs.drain_into(c, set.mono_ms, &mut ev);
+        assert!(
+            ev.iter().any(|e| matches!(
+                decode_event(e),
+                ApiEvent::State {
+                    channel: Some(ch),
+                    id: got,
+                    state: OutboxState::Waiting,
+                } if ch == ha && got == id
+            )),
+            "{ev:?}"
         );
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+        let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+        let r = mk_proto_poll(
+            c,
+            set,
+            &mut via,
+            &mut who,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+            &mut flags,
+        );
+        assert_eq!((r, via, who, flags), (1, ser, 1, 0));
+        assert_eq!(&buf[..len], &[0x50, 0x03, 0x42, 0]);
         assert!(
             next_member_tx(c, set.mono_ms).is_none(),
-            "backwards clock does not reflood"
+            "backwards clock does not reflood or send early"
         );
+
         let send_early = send_cmd(Some(ha), FORMAT_2, "early");
         assert_eq!(
             mk_command(c, set, send_early.as_ptr(), send_early.len()),
@@ -3374,8 +3412,8 @@ fn set_clock_backwards_does_not_flood_early_or_reflood() {
 
         // Forwards into the window again: only the waiting message floods.
         let set2 = mk_now {
-            mono_ms: 3_000,
-            unix_s: 1_800_000_050,
+            mono_ms: 1_000 + 180_000 + 1_000,
+            unix_s: 0,
         };
         let mut clk = alloc::vec![0xD0, 0x03, 0x43];
         clk.extend_from_slice(&1_800_000_050u32.to_le_bytes());
@@ -3395,7 +3433,7 @@ fn repeated_set_clock_does_not_flood_again() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0315_0000_0007);
     let platform = role_platform(&mut seed, 1);
-    let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+    let invite = invite_text_with([7; 16], 1, 1_800_000_000, 1_800_000_100, &[]);
     let ha = hash_of(7);
     let mut c: *mut mk_core = core::ptr::null_mut();
     let mut recs = Records::default();
@@ -3414,7 +3452,19 @@ fn repeated_set_clock_does_not_flood_again() {
         recs.drain(c, early.mono_ms);
         let send = send_cmd(Some(ha), FORMAT_2, "waiting");
         assert_eq!(mk_command(c, early, send.as_ptr(), send.len()), MK_OK);
-        recs.drain(c, early.mono_ms);
+        let mut ev = Vec::new();
+        recs.drain_into(c, early.mono_ms, &mut ev);
+        let id = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued");
         assert!(next_member_tx(c, early.mono_ms).is_none());
 
         let ser = MK_TRANSPORT_SERIAL;
@@ -3436,17 +3486,42 @@ fn repeated_set_clock_does_not_flood_again() {
         assert_eq!(mk_command(c, set, trans.as_ptr(), trans.len()), MK_OK);
         recs.drain(c, set.mono_ms);
 
-        // The same clock set again re-checks and transmits nothing.
+        // The same clock set again, once CHECK0 is due, re-checks (Sent to
+        // Waiting) and transmits nothing.
         let again = mk_now {
-            mono_ms: 3_000,
+            mono_ms: 2_000 + 180_000,
             unix_s: 0,
         };
         let mut clk = alloc::vec![0xD0, 0x03, 0x45];
         clk.extend_from_slice(&1_800_000_050u32.to_le_bytes());
-        assert_eq!(
-            ask_now(c, &mut recs, again, 1, ser, &clk),
-            [0x50, 0x03, 0x45, 0]
+        assert_eq!(mk_proto_rx(c, again, ser, 1, clk.as_ptr(), clk.len()), 1);
+        let mut ev = Vec::new();
+        recs.drain_into(c, again.mono_ms, &mut ev);
+        assert!(
+            ev.iter().any(|e| matches!(
+                decode_event(e),
+                ApiEvent::State {
+                    channel: Some(ch),
+                    id: got,
+                    state: OutboxState::Waiting,
+                } if ch == ha && got == id
+            )),
+            "{ev:?}"
         );
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+        let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+        let r = mk_proto_poll(
+            c,
+            again,
+            &mut via,
+            &mut who,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+            &mut flags,
+        );
+        assert_eq!((r, via, who, flags), (1, ser, 1, 0));
+        assert_eq!(&buf[..len], &[0x50, 0x03, 0x45, 0]);
         assert!(
             next_member_tx(c, again.mono_ms).is_none(),
             "a repeated SET_CLOCK floods nothing"
@@ -3639,6 +3714,152 @@ fn set_clock_past_window_end_holds_a_checking_message() {
             next_member_tx(c, set.mono_ms).is_none(),
             "no transmit once the window has ended"
         );
+    }
+}
+
+#[test]
+fn set_clock_past_window_end_holds_a_queued_message() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0009);
+    let platform = role_platform(&mut seed, 1);
+    let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        let early = mk_now {
+            mono_ms: 1_000,
+            unix_s: 1_799_999_000,
+        };
+        assert_eq!(mk_start(c, early), MK_OK);
+        recs.drain(c, early.mono_ms);
+        let send = send_cmd(Some(ha), FORMAT_2, "waiting");
+        assert_eq!(mk_command(c, early, send.as_ptr(), send.len()), MK_OK);
+        let mut ev = Vec::new();
+        recs.drain_into(c, early.mono_ms, &mut ev);
+        let id = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued");
+        assert!(next_member_tx(c, early.mono_ms).is_none());
+
+        let ser = MK_TRANSPORT_SERIAL;
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask_now(c, &mut recs, early, 1, ser, &hello)[3], 0);
+
+        // SET_CLOCK past valid_until: the never-flooded message goes Held on
+        // the clock re-check, without a transmit.
+        let set = mk_now {
+            mono_ms: 2_000,
+            unix_s: 0,
+        };
+        let mut clk = alloc::vec![0xD0, 0x03, 0x47];
+        clk.extend_from_slice(&1_800_000_200u32.to_le_bytes());
+        assert_eq!(mk_proto_rx(c, set, ser, 1, clk.as_ptr(), clk.len()), 1);
+        let mut ev = Vec::new();
+        recs.drain_into(c, set.mono_ms, &mut ev);
+        assert!(
+            ev.iter().any(|e| matches!(
+                decode_event(e),
+                ApiEvent::State {
+                    channel: Some(ch),
+                    id: got,
+                    state: OutboxState::Held,
+                } if ch == ha && got == id
+            )),
+            "{ev:?}"
+        );
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+        let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+        let r = mk_proto_poll(
+            c,
+            set,
+            &mut via,
+            &mut who,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+            &mut flags,
+        );
+        assert_eq!((r, via, who, flags), (1, ser, 1, 0));
+        assert_eq!(&buf[..len], &[0x50, 0x03, 0x47, 0]);
+        assert!(next_member_tx(c, set.mono_ms).is_none());
+    }
+}
+
+#[test]
+fn window_timer_past_window_end_holds_a_queued_message() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0010);
+    let platform = role_platform(&mut seed, 1);
+    let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        let early = mk_now {
+            mono_ms: 1_000,
+            unix_s: 1_799_999_000,
+        };
+        assert_eq!(mk_start(c, early), MK_OK);
+        recs.drain(c, early.mono_ms);
+        let send = send_cmd(Some(ha), FORMAT_2, "waiting");
+        assert_eq!(mk_command(c, early, send.as_ptr(), send.len()), MK_OK);
+        let mut ev = Vec::new();
+        recs.drain_into(c, early.mono_ms, &mut ev);
+        let id = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued");
+        assert!(next_member_tx(c, early.mono_ms).is_none());
+
+        // Without SET_CLOCK, the normal window timer fires with the wall clock
+        // past valid_until: Held, not Queued forever and no transmit.
+        let timer = mk_now {
+            mono_ms: early.mono_ms + 1_000_000,
+            unix_s: 1_800_000_200,
+        };
+        assert_eq!(mk_tick(c, timer), MK_OK);
+        let mut ev = Vec::new();
+        recs.drain_into(c, timer.mono_ms, &mut ev);
+        assert!(
+            ev.iter().any(|e| matches!(
+                decode_event(e),
+                ApiEvent::State {
+                    channel: Some(ch),
+                    id: got,
+                    state: OutboxState::Held,
+                } if ch == ha && got == id
+            )),
+            "{ev:?}"
+        );
+        assert!(next_member_tx(c, timer.mono_ms).is_none());
     }
 }
 

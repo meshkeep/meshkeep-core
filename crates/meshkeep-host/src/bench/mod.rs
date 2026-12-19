@@ -395,7 +395,8 @@ pub struct DeviceAirtime {
     /// Packets the radio accepted for sending from a transmit command
     /// (`CMD_SEND_RAW_PACKET`, `CMD_SEND_SELF_ADVERT`,
     /// `CMD_SEND_CHANNEL_TXT_MSG`, `CMD_SEND_TRACE_PATH` or
-    /// `CMD_SEND_TXT_MSG`, answered OK or SENT).
+    /// `CMD_SEND_TXT_MSG`, answered OK or SENT). Frames the Meshkeep core
+    /// transmits itself (member floods after a COMMAND send) are not counted.
     pub sent: u32,
     /// Airtime of the sent packets whose raw length the harness can tell
     /// from the command frame: raw packets and traces. The stock commands

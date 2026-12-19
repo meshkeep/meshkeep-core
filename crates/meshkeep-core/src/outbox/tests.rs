@@ -1450,12 +1450,35 @@ fn outside_validity_window_nothing_is_flooded() {
     assert_eq!(floods(&out).len(), 1);
     assert_eq!(persists(&out).len(), 1);
     assert!(h.ob.state(&id).is_some());
-    // After the window: queued, never flooded.
+    // After the window: held, never flooded.
     h.run_until(7300 * S);
-    let (_, out) = h.send("late");
+    let (late, out) = h.send("late");
     assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&late), Some(OutboxState::Held));
     assert!(floods(&h.advance(24 * 60 * MIN)).is_empty());
     assert!(h.input(OutboxInput::CompanionConnected).is_empty());
+}
+
+#[test]
+fn window_ended_before_the_flood_holds() {
+    let mut h = H::new(&[D1]);
+    h.invite(&[D1], WALL0 + 3600, WALL0 + 7200);
+    let (id, out) = h.send("early");
+    assert!(floods(&out).is_empty());
+    // The normal window timer is armed for valid_from. At that timer the
+    // clock reads past valid_until: the waiting message is held instead of
+    // flooding or staying queued.
+    let timer = h.ob.next_deadline().expect("window timer");
+    let out = h.ob.handle(
+        timer,
+        WALL0 + 7300,
+        OutboxInput::Tick,
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
 }
 
 #[test]

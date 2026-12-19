@@ -1778,6 +1778,10 @@ impl Outbox {
         match m.phase {
             Phase::Queued => {
                 if !m.flooded || m.reflood {
+                    if self.window_ended(wall) {
+                        self.enter_held(i, out);
+                        return true;
+                    }
                     if self.in_window(wall) {
                         self.flood(i, now, out);
                         return true;
