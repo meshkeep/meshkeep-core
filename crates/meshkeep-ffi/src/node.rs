@@ -1461,6 +1461,25 @@ impl<R: RngCore> Node<R> {
         Ok(taken)
     }
 
+    /// Re-checks member state that waits on a time condition after
+    /// `SET_CLOCK` (spec #346), so waiting messages see the new clock now
+    /// rather than at their next timer. Behind a non-inlined boundary so
+    /// the depot-only stack graph leaves it out.
+    #[inline(never)]
+    pub fn member_clock_changed(&mut self, now: Now) {
+        self.last_now = now;
+        if self.started.is_none() {
+            return;
+        }
+        if self.member_role() {
+            for i in 0..self.members.len() {
+                self.members[i].member.tick(now, &mut self.rng);
+            }
+        } else if let Some(m) = &mut self.member {
+            m.tick(now, &mut self.rng);
+        }
+    }
+
     pub fn tick(&mut self, now: Now) -> Result<(), i32> {
         self.last_now = now;
         if self.started.is_none() {

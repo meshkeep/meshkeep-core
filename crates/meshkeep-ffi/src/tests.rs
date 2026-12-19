@@ -3253,6 +3253,62 @@ fn set_clock_backwards_and_forwards_changes_what_a_member_sees() {
 }
 
 #[test]
+fn set_clock_rechecks_messages_waiting_for_the_window() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0005);
+    let platform = role_platform(&mut seed, 1);
+    let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        // The RTC is wrong and reads before the invite window.
+        let early = mk_now {
+            mono_ms: 1_000,
+            unix_s: 1_799_999_000,
+        };
+        assert_eq!(mk_start(c, early), MK_OK);
+        recs.drain(c, early.mono_ms);
+        let send = send_cmd(Some(ha), FORMAT_2, "waiting");
+        assert_eq!(mk_command(c, early, send.as_ptr(), send.len()), MK_OK);
+        recs.drain(c, early.mono_ms);
+        assert!(
+            next_member_tx(c, early.mono_ms).is_none(),
+            "no flood before the window"
+        );
+
+        let ser = MK_TRANSPORT_SERIAL;
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask_now(c, &mut recs, early, 1, ser, &hello)[3], 0);
+
+        // SET_CLOCK from the phone moves the clock into the window. The old
+        // window timer is far in the future (mono 1_001_000): the message
+        // must be re-checked now, with no tick and no timer reaching it.
+        let set = mk_now {
+            mono_ms: 2_000,
+            unix_s: 0,
+        };
+        let mut clk = alloc::vec![0xD0, 0x03, 0x41];
+        clk.extend_from_slice(&1_800_000_050u32.to_le_bytes());
+        assert_eq!(
+            ask_now(c, &mut recs, set, 1, ser, &clk),
+            [0x50, 0x03, 0x41, 0]
+        );
+        let (raw, class, _) =
+            next_member_tx(c, set.mono_ms).expect("waiting message floods on clock set");
+        assert_eq!(class, MK_TX_MEMBER);
+        assert_eq!(RawPacket::decode(&raw).unwrap().route, Route::Flood);
+        assert!(next_member_tx(c, set.mono_ms).is_none());
+    }
+}
+
+#[test]
 fn hello_clock_reads_0_1_2_and_ops_work_on_every_transport() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0315_0000_0004);

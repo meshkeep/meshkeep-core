@@ -355,6 +355,9 @@ pub trait Backend {
     fn command(&mut self, _now: Now, _cmd: &[u8]) -> Result<(), i32> {
         Err(-5)
     }
+    /// `SET_CLOCK` accepted a new Meshkeep wall clock at `now`: re-check
+    /// state that waits on a time condition without waiting for its timer.
+    fn clock_changed(&mut self, _now: Now) {}
     /// The depot channel at `index` in slot order.
     fn depot_channel(&self, index: u8) -> Option<ChannelRead>;
     /// The last announcements of the depot channel at `index` in slot order:
@@ -995,6 +998,7 @@ impl Server {
                         let mono = i64::try_from(now.mono).unwrap_or(i64::MAX);
                         self.clock_offset_ms = Some((i64::from(unix) * 1000).saturating_sub(mono));
                         self.clock_pending = Some(unix);
+                        backend.clock_changed(Now::new(now.mono, Some(unix)));
                         self.reply(client, OP_SET_CLOCK, tag, OK, &[], None);
                         None
                     }

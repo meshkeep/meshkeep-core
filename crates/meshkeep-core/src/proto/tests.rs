@@ -48,6 +48,7 @@ struct Fake {
     status: StatusInfo,
     member_calls: Vec<(u8, Vec<u8>)>,
     commands: Vec<Vec<u8>>,
+    clock_changes: Vec<Now>,
     member_err: Option<i32>,
     command_err: Option<i32>,
 }
@@ -115,6 +116,9 @@ impl Backend for Fake {
         }
         self.commands.push(cmd.to_vec());
         Ok(())
+    }
+    fn clock_changed(&mut self, now: Now) {
+        self.clock_changes.push(now);
     }
     fn depot_channel(&self, index: u8) -> Option<ChannelRead> {
         let c = self.chans.get(usize::from(index))?;
@@ -1120,6 +1124,7 @@ fn set_clock_unix_and_take() {
     );
     assert_eq!(h.s.unix(at(5_000)), None);
     assert_eq!(h.s.clock_take(), None);
+    assert!(h.b.clock_changes.is_empty(), "bad frames change no clock");
     // Forward: set 1_800_000_000 at mono 10_000 ms, whatever unix_s says.
     let r = h.ask_at(
         Now::new(10_000, Some(42)),
@@ -1128,6 +1133,10 @@ fn set_clock_unix_and_take() {
         &cmd(OP_SET_CLOCK, 2, &1_800_000_000u32.to_le_bytes()),
     );
     assert_eq!(r, [0x50, OP_SET_CLOCK, 2, OK]);
+    assert_eq!(
+        h.b.clock_changes,
+        vec![Now::new(10_000, Some(1_800_000_000))]
+    );
     assert_eq!(h.s.unix(Now::new(10_000, None)), Some(1_800_000_000));
     assert_eq!(h.s.unix(Now::new(11_999, Some(1))), Some(1_800_000_001));
     assert_eq!(h.s.clock_take(), Some(1_800_000_000));
@@ -1138,6 +1147,10 @@ fn set_clock_unix_and_take() {
         1,
         t,
         &cmd(OP_SET_CLOCK, 3, &1_700_000_000u32.to_le_bytes()),
+    );
+    assert_eq!(
+        h.b.clock_changes.last(),
+        Some(&Now::new(20_000, Some(1_700_000_000)))
     );
     assert_eq!(h.s.unix(Now::new(20_000, None)), Some(1_700_000_000));
     assert_eq!(h.s.unix(Now::new(22_500, None)), Some(1_700_000_002));

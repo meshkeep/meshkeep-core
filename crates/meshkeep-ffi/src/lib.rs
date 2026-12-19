@@ -1225,7 +1225,7 @@ pub unsafe extern "C" fn mk_proto_rx(
         Ok(
             match core
                 .server
-                .rx(now(n), t, client, f, &mut core.node, &mut rng)
+                .rx(member_now(core, n), t, client, f, &mut core.node, &mut rng)
             {
                 sp::Rx::Meshkeep => 1,
                 sp::Rx::Stock => 0,
