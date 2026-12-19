@@ -13,3 +13,6 @@ crate-type = ["staticlib"]
 meshkeep-core = { path = "../meshkeep-core", features = ["alloc"] }
 heapless = { version = "0.8", default-features = false }
 rand_core = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+meshkeep-sim = { path = "../meshkeep-sim" }

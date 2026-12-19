@@ -1333,4 +1333,6 @@ pub unsafe extern "C" fn mk_depot_settings_read(
 }
 
 #[cfg(test)]
+mod e2e_tests;
+#[cfg(test)]
 mod tests;

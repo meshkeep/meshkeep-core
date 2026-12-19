@@ -483,6 +483,7 @@ version = "0.0.0"
 dependencies = [
  "heapless",
  "meshkeep-core",
+ "meshkeep-sim",
  "rand_core 0.6.4",
 ]
 
