@@ -1857,6 +1857,28 @@ impl<R: RngCore> Node<R> {
         self.inflight.is_some()
     }
 
+    /// True while any record write this node or a member queued is not yet
+    /// durable: queued, in flight or waiting for a retry.
+    pub fn records_unsaved(&self) -> bool {
+        if self.inflight.is_some()
+            || !self.node_failed.is_empty()
+            || self
+                .held_out
+                .as_ref()
+                .is_some_and(|h| h.out.kind == MK_OUT_PERSIST)
+            || self.out.iter().any(|h| h.out.kind == MK_OUT_PERSIST)
+        {
+            return true;
+        }
+        if self.member_role() {
+            self.members.iter().any(|s| s.member.status().unsaved > 0)
+        } else {
+            self.member
+                .as_deref()
+                .is_some_and(|m| m.status().unsaved > 0)
+        }
+    }
+
     pub fn started(&self) -> bool {
         self.started.is_some()
     }

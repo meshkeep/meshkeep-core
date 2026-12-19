@@ -202,6 +202,7 @@ enum Kind {
 const CFG: Config = Config {
     depot: true,
     espnow: true,
+    member: false,
 };
 
 struct State {
@@ -990,6 +991,7 @@ async fn a_radio_without_the_depot_role_is_refused() {
         st.server = Server::new(Config {
             depot: false,
             espnow: false,
+            member: false,
         });
     }
     let e = Session::connect(pipe.clone(), TickClock::default())

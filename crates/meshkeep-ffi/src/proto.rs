@@ -87,6 +87,14 @@ impl<R: RngCore> Backend for Node<R> {
         Node::configure_depot(self, now, kind, bytes)
     }
 
+    fn configure_member(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        Node::configure(self, now, kind, bytes)
+    }
+
+    fn command(&mut self, now: Now, cmd: &[u8]) -> Result<(), i32> {
+        Node::command(self, now, cmd)
+    }
+
     fn depot_channel(&self, index: u8) -> Option<ChannelRead> {
         let i = Node::depot_channel(self, index)?;
         Some(ChannelRead {

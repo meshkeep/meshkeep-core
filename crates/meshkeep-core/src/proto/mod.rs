@@ -37,6 +37,7 @@ use rand_core::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::api::Command;
 use crate::error::Error;
 use crate::member::RecordKey;
 use crate::time::{Millis, Now};
@@ -207,6 +208,8 @@ pub struct Config {
     pub depot: bool,
     /// The depot has ESP-NOW.
     pub espnow: bool,
+    /// The radio has the member role (`max_member_channels` 1 to 4).
+    pub member: bool,
 }
 
 /// `HELLO` fields the node knows.
@@ -272,6 +275,14 @@ pub trait Backend {
     fn depot_info(&self) -> DepotInfo;
     /// `mk_configure` for kinds 1 and 4; an error is a negative ABI code.
     fn configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32>;
+    /// `mk_configure` for kinds 2 and 3; an error is a negative ABI code.
+    fn configure_member(&mut self, _now: Now, _kind: u8, _bytes: &[u8]) -> Result<(), i32> {
+        Err(-5)
+    }
+    /// `mk_command`; an error is a negative ABI code.
+    fn command(&mut self, _now: Now, _cmd: &[u8]) -> Result<(), i32> {
+        Err(-5)
+    }
     /// The depot channel at `index` in slot order.
     fn depot_channel(&self, index: u8) -> Option<ChannelRead>;
     /// The last announcements of the depot channel at `index` in slot order:
@@ -333,6 +344,8 @@ struct Queued {
     reply: Reply,
     /// Held until every change up to this generation is durable.
     wait: Option<u32>,
+    /// Held until every record the member call queued is durable.
+    member_wait: bool,
 }
 
 /// The sub-protocol server. One per radio.
@@ -359,6 +372,9 @@ pub struct Server {
     clock_pending: Option<u32>,
     /// The last `Now` seen had a non-zero `unix_s`.
     saw_unix: bool,
+    /// The backend's member records are all durable, as last reported by
+    /// the host before polling replies.
+    member_settled: bool,
 }
 
 /// A session's key: the transport and the host's client ID on it.
@@ -413,7 +429,14 @@ impl Server {
             clock_offset_ms: None,
             clock_pending: None,
             saw_unix: false,
+            member_settled: true,
         }
+    }
+
+    /// Tells the server whether every record queued by a member op is
+    /// durable, so a reply waiting on them can go out.
+    pub fn set_member_settled(&mut self, settled: bool) {
+        self.member_settled = settled;
     }
 
     /// The Meshkeep wall clock at `now`, once `SET_CLOCK` has set it.
@@ -568,7 +591,9 @@ impl Server {
             if blocked.contains(&peer) {
                 continue;
             }
-            if q.wait.is_none_or(|g| self.writer.settled(g)) {
+            if q.wait.is_none_or(|g| self.writer.settled(g))
+                && (!q.member_wait || self.member_settled)
+            {
                 return Some(i);
             }
             blocked.push(peer);
@@ -614,6 +639,24 @@ impl Server {
     }
 
     fn reply(&mut self, client: Peer, op: u8, tag: u8, status: u8, body: &[u8], wait: Option<u32>) {
+        self.push_reply(client, op, tag, status, body, wait, false);
+    }
+
+    fn reply_member(&mut self, client: Peer, op: u8, tag: u8, status: u8, body: &[u8]) {
+        self.push_reply(client, op, tag, status, body, None, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_reply(
+        &mut self,
+        client: Peer,
+        op: u8,
+        tag: u8,
+        status: u8,
+        body: &[u8],
+        wait: Option<u32>,
+        member_wait: bool,
+    ) {
         let mut frame = Vec::with_capacity(4 + body.len());
         frame.extend_from_slice(&[RESP_CODE_MESHKEEP, op, tag, status]);
         frame.extend_from_slice(body);
@@ -625,6 +668,7 @@ impl Server {
                 wipe: false,
             },
             wait,
+            member_wait,
         });
     }
 
@@ -759,6 +803,7 @@ impl Server {
             OP_CONFIGURE => {
                 self.configure(now, client, tag, transport, frame, f, continuing, backend)
             }
+            OP_COMMAND => self.command(now, client, tag, frame, f, backend),
             OP_DEPOT_CHANNEL | OP_DEPOT_ANNOUNCEMENTS => {
                 self.touch(client, now);
                 if !self.unlocked(client, transport) {
@@ -785,8 +830,7 @@ impl Server {
                     None
                 }
             }
-            // CONFIGURE kinds 2 and 3, COMMAND and READ_EVENTS come with #75;
-            // anything else is unknown.
+            // READ_EVENTS comes with #75; anything else is unknown.
             _ => Some(UNKNOWN_OP),
         };
         if let Some(st) = status {
@@ -1096,11 +1140,14 @@ impl Server {
         backend: &mut B,
     ) -> Option<u8> {
         if !continuing && frame.get(3).is_some_and(|&p| p != 0) {
-            // A later part with no transfer: the kind is unknown, and both
-            // depot kinds need an unlocked session.
-            self.touch(client, now);
-            if !self.unlocked(client, transport) {
-                return Some(LOCKED);
+            // A later part with no transfer: the kind is unknown. Depot ops
+            // need an unlocked session; member ops do not, so they fall
+            // through to the sequence check.
+            if !self.cfg.member {
+                self.touch(client, now);
+                if !self.unlocked(client, transport) {
+                    return Some(LOCKED);
+                }
             }
         } else if !continuing {
             // The kind is the first data byte of part 0.
@@ -1108,16 +1155,18 @@ impl Server {
                 return Some(BAD_FRAME);
             };
             match kind {
+                CFG_INVITE | CFG_REMOVE_CHANNEL if self.cfg.member => {}
                 CFG_INVITE | CFG_REMOVE_CHANNEL => return Some(UNKNOWN_OP),
-                CFG_DEPOT_CHANNEL | CFG_DEPOT_REMOVE if self.cfg.depot => {}
+                CFG_DEPOT_CHANNEL | CFG_DEPOT_REMOVE if self.cfg.depot => {
+                    self.touch(client, now);
+                    if kind == CFG_DEPOT_CHANNEL && !transport.trusted() {
+                        return Some(NOT_ALLOWED);
+                    }
+                    if !self.unlocked(client, transport) {
+                        return Some(LOCKED);
+                    }
+                }
                 _ => return Some(BAD_FRAME),
-            }
-            self.touch(client, now);
-            if kind == CFG_DEPOT_CHANNEL && !transport.trusted() {
-                return Some(NOT_ALLOWED);
-            }
-            if !self.unlocked(client, transport) {
-                return Some(LOCKED);
             }
         } else {
             self.touch(client, now);
@@ -1127,10 +1176,25 @@ impl Server {
             Ok(None) => return None,
             Ok(Some(d)) => d,
         };
+        let (kind, bytes) = (data[0], &data[1..]);
+        if matches!(kind, CFG_INVITE | CFG_REMOVE_CHANNEL) {
+            if !self.cfg.member {
+                return Some(UNKNOWN_OP);
+            }
+            return match backend.configure_member(now, kind, bytes) {
+                Err(c) => Some(core_status(c)),
+                Ok(()) => {
+                    self.reply_member(client, OP_CONFIGURE, tag, OK, &[]);
+                    None
+                }
+            };
+        }
+        if !self.cfg.depot {
+            return Some(BAD_FRAME);
+        }
         if !self.unlocked(client, transport) {
             return Some(LOCKED);
         }
-        let (kind, bytes) = (data[0], &data[1..]);
         let d = DepotId(match (kind, bytes) {
             (CFG_DEPOT_CHANNEL, [_, a, b, c, d, ..]) | (CFG_DEPOT_REMOVE, [a, b, c, d]) => {
                 [*a, *b, *c, *d]
@@ -1170,6 +1234,35 @@ impl Server {
             }
         };
         self.reply(client, OP_CONFIGURE, tag, OK, &[], wait);
+        None
+    }
+
+    fn command<B: Backend>(
+        &mut self,
+        now: Now,
+        client: Peer,
+        tag: u8,
+        frame: &[u8],
+        f: usize,
+        backend: &mut B,
+    ) -> Option<u8> {
+        if !self.cfg.member {
+            return Some(UNKNOWN_OP);
+        }
+        let data = match self.chunk(client, frame, f) {
+            Err(st) => return Some(st),
+            Ok(None) => return None,
+            Ok(Some(d)) => d,
+        };
+        // A transmitted command is the firmware's own report, never the
+        // app's.
+        if let Ok(Command::Transmitted { .. }) = Command::decode(&data) {
+            return Some(core_status(-5));
+        }
+        if let Err(c) = backend.command(now, &data) {
+            return Some(core_status(c));
+        }
+        self.reply_member(client, OP_COMMAND, tag, OK, &[]);
         None
     }
 
@@ -1264,6 +1357,7 @@ impl Server {
                 wipe: true,
             },
             wait: None,
+            member_wait: false,
         });
     }
 }
