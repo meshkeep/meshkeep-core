@@ -8,3 +8,4 @@ pub mod depot_prov;
 pub mod filestore;
 pub mod invite_cmd;
 pub mod keyed;
+pub mod radio_cmd;
