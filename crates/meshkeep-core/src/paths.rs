@@ -3,6 +3,7 @@
 //! A path learned from an announcement is a candidate until a reply comes back along it.
 //! Three unanswered requests drop a path (`PATH_STALE`).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::time::Millis;
@@ -31,8 +32,9 @@ struct Depot {
     /// The last path was dropped as stale and nothing has been learned since.
     exhausted: bool,
     /// That path: member sync goes on asking along it, slowly, so it does
-    /// not depend on hearing an announcement to try again.
-    last: Option<Path>,
+    /// not depend on hearing an announcement to try again. Boxed: most
+    /// depots never need it and a Path is large.
+    last: Option<Box<Path>>,
     touched: u64,
 }
 
@@ -119,9 +121,14 @@ impl PathBook {
                 self.depots.swap_remove(i);
             }
         }
+        let limit = if self.per_depot == 0 {
+            MAX_PATHS_PER_DEPOT
+        } else {
+            self.per_depot
+        };
         self.depots.push(Depot {
             id,
-            entries: Vec::new(),
+            entries: Vec::with_capacity(limit),
             exhausted: false,
             last: None,
             touched,
@@ -209,7 +216,7 @@ impl PathBook {
             let e = d.entries.remove(i);
             if d.entries.is_empty() {
                 d.exhausted = true;
-                d.last = Some(e.path);
+                d.last = Some(Box::new(e.path));
             }
         }
     }
@@ -241,7 +248,7 @@ impl PathBook {
             self.depots
                 .iter()
                 .find(|d| d.id == depot)
-                .and_then(|d| d.last.clone())
+                .and_then(|d| d.last.as_deref().cloned())
         })
     }
 

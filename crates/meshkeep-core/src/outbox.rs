@@ -41,6 +41,7 @@
 //! user; the message is not in the outbox. The app sets the radio's clock
 //! from the phone; with no wall clock the validity window is advisory.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -223,10 +224,11 @@ pub enum Refusal {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum OutboxOutput {
     /// Put this raw packet on air. Meshkeep firmware answers with
-    /// `Transmitted { handle }` once it is sent.
+    /// `Transmitted { handle }` once it is sent. Boxed so the enum stays
+    /// small: a handle's outputs Vec then needs far less room at peak.
     Transmit {
         handle: u32,
-        raw: heapless::Vec<u8, 256>,
+        raw: Box<heapless::Vec<u8, 256>>,
     },
     /// A message changed state.
     State {
@@ -543,6 +545,18 @@ pub struct OutboxMessage<'a> {
     pub state: OutboxState,
 }
 
+/// What [`Outbox::restore_bounded`] did with one message record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RestoreBounded {
+    /// Loaded into the outbox.
+    pub kept: Option<MessageId>,
+    /// Not loaded, and its record should be deleted.
+    pub dropped: Option<MessageId>,
+    /// An unstored message left on disk unloaded because every slot held an
+    /// unstored message. Its record must not be deleted.
+    pub left: Option<MessageId>,
+}
+
 /// The sender's outbox for one channel.
 #[derive(Clone, Debug)]
 pub struct Outbox {
@@ -842,6 +856,9 @@ impl Outbox {
     // ---- inputs ----
 
     fn on_send(&mut self, now: Millis, wall: u32, text: &str, out: &mut Vec<OutboxOutput>) {
+        // Clear retired slots before counting room or pushing, so the
+        // messages Vec never grows past its capacity.
+        self.messages.retain(|m| !m.retired);
         if text.len() > MAX_TEXT {
             out.push(OutboxOutput::Refused {
                 reason: Refusal::TooLong,
@@ -2142,7 +2159,10 @@ impl Outbox {
         }
         let handle = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1);
-        out.push(OutboxOutput::Transmit { handle, raw: bytes });
+        out.push(OutboxOutput::Transmit {
+            handle,
+            raw: Box::new(bytes),
+        });
         Some(handle)
     }
 
@@ -2478,21 +2498,27 @@ impl Outbox {
     /// As [`Outbox::restore`], but at capacity a Stored copy gives way, as
     /// for a new message (ADR 0037): an unstored record takes the room of
     /// the oldest Stored message restored so far, and a Stored record is
-    /// dropped. Returns the message restored, if any, and the one dropped
-    /// (the record's own, or the one it replaced), whose record the host
-    /// deletes. Only a board whose capacity shrank holds more records than
-    /// it can restore; if every held message is unstored the record is
-    /// dropped all the same, as nothing else fits.
-    pub fn restore_bounded(
-        &mut self,
-        value: &[u8],
-    ) -> Result<(Option<MessageId>, Option<MessageId>), Error> {
+    /// dropped. Returns what became of the record: the message restored, if
+    /// any, the one dropped (the record's own, or the one it replaced),
+    /// whose record the host deletes, and an unstored record left unloaded
+    /// and untouched on disk when every held message is unstored. Only a
+    /// board whose capacity shrank holds more records than it can restore,
+    /// so an unstored message is never deleted to make room on restart.
+    pub fn restore_bounded(&mut self, value: &[u8]) -> Result<RestoreBounded, Error> {
         let m = self.decode(value)?;
         if self.messages.len() < self.capacity || self.index(&m.id).is_some() {
-            return self.push_restored(m).map(|id| (Some(id), None));
+            return self.push_restored(m).map(|id| RestoreBounded {
+                kept: Some(id),
+                dropped: None,
+                left: None,
+            });
         }
         if m.phase == Phase::Stored {
-            return Ok((None, Some(m.id)));
+            return Ok(RestoreBounded {
+                kept: None,
+                dropped: Some(m.id),
+                left: None,
+            });
         }
         let oldest = self
             .messages
@@ -2505,9 +2531,17 @@ impl Outbox {
             Some(i) => {
                 let gone = self.messages.swap_remove(i).id;
                 let id = self.push_restored(m)?;
-                Ok((Some(id), Some(gone)))
+                Ok(RestoreBounded {
+                    kept: Some(id),
+                    dropped: Some(gone),
+                    left: None,
+                })
             }
-            None => Ok((None, Some(m.id))),
+            None => Ok(RestoreBounded {
+                kept: None,
+                dropped: None,
+                left: Some(m.id),
+            }),
         }
     }
 

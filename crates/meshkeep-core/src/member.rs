@@ -59,6 +59,7 @@
 //! [`MemberLimits::default`] holds today's constants; the radio profile keeps
 //! no view items and smaller tables.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -159,11 +160,11 @@ impl MemberLimits {
 
     /// The profile for a radio with a small heap, the nRF52840 companions
     /// (about 31 KB of heap budget; spec #343): no view, heard 16, known 64,
-    /// attempts 16, lacking 8, long 1, paths 2, streams 8, outbox 4. Known
-    /// stays at 64 so sync never fetches a packet it holds within the newest
-    /// `CATCHUP_LORA` (64) of a depot. Every table is bounded and gives way
-    /// oldest first, and the outbox refuses a send only when all 4 messages
-    /// are unstored, so a full table never panics.
+    /// attempts 16, lacking 8, long 1, paths 2, streams 8, outbox 4. Sync
+    /// raises known from 64 to 128 (`2 * CATCHUP_LORA`), so one full catch-up
+    /// window stays known without evicting itself. Every table is bounded
+    /// and gives way oldest first, and the outbox refuses a send only when
+    /// all 4 messages are unstored, so a full table never panics.
     pub const fn radio_small() -> Self {
         Self {
             view_slots: 0,
@@ -180,11 +181,14 @@ impl MemberLimits {
 }
 
 /// Most heap one member takes under [`MemberLimits::radio_small`] with every
-/// table full and eight pinned depots (an invite's most), counted by
-/// `tests/member_heap.rs` with the member itself boxed: 30329 bytes on a
-/// 64-bit host, without RaptorQ, which is more than on the 32-bit radios
-/// (spec #343). A platform passes at least this per member channel.
-pub const RADIO_SMALL_WORST_HEAP: usize = 30_400;
+/// table full, messages Stored and retired, and eight pinned depots (an
+/// invite's most), counted by `tests/member_heap.rs` with the member itself
+/// boxed: 30591 bytes on a 64-bit host, without RaptorQ, which is more than
+/// on the 32-bit radios (spec #343). This is the member's counted bytes only:
+/// node state outside it (restored record copies, events, proto queues,
+/// record_keys), allocator overhead and the firmware reserve are not counted.
+/// A platform passes at least this per member channel.
+pub const RADIO_SMALL_WORST_HEAP: usize = 30_650;
 
 /// Most heap one member takes under [`MemberLimits::radio`], from the D8
 /// worst case of `tests/member_heap.rs` (two members, four depots each,
@@ -384,7 +388,7 @@ pub enum MemberEvent {
     /// may keep it for history and give it back with
     /// [`Member::replay_heard`].
     Heard {
-        payload: heapless::Vec<u8, 184>,
+        payload: Box<heapless::Vec<u8, 184>>,
         received: u32,
     },
     /// A new readable message from another member: a text, or a long
@@ -700,14 +704,19 @@ impl Member {
                 Ok(())
             }
             CLASS_MESSAGE => {
-                // Past the outbox capacity a Stored copy gives way; the
-                // record of a message dropped here is deleted at start.
-                let (kept, dropped) = self.outbox.restore_bounded(value)?;
-                if let Some(id) = kept {
+                // Past the outbox capacity a Stored copy gives way and its
+                // record is deleted at start. An unstored message is never
+                // deleted for room: if every slot is unstored, its record is
+                // left on disk, unloaded until a later start has room.
+                let r = self.outbox.restore_bounded(value)?;
+                if let Some(id) = r.kept {
                     self.restored_messages.push((id, value.to_vec()));
                     self.restored_epochs.push(id.sender_epoch);
                 }
-                if let Some(gone) = dropped {
+                if let Some(left) = r.left {
+                    self.restored_epochs.push(left.sender_epoch);
+                }
+                if let Some(gone) = r.dropped {
                     if let Some(i) = self
                         .restored_messages
                         .iter()
@@ -1402,7 +1411,7 @@ impl Member {
         for o in outs {
             match o {
                 OutboxOutput::Transmit { handle, raw } => {
-                    self.push_tx(Group::Outbox, raw, Some(handle));
+                    self.push_tx(Group::Outbox, *raw, Some(handle));
                 }
                 OutboxOutput::State { message, state } => {
                     if state == OutboxState::Queued
@@ -1461,7 +1470,7 @@ impl Member {
     ) {
         for o in outs {
             match o {
-                SyncOutput::Transmit { raw } => self.push_tx(Group::Sync(depot), raw, None),
+                SyncOutput::Transmit { raw } => self.push_tx(Group::Sync(depot), *raw, None),
                 SyncOutput::Deliver { payload } => {
                     self.on_channel_payload(now, &payload, ReceiveSource::Depot, None, rng)
                 }
@@ -1514,7 +1523,7 @@ impl Member {
             let mut p = heapless::Vec::new();
             if p.extend_from_slice(payload).is_ok() {
                 self.emit(MemberEvent::Heard {
-                    payload: p,
+                    payload: Box::new(p),
                     received: wall,
                 });
             }

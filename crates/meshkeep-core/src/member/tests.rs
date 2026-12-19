@@ -499,6 +499,43 @@ fn restart_from_records_floods_an_unconfirmed_message_once_more() {
 }
 
 #[test]
+fn restart_with_more_unstored_records_than_capacity_keeps_every_record() {
+    // A board whose outbox capacity shrank (a Wio upgraded from the 32
+    // message profile to 4, say) with every held message still unstored:
+    // starting must not silently delete the records that did not fit.
+    let mut h = H::new(&[D1]);
+    for i in 0..4 {
+        let _ = h.send(&alloc::format!("m{i}"));
+        h.drain_ok();
+        h.mono += 1000;
+    }
+    let records: Vec<(RecordKey, Vec<u8>)> = h
+        .store
+        .iter()
+        .filter(|(k, _)| k.class == CLASS_MESSAGE)
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    assert_eq!(records.len(), 4);
+    let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&[D1]));
+    cfg.limits.outbox = 2;
+    let mut small = H::fresh_with(cfg, 0x1234_5678_9abc_def1);
+    small.mono = 500;
+    small.store = records.iter().cloned().collect();
+    for (k, v) in &records {
+        small.m.restore(k, v).unwrap();
+    }
+    small.start();
+    small.drain_ok();
+    assert_eq!(small.m.status().outbox_messages, 2);
+    for (k, _) in &records {
+        assert!(
+            small.store.get(k).is_some_and(|v| !v.is_empty()),
+            "unstored record deleted on restart"
+        );
+    }
+}
+
+#[test]
 fn a_new_stream_avoids_the_epochs_of_restored_messages() {
     let seed = 0x5eed_0001_d00d_beef;
     let mut h = H::new(&[D1]);
@@ -930,7 +967,7 @@ fn a_packet_a_depot_delivered_is_a_depot_message_with_no_meta() {
     let mut h = H::new(&[D1]);
     let pkt = text_from(OTHER, 0, "from the depot");
     let now = h.now();
-    let payload = pkt.payload.iter().copied().collect();
+    let payload = Box::new(pkt.payload.iter().copied().collect());
     h.m.apply_sync(now, D1, vec![SyncOutput::Deliver { payload }], &mut h.rng);
     h.drain_ok();
     assert_eq!(first_message(&h), (ReceiveSource::Depot, None));

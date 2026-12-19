@@ -115,6 +115,21 @@ fn empty_path() -> Path {
     Path::from_wire(0, &[]).unwrap()
 }
 
+fn decode_small_request(
+    raw: &RawPacket,
+    depots: &[(DepotId, StoreEpoch, u32)],
+) -> Option<(DepotId, LinkHeader, Request)> {
+    if raw.payload_type != PT_RAW_CUSTOM {
+        return None;
+    }
+    for (d, _, _) in depots {
+        if let Ok((hdr, req)) = Request::open(&keys().link(*d), &raw.payload) {
+            return Some((*d, hdr, req));
+        }
+    }
+    None
+}
+
 mod session_harness {
     #![allow(dead_code)]
     use super::*;
@@ -197,13 +212,14 @@ const WORST_CASE_PEAK_LIMIT: usize = 278_040;
 // The nRF52840 companion profile (spec #343). The Wio Tracker L1 companion has
 // about 31 KB of heap budget; with the 32-message radio profile the core ran
 // out and panicked as its tables filled. Here one member with eight pinned
-// depots (an invite's most) has every table at its `radio_small` limit and is
-// sent three times its outbox capacity, with nothing Stored for the first
-// sends, so sends are refused and then Stored copies give way. Nothing may
-// panic and the peak must stay under the limit below.
+// depots (an invite's most) has every table at its `radio_small` limit, is
+// refused sends while all four slots are unstored, then has its messages
+// Stored at all eight depots and is sent many times its outbox capacity so
+// full outboxes make room. Nothing may panic and the peak must stay under
+// the limit below.
 
-fn small_depots() -> Vec<DepotId> {
-    (0..8u8).map(|i| DepotId([0xe1 + i, 0, 0, 0x43])).collect()
+fn small_depots() -> [DepotId; 8] {
+    core::array::from_fn(|i| DepotId([0xe1 + i as u8, 0, 0, 0x43]))
 }
 
 struct SmallSession {
@@ -212,9 +228,12 @@ struct SmallSession {
     m: Box<Member>,
     rng: Xorshift,
     mono: Millis,
-    depots: Vec<(DepotId, StoreEpoch, u32)>,
+    depots: [(DepotId, StoreEpoch, u32); 8],
+    /// Prefixes of the outbox floods seen on air, for the depots to store.
+    own_prefixes: heapless::Vec<Prefix, 16>,
     refused: usize,
     stored: usize,
+    retired: usize,
 }
 
 impl SmallSession {
@@ -226,13 +245,11 @@ impl SmallSession {
             m: Box::new(Member::new(cfg)),
             rng: Xorshift(SESSION_SEED_A),
             mono: 1000,
-            depots: ids
-                .iter()
-                .enumerate()
-                .map(|(i, d)| (*d, StoreEpoch(0x2100 + i as u16), 0))
-                .collect(),
+            depots: core::array::from_fn(|i| (ids[i], StoreEpoch(0x2100 + i as u16), 0)),
+            own_prefixes: heapless::Vec::new(),
             refused: 0,
             stored: 0,
+            retired: 0,
         };
         let now = s.now();
         s.m.start(now, &mut s.rng).unwrap();
@@ -264,6 +281,10 @@ impl SmallSession {
                         state: OutboxState::Stored(_),
                         ..
                     }) => self.stored += 1,
+                    MemberOutput::Event(MemberEvent::State {
+                        state: OutboxState::Retired { .. },
+                        ..
+                    }) => self.retired += 1,
                     MemberOutput::Event(_) => {}
                 }
             }
@@ -274,9 +295,17 @@ impl SmallSession {
                     self.m.transmitted(now, h, &mut self.rng);
                 }
                 let raw = RawPacket::decode(&t.raw).unwrap();
+                if raw.payload_type == PT_GRP_DATA
+                    && matches!(raw.route, Route::Flood | Route::ScopedFlood { .. })
+                {
+                    let p = content_hash(&raw.payload).prefix();
+                    if !self.own_prefixes.contains(&p) {
+                        let _ = self.own_prefixes.push(p);
+                    }
+                }
                 if raw.payload_type == PT_RAW_CUSTOM
                     && let Some(store) = store
-                    && let Some((id, hdr, req)) = decode_session_request(&raw)
+                    && let Some((id, hdr, req)) = decode_small_request(&raw, &self.depots)
                     && let Op::List { since, max } = req.op
                     && let Some(&(d, e, _)) = self.depots.iter().find(|x| x.0 == id)
                 {
@@ -301,7 +330,7 @@ impl SmallSession {
         self.m.on_rx(now, &bytes, &mut self.rng);
     }
 
-    fn run(&mut self, inputs: &WorstInputs) {
+    fn run(&mut self, inputs: &WorstInputs, prefixes: &[Prefix]) {
         // Heard and gap tables: 300 distinct channel packets.
         for bytes in &inputs.regular {
             self.step();
@@ -309,8 +338,8 @@ impl SmallSession {
             self.m.on_rx(now, bytes, &mut self.rng);
             self.drain(None);
         }
-        // Three times the outbox capacity, nothing Stored yet: the sends
-        // past 8 are refused.
+        // Six times the outbox capacity, nothing Stored yet: the sends past
+        // 4 are refused.
         let own = |k: u32| {
             let mut text = alloc::format!("own {k:02} ");
             while text.len() < 101 {
@@ -325,13 +354,19 @@ impl SmallSession {
             self.drain(None);
         }
         // Every depot: confirm its epoch by a list of 300 held, then
-        // announce new prefixes and paths until every table is full.
-        let prefixes = inputs.prefixes.clone();
+        // announce new prefixes and paths until every table is full. Each
+        // depot also stores the flooded own pieces and announces them, so
+        // the outbox messages reach Stored at all eight depots.
+        let first_own = self.own_prefixes.clone();
         for k in 0..8 {
             self.announce(k, 300, &prefixes[284..300], &empty_path());
             for _ in 0..300 {
-                self.drain(Some(&prefixes));
+                self.drain(Some(prefixes));
                 self.step();
+            }
+            if !first_own.is_empty() {
+                self.announce(k, 300, &first_own, &empty_path());
+                self.drain(Some(prefixes));
             }
             for p in 0..8u8 {
                 let via = Path::from_wire(0x01, &[p + 1]).unwrap();
@@ -346,13 +381,23 @@ impl SmallSession {
                 self.drain(None);
             }
         }
-        // More sends once copies may be Stored: each takes a Stored copy's
-        // room or is refused, and never grows the outbox.
+        self.own_prefixes.clear();
+        // With the outbox full of Stored copies, each new send makes the
+        // oldest Stored copy give way and takes its room; the depots store
+        // and announce the new piece, so the next send does the same.
         for k in 24..48u32 {
             self.step();
             let now = self.now();
             let _ = self.m.send(now, &own(k), &mut self.rng).unwrap();
-            self.drain(Some(&prefixes));
+            self.drain(Some(prefixes));
+            let own_prefixes = self.own_prefixes.clone();
+            if !own_prefixes.is_empty() {
+                for d in 0..8 {
+                    self.announce(d, 300, &own_prefixes, &empty_path());
+                }
+                self.drain(Some(prefixes));
+                self.own_prefixes.clear();
+            }
         }
     }
 }
@@ -361,18 +406,22 @@ impl SmallSession {
 fn small_radio_profile_with_eight_depots_fills_every_table_without_panic() {
     let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let inputs = WorstInputs::build();
+    let prefixes = inputs.prefixes.clone();
     let baseline = CURRENT.load(Ordering::SeqCst);
     PEAK.store(baseline, Ordering::SeqCst);
     let mut s = SmallSession::new();
-    s.run(&inputs);
+    s.run(&inputs, &prefixes);
     let peak = PEAK.load(Ordering::SeqCst).saturating_sub(baseline);
     println!(
-        "radio_small worst case, one member with eight depots: peak {peak} bytes, {} refused, {} Stored events, outbox {}",
+        "radio_small worst case, one member with eight depots: peak {peak} bytes, {} refused, {} Stored events, {} retired, outbox {}",
         s.refused,
         s.stored,
+        s.retired,
         s.m.status().outbox_messages
     );
     assert!(s.refused > 0, "the outbox refused nothing");
+    assert!(s.stored > 0, "no message reached Stored");
+    assert!(s.retired > 0, "a full outbox never made room");
     assert!(s.m.status().outbox_messages as usize <= MemberLimits::radio_small().outbox);
     assert!(s.m.status().started);
     // The constant is for firmware builds, which link no RaptorQ.
