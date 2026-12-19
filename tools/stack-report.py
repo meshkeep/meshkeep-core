@@ -217,6 +217,7 @@ def main():
                     "meshkeep_core::sync",
                     "Node::member_configure",
                     "Node::member_command",
+                    "Node::member_clock_changed",
                 )
             )
 

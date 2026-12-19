@@ -98,6 +98,10 @@ impl<R: RngCore> Backend for Node<R> {
         Node::member_command(self, now, cmd)
     }
 
+    fn clock_changed(&mut self, now: Now) {
+        Node::member_clock_changed(self, now)
+    }
+
     fn depot_channel(&self, index: u8) -> Option<ChannelRead> {
         let i = Node::depot_channel(self, index)?;
         Some(ChannelRead {
