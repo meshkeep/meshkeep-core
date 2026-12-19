@@ -7,7 +7,7 @@ use core::ffi::c_void;
 
 use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_1, FORMAT_2};
 use meshkeep_core::depot::Provisioning;
-use meshkeep_core::outbox::OutboxState;
+use meshkeep_core::outbox::{OutboxState, Refusal};
 use meshkeep_core::raw::{PT_GRP_DATA, PT_RAW_CUSTOM};
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, Invite, MemberKeys, Now, Path, RawPacket, Route,
@@ -5906,4 +5906,573 @@ fn node_and_depot_stay_small() {
     let depot = size_of::<meshkeep_core::depot::Depot<crate::store::Shared>>();
     assert!(node <= 1024, "Node is {node} bytes");
     assert!(depot <= 1024, "Depot is {depot} bytes");
+}
+
+// ---- companion protocol: CONFIGURE kinds 2 and 3 and COMMAND (S09) ----
+
+/// Polls one proto reply, if ready.
+unsafe fn poll_proto(c: *mut mk_core, now: mk_now) -> Option<(u8, u8, Vec<u8>)> {
+    let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+    let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+    // SAFETY: `c` is the node; the buffers are valid.
+    let r = unsafe {
+        mk_proto_poll(
+            c,
+            now,
+            &mut via,
+            &mut who,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+            &mut flags,
+        )
+    };
+    assert!(r >= 0);
+    (r == 1).then(|| {
+        assert_eq!(flags, 0);
+        (via, who, buf[..len].to_vec())
+    })
+}
+
+fn cfg_parts(kind: u8, bytes: &[u8], tag: u8, f: usize) -> Vec<Vec<u8>> {
+    let mut data = Vec::new();
+    data.push(kind);
+    data.extend_from_slice(bytes);
+    let parts = data.len().div_ceil(f - 5);
+    data.chunks(f - 5)
+        .enumerate()
+        .map(|(i, d)| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&[0xD0, 0x04, tag, i as u8, parts as u8]);
+            v.extend_from_slice(d);
+            v
+        })
+        .collect()
+}
+
+fn cmd_parts(cmd: &[u8], tag: u8, f: usize) -> Vec<Vec<u8>> {
+    let parts = cmd.len().div_ceil(f - 5);
+    cmd.chunks(f - 5)
+        .enumerate()
+        .map(|(i, d)| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&[0xD0, 0x05, tag, i as u8, parts as u8]);
+            v.extend_from_slice(d);
+            v
+        })
+        .collect()
+}
+
+fn long_invite() -> alloc::string::String {
+    let mut depots = heapless::Vec::new();
+    for i in 0..8u8 {
+        depots.push(DepotId([0x20 + i, 0x11, 0x22, 0x33])).unwrap();
+    }
+    let r = alloc::format!("#{}", "a".repeat(29));
+    let region = heapless::String::try_from(r.as_str()).unwrap();
+    let name = heapless::String::try_from("abcdefghijklmnopqrstuvwxyz012345").unwrap();
+    Invite {
+        version: 1,
+        secret: ChannelSecret([7; 16]),
+        valid_from: 0,
+        valid_until: u32::MAX,
+        depots,
+        region,
+        event_name: name,
+        espnow_channel: None,
+    }
+    .to_text()
+}
+
+#[test]
+fn configure_member_two_part_invite_joins_and_ok_waits_for_persist_done() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0001);
+    let platform = role_platform(&mut seed, 2);
+    let invite = long_invite();
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &hello)[3], 0);
+        let parts = cfg_parts(MK_CFG_INVITE, invite.as_bytes(), 0x21, 173);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            ask(c, &mut recs, 10, 1, ser, &parts[0]),
+            [0x50, 0x04, 0x21, 1, 0]
+        );
+        assert_eq!(
+            mk_proto_rx(c, ms(10), ser, 1, parts[1].as_ptr(), parts[1].len()),
+            1
+        );
+        // The reply waits for the record.
+        assert!(poll_proto(c, ms(10)).is_none());
+        let (kind, key, value) = poll_one(c).expect("invite record");
+        assert_eq!(kind, MK_OUT_PERSIST);
+        assert_eq!(key[0], MK_CLASS_INVITE);
+        assert_eq!(key[16], ha);
+        assert_eq!(value[0], 1);
+        assert_eq!(&value[1..], invite.as_bytes());
+        // In flight is not durable yet.
+        assert!(poll_proto(c, ms(10)).is_none());
+        recs.0.retain(|(k, _)| *k != key);
+        recs.0.push((key, value));
+        assert_eq!(mk_persist_done(c, ms(10), true), MK_OK);
+        // The join also queued the member's start record: finish every
+        // record the call queued before the OK is due.
+        let mut events = Vec::new();
+        while let Some((k, key, value)) = poll_one(c) {
+            if k == MK_OUT_PERSIST {
+                recs.0.retain(|(rk, _)| *rk != key);
+                if !value.is_empty() {
+                    recs.0.push((key, value));
+                }
+                assert_eq!(mk_persist_done(c, ms(10), true), MK_OK);
+            } else {
+                assert_eq!(k, MK_OUT_EVENT);
+                events.push(value);
+            }
+        }
+        let (via, who, frame) = poll_proto(c, ms(10)).expect("OK after persist_done");
+        assert_eq!((via, who), (ser, 1));
+        assert_eq!(frame, [0x50, 0x04, 0x21, 0x00]);
+        // The channel joined: the Channel event follows the durable record.
+        assert!(events.iter().any(|e| matches!(
+            decode_event(e),
+            ApiEvent::Channel { channel: Some(ch), invite_version: 1, .. } if ch == ha
+        )));
+        assert!(
+            recs.0
+                .iter()
+                .any(|(k, v)| k[0] == MK_CLASS_INVITE && k[16] == ha && v[0] == 1)
+        );
+    }
+}
+
+#[test]
+fn configure_member_failed_persist_delays_ok_until_a_later_success() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0002);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_text_with([8; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &hello)[3], 0);
+        let parts = cfg_parts(MK_CFG_INVITE, invite.as_bytes(), 0x22, 173);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            mk_proto_rx(c, ms(100), ser, 1, parts[0].as_ptr(), parts[0].len()),
+            1
+        );
+        assert!(poll_proto(c, ms(100)).is_none());
+        let (kind, key, value) = poll_one(c).expect("invite record");
+        assert_eq!((kind, key[0]), (MK_OUT_PERSIST, MK_CLASS_INVITE));
+        assert_eq!(mk_persist_done(c, ms(100), false), MK_OK);
+        assert!(poll_proto(c, ms(100)).is_none());
+        // Other outputs are not held behind the failed record.
+        let mut saw_channel = false;
+        while let Some((k, kk, v)) = poll_one(c) {
+            if k == MK_OUT_PERSIST {
+                recs.0.retain(|(rk, _)| *rk != kk);
+                if !v.is_empty() {
+                    recs.0.push((kk, v));
+                }
+                assert_eq!(mk_persist_done(c, ms(100), true), MK_OK);
+            } else {
+                assert_eq!(k, MK_OUT_EVENT);
+                if matches!(
+                    decode_event(&v),
+                    ApiEvent::Channel { channel: Some(ch), .. } if ch == hash_of(8)
+                ) {
+                    saw_channel = true;
+                }
+            }
+        }
+        assert!(saw_channel);
+        assert!(poll_proto(c, ms(100)).is_none());
+        assert_eq!(mk_next_deadline(c), 1_100);
+        assert!(poll_proto(c, ms(1_099)).is_none());
+        assert_eq!(mk_tick(c, ms(1_099)), MK_OK);
+        assert!(poll_one(c).is_none());
+        assert!(poll_proto(c, ms(1_099)).is_none());
+        assert_eq!(mk_tick(c, ms(1_100)), MK_OK);
+        assert!(poll_proto(c, ms(1_100)).is_none());
+        let (kind2, key2, value2) = poll_one(c).expect("retry");
+        assert_eq!((kind2, key2, value2.clone()), (kind, key, value.clone()));
+        assert!(poll_proto(c, ms(1_100)).is_none());
+        recs.0.retain(|(k, _)| *k != key2);
+        recs.0.push((key2, value2));
+        assert_eq!(mk_persist_done(c, ms(1_100), true), MK_OK);
+        let (_, _, frame) = poll_proto(c, ms(1_100)).expect("OK after success");
+        assert_eq!(frame, [0x50, 0x04, 0x22, 0x00]);
+    }
+}
+
+#[test]
+fn configure_member_full_and_invalid_invite_errors() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0003);
+    let platform = role_platform(&mut seed, 2);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &hello)[3], 0);
+        for (i, secret) in [[1u8; 16], [2u8; 16]].into_iter().enumerate() {
+            let inv = invite_text_with(secret, 1, 0, u32::MAX, &[DEPOT]);
+            let part = &cfg_parts(MK_CFG_INVITE, inv.as_bytes(), 0x30 + i as u8, 173)[0];
+            assert_eq!(ask(c, &mut recs, 10, 1, ser, part)[3], 0);
+        }
+        let third = invite_text_with([3; 16], 1, 0, u32::MAX, &[DEPOT]);
+        let part = &cfg_parts(MK_CFG_INVITE, third.as_bytes(), 0x32, 173)[0];
+        let r = ask(c, &mut recs, 20, 1, ser, part);
+        assert_eq!(r[3], 0x88);
+        let bad = b"not an invite";
+        let part = &cfg_parts(MK_CFG_INVITE, bad, 0x33, 173)[0];
+        let r = ask(c, &mut recs, 30, 1, ser, part);
+        assert_eq!(r[3], 0x85);
+    }
+}
+
+#[test]
+fn command_send_one_part_and_seven_parts_at_f64() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0004);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 64];
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &hello)[3], 0);
+
+        let one = send_cmd(Some(ha), FORMAT_2, "one");
+        let part = &cmd_parts(&one, 0x40, 64)[0];
+        assert_eq!(mk_proto_rx(c, ms(10), ser, 1, part.as_ptr(), part.len()), 1);
+        assert!(poll_proto(c, ms(10)).is_none());
+        let mut saw_persist = false;
+        while let Some((kind, key, value)) = poll_one(c) {
+            if kind == MK_OUT_PERSIST {
+                assert!(poll_proto(c, ms(10)).is_none());
+                recs.0.retain(|(k, _)| *k != key);
+                if !value.is_empty() {
+                    recs.0.push((key, value));
+                }
+                assert_eq!(mk_persist_done(c, ms(10), true), MK_OK);
+                saw_persist = true;
+            } else {
+                assert_eq!(kind, MK_OUT_EVENT);
+            }
+        }
+        assert!(saw_persist, "the send queued a record");
+        let (_, _, r) = poll_proto(c, ms(10)).expect("OK after the send's records");
+        assert_eq!(r, [0x50, 0x05, 0x40, 0x00]);
+
+        // Longest text a long message carries: with the format 2 header
+        // the command is 374 bytes, seven parts at F = 64. With raptorq it
+        // queues; without it the outbox answers OK and emits Refused TooLong.
+        let text = "x".repeat(359);
+        let cmd = send_cmd(Some(ha), FORMAT_2, &text);
+        assert_eq!(cmd.len(), 374);
+        let parts = cmd_parts(&cmd, 0x41, 64);
+        assert_eq!(parts.len(), 7);
+        assert!(parts.iter().all(|p| p.len() <= 64));
+        let mut events = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            if i + 1 < parts.len() {
+                let r = ask(c, &mut recs, 20 + i as u64, 1, ser, part);
+                assert_eq!(r, [0x50, 0x05, 0x41, 1, i as u8]);
+            } else {
+                assert_eq!(mk_proto_rx(c, ms(26), ser, 1, part.as_ptr(), part.len()), 1);
+                recs.drain_into(c, 26, &mut events);
+                let (_, _, r) = poll_proto(c, ms(26)).expect("long send reply");
+                assert_eq!(r, [0x50, 0x05, 0x41, 0x00]);
+            }
+        }
+        let queued = events.iter().any(|e| {
+            matches!(
+                decode_event(e),
+                ApiEvent::Queued { channel: Some(ch), .. } if ch == ha
+            )
+        });
+        let refused = events.iter().any(|e| {
+            matches!(
+                decode_event(e),
+                ApiEvent::Refused {
+                    channel: Some(ch),
+                    reason: Refusal::TooLong,
+                    ..
+                } if ch == ha
+            )
+        });
+        assert!(queued || refused);
+        assert!(!(queued && refused));
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, if queued { 2 } else { 1 });
+        assert_eq!(st.last_error, 0);
+    }
+}
+
+#[test]
+fn command_part_out_of_order_and_kind_5_refused() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0005);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask(c, &mut recs, 0, 1, ser, &hello)[3], 0);
+        let text = "y".repeat(300);
+        let cmd = send_cmd(Some(ha), FORMAT_2, &text);
+        let parts = cmd_parts(&cmd, 0x50, 173);
+        assert_eq!(parts.len(), 2);
+        // Part out of order: BAD_SEQUENCE and nothing reaches the node.
+        let r = ask(c, &mut recs, 10, 1, ser, &parts[1]);
+        assert_eq!(r, [0x50, 0x05, 0x50, 3]);
+        assert_eq!(poll_one(c), None);
+        // Then a changed tag mid-transfer.
+        assert_eq!(
+            ask(c, &mut recs, 20, 1, ser, &parts[0]),
+            [0x50, 0x05, 0x50, 1, 0]
+        );
+        let mut other = parts[1].clone();
+        other[2] = 0x51;
+        assert_eq!(ask(c, &mut recs, 21, 1, ser, &other), [0x50, 0x05, 0x51, 3]);
+        assert_eq!(
+            ask(c, &mut recs, 22, 1, ser, &parts[1]),
+            [0x50, 0x05, 0x50, 3]
+        );
+        // Kind 5 (Transmitted) is refused without reaching the node.
+        for (i, format) in [FORMAT_2, FORMAT_1].into_iter().enumerate() {
+            let tx = transmitted_cmd(0x1234, format);
+            let part = &cmd_parts(&tx, 0x52 + i as u8, 173)[0];
+            let r = ask(c, &mut recs, 30, 1, ser, part);
+            assert_eq!(r, [0x50, 0x05, 0x52 + i as u8, 0x85]);
+        }
+        assert_eq!(poll_one(c), None);
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 0);
+        assert_eq!(st.last_error, 0);
+    }
+}
+
+#[test]
+fn member_ops_no_session_before_hello() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0006);
+    let platform = role_platform(&mut seed, 2);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let inv = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+        let cfg = &cfg_parts(MK_CFG_INVITE, inv.as_bytes(), 0x60, 173)[0];
+        assert_eq!(mk_proto_rx(c, ms(10), ser, 1, cfg.as_ptr(), cfg.len()), 1);
+        let (_, _, r) = poll_proto(c, ms(10)).expect("configure reply");
+        assert_eq!(r, [0x50, 0x04, 0x60, 6]);
+        let cmd = send_cmd(Some(hash_of(7)), FORMAT_2, "hi");
+        let part = &cmd_parts(&cmd, 0x61, 173)[0];
+        assert_eq!(mk_proto_rx(c, ms(20), ser, 1, part.as_ptr(), part.len()), 1);
+        let (_, _, r) = poll_proto(c, ms(20)).expect("command reply");
+        assert_eq!(r, [0x50, 0x05, 0x61, 6]);
+        assert_eq!(poll_one(c), None);
+    }
+}
+
+#[test]
+fn depot_node_without_member_role_refuses_member_ops() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let seeds = [0x5eed_0916_0000_0007u64, 0x5eed_0916_0000_0008];
+    let transports = [MK_TRANSPORT_SERIAL, MK_TRANSPORT_OWN_AP];
+    for (seed0, tr) in seeds.into_iter().zip(transports) {
+        let mut seed = Xorshift(seed0);
+        let platform = depot_platform(&mut seed, &OPS);
+        let mut c: *mut mk_core = core::ptr::null_mut();
+        let mut recs = Records::default();
+        let inv = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+        let ha = hash_of(7);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "hi");
+        // SAFETY: valid platform, node and buffers throughout.
+        unsafe {
+            assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+            assert_eq!(mk_start(c, ms(0)), MK_OK);
+            recs.drain(c, 0);
+            let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_1, 173];
+            assert_eq!(ask(c, &mut recs, 0, 1, tr, &hello)[3], 0);
+            let accept = |c: *mut mk_core, recs: &mut Records, t, tag: u8| {
+                let k2 = cfg_parts(MK_CFG_INVITE, inv.as_bytes(), tag, 173);
+                let k3 = cfg_parts(MK_CFG_REMOVE_CHANNEL, &[ha], tag + 1, 173);
+                let cm = cmd_parts(&cmd, tag + 2, 173);
+                assert_eq!(ask(c, recs, t, 1, tr, &k2[0])[3], 5);
+                assert_eq!(ask(c, recs, t, 1, tr, &k3[0])[3], 5);
+                assert_eq!(ask(c, recs, t, 1, tr, &cm[0])[3], 5);
+            };
+            // Locked.
+            accept(c, &mut recs, 10, 0x70);
+            // Unlocked: SET_PASSWORD claims the depot and unlocks this session.
+            let mut pw = Vec::new();
+            pw.extend_from_slice(&[0xD0, 0x09, 0x73, 0, 1]);
+            pw.extend_from_slice(PASSWORD);
+            assert_eq!(ask(c, &mut recs, 20, 1, tr, &pw)[3], 0);
+            let info = ask(c, &mut recs, 21, 1, tr, &[0xD0, 0x07, 0x74]);
+            assert_eq!((info[3], info[4], info[5]), (0, 1, 1));
+            accept(c, &mut recs, 30, 0x75);
+            // No member was built and nothing was written.
+            let mut st = mk_status {
+                size: core::mem::size_of::<mk_status>() as u32,
+                ..Default::default()
+            };
+            assert_eq!(mk_status_read(c, &mut st), MK_OK);
+            assert_eq!(st.roles & 1, 0);
+            assert_eq!(st.capabilities & (MK_CAP_OUTBOX | MK_CAP_MEMBER_SYNC), 0);
+            assert_eq!(st.outbox_messages, 0);
+            assert!(recs.0.iter().all(|(k, _)| !matches!(k[0], 1..=3 | 8 | 9)));
+        }
+    }
+}
+
+#[test]
+fn command_referenced_send_twice_queues_once_and_writes_references() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0009);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let ha = hash_of(7);
+    let reference = client_ref(0x5555_6666_7777_8888, 7);
+    let cmd = send_ref_cmd(Some(ha), FORMAT_2, reference, "twice");
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask(c, &mut recs, 10, 1, ser, &hello)[3], 0);
+
+        let part = &cmd_parts(&cmd, 0x80, 173)[0];
+        assert_eq!(
+            mk_proto_rx(c, ms(100), ser, 1, part.as_ptr(), part.len()),
+            1
+        );
+        let mut events1 = Vec::new();
+        recs.drain_into(c, 100, &mut events1);
+        let (_, _, r) = poll_proto(c, ms(100)).expect("first OK");
+        assert_eq!(r, [0x50, 0x05, 0x80, 0x00]);
+        let first_id = events1
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    reference: got,
+                    ..
+                } if ch == ha && got == reference => Some(id),
+                _ => None,
+            })
+            .expect("first Queued with the reference");
+        let refs: Vec<&Vec<u8>> = recs
+            .0
+            .iter()
+            .filter(|(k, _)| k[0] == MK_CLASS_REFS && k[16] == ha)
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(refs.len(), 1, "references record written");
+        assert_eq!(refs[0].len(), 32);
+        assert_eq!(&refs[0][2..14], &reference);
+
+        let part = &cmd_parts(&cmd, 0x81, 173)[0];
+        assert_eq!(
+            mk_proto_rx(c, ms(200), ser, 1, part.as_ptr(), part.len()),
+            1
+        );
+        let mut events2 = Vec::new();
+        recs.drain_into(c, 200, &mut events2);
+        let (_, _, r) = poll_proto(c, ms(200)).expect("second OK");
+        assert_eq!(r, [0x50, 0x05, 0x81, 0x00]);
+        let second_id = events2
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    reference: got,
+                    ..
+                } if ch == ha && got == reference => Some(id),
+                _ => None,
+            })
+            .expect("second Queued with the reference");
+        assert_eq!(first_id, second_id);
+
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+        assert_eq!(
+            recs.0
+                .iter()
+                .filter(|(k, _)| k[0] == MK_CLASS_REFS && k[16] == ha)
+                .count(),
+            1
+        );
+    }
 }

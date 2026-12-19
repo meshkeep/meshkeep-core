@@ -43,6 +43,10 @@ impl CryptoRng for Xorshift {}
 struct Fake {
     chans: Vec<Vec<u8>>,
     status: StatusInfo,
+    member_calls: Vec<(u8, Vec<u8>)>,
+    commands: Vec<Vec<u8>>,
+    member_err: Option<i32>,
+    command_err: Option<i32>,
 }
 
 impl Backend for Fake {
@@ -92,6 +96,23 @@ impl Backend for Fake {
             _ => Err(-5),
         }
     }
+    fn configure_member(&mut self, _now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        if let Some(e) = self.member_err {
+            return Err(e);
+        }
+        self.member_calls.push((kind, bytes.to_vec()));
+        Ok(())
+    }
+    fn command(&mut self, _now: Now, cmd: &[u8]) -> Result<(), i32> {
+        if let Some(e) = self.command_err {
+            return Err(e);
+        }
+        if crate::api::Command::decode(cmd).is_err() {
+            return Err(-5);
+        }
+        self.commands.push(cmd.to_vec());
+        Ok(())
+    }
     fn depot_channel(&self, index: u8) -> Option<ChannelRead> {
         let c = self.chans.get(usize::from(index))?;
         Some(ChannelRead {
@@ -128,6 +149,7 @@ fn depot() -> H {
     H::new(Config {
         depot: true,
         espnow: true,
+        member: false,
     })
 }
 
@@ -1266,6 +1288,7 @@ fn frames_and_hello() {
     let mut h = H::new(Config {
         depot: true,
         espnow: false,
+        member: false,
     });
     h.claim(1, t);
     let info = h.ask(0, 1, t, &cmd(OP_DEPOT_INFO, 1, &[]));
@@ -1309,4 +1332,210 @@ fn settings_are_appended() {
     );
     let info = h.ask(0, 1, t, &cmd(OP_DEPOT_INFO, 1, &[]));
     assert_eq!(&info[23..], [0, 6]);
+}
+
+// ---- CONFIGURE kinds 2 and 3 and COMMAND (S09) ----
+
+fn member() -> H {
+    H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    })
+}
+
+fn send_command(ch: u8, text: &str) -> Vec<u8> {
+    crate::api::Command::Send {
+        channel: Some(ch),
+        reference: [5; 12],
+        text,
+    }
+    .encode(crate::api::FORMAT_2)
+    .unwrap()
+}
+
+#[test]
+fn member_configure_and_command_need_no_unlock_and_reach_the_backend() {
+    let bytes: Vec<u8> = (0..200u8).collect();
+    for tr in ALL {
+        let mut h = member();
+        // Both ops need a session.
+        assert_eq!(
+            h.status(0, 1, tr, &configure(CFG_INVITE, b"x", 1, 173)[0]),
+            NO_SESSION
+        );
+        assert_eq!(
+            h.status(
+                0,
+                1,
+                tr,
+                &chunks(OP_COMMAND, 1, &send_command(3, "hi"), 173)[0]
+            ),
+            NO_SESSION
+        );
+        h.hello(0, 1, tr, 173);
+        // The session is locked for depot ops, yet member ops pass on every
+        // transport.
+        let parts = configure(CFG_INVITE, &bytes, 2, 173);
+        assert_eq!(parts.len(), 2);
+        let r = h.chunked(0, 1, tr, &parts);
+        assert_eq!(r[3], OK);
+        assert_eq!(h.b.member_calls, alloc::vec![(CFG_INVITE, bytes.clone())]);
+        assert_eq!(
+            h.status(0, 1, tr, &configure(CFG_REMOVE_CHANNEL, &[9], 3, 173)[0]),
+            OK
+        );
+        assert_eq!(
+            h.b.member_calls,
+            alloc::vec![
+                (CFG_INVITE, bytes.clone()),
+                (CFG_REMOVE_CHANNEL, alloc::vec![9])
+            ]
+        );
+        let cmd = send_command(7, "on any transport");
+        let r = h.chunked(0, 1, tr, &chunks(OP_COMMAND, 4, &cmd, 173));
+        assert_eq!(r[3], OK);
+        assert_eq!(h.b.commands, alloc::vec![cmd]);
+    }
+}
+
+#[test]
+fn member_configure_and_command_parts_and_errors() {
+    let t = Transport::Serial;
+    let mut h = member();
+    h.hello(0, 1, t, 64);
+
+    // CONFIGURE kind 2 in seven parts at F = 64.
+    let bytes = alloc::vec![0xB5u8; 400];
+    let parts = configure(CFG_INVITE, &bytes, 1, 64);
+    assert_eq!(parts.len(), 7);
+    assert!(parts.iter().all(|f| f.len() <= 64));
+    // Out of order: BAD_SEQUENCE and nothing reaches the node.
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+    assert!(h.b.member_calls.is_empty());
+    // A change of tag mid-transfer.
+    assert_eq!(h.status(0, 1, t, &parts[0]), CONTINUE);
+    let mut other = parts[1].clone();
+    other[2] = 99;
+    assert_eq!(h.status(0, 1, t, &other), BAD_SEQUENCE);
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+    assert!(h.b.member_calls.is_empty());
+    assert_eq!(h.chunked(0, 1, t, &parts)[3], OK);
+    assert_eq!(h.b.member_calls, alloc::vec![(CFG_INVITE, bytes)]);
+
+    // COMMAND Send: 413 bytes take seven parts at F = 64.
+    let text = "x".repeat(398);
+    let cmd = send_command(4, &text);
+    assert_eq!(cmd.len(), 413);
+    let parts = chunks(OP_COMMAND, 2, &cmd, 64);
+    assert_eq!(parts.len(), 7);
+    assert!(parts.iter().all(|f| f.len() <= 64));
+    assert_eq!(h.status(0, 1, t, &parts[1]), BAD_SEQUENCE);
+    assert!(h.b.commands.is_empty());
+    assert_eq!(h.chunked(0, 1, t, &parts)[3], OK);
+    assert_eq!(h.b.commands, alloc::vec![cmd]);
+
+    // A Transmitted command is refused without reaching the node.
+    let tx = crate::api::Command::Transmitted { handle: 0x1234 }
+        .encode(crate::api::FORMAT_2)
+        .unwrap();
+    let before = h.b.commands.len();
+    let r = h.chunked(0, 1, t, &chunks(OP_COMMAND, 3, &tx, 64));
+    assert_eq!(r[3], 0x85);
+    assert_eq!(h.b.commands.len(), before);
+    let tx1 = crate::api::Command::Transmitted { handle: 0x1234 }
+        .encode(crate::api::FORMAT_1)
+        .unwrap();
+    assert_eq!(
+        h.chunked(0, 1, t, &chunks(OP_COMMAND, 4, &tx1, 64))[3],
+        0x85
+    );
+    assert_eq!(h.b.commands.len(), before);
+
+    // Core errors come back as 0x80 + n.
+    h.b.member_err = Some(-8);
+    assert_eq!(
+        h.status(0, 1, t, &configure(CFG_INVITE, b"good", 5, 173)[0]),
+        0x88
+    );
+    h.b.member_err = Some(-5);
+    assert_eq!(
+        h.status(0, 1, t, &configure(CFG_REMOVE_CHANNEL, &[1], 6, 173)[0]),
+        0x85
+    );
+    h.b.member_err = None;
+    h.b.command_err = Some(-6);
+    assert_eq!(
+        h.status(
+            0,
+            1,
+            t,
+            &chunks(OP_COMMAND, 7, &send_command(4, "x"), 173)[0]
+        ),
+        0x86
+    );
+    h.b.command_err = None;
+    // Malformed command bytes are the node's input error.
+    assert_eq!(
+        h.status(0, 1, t, &chunks(OP_COMMAND, 8, &[0x82, 1], 173)[0]),
+        0x85
+    );
+}
+
+#[test]
+fn member_reply_waits_for_records_settled_and_errors_do_not() {
+    let t = Transport::Serial;
+    let mut h = member();
+    h.hello(0, 1, t, 173);
+    let frame = configure(CFG_INVITE, b"invite", 5, 173)[0].clone();
+    assert_eq!(h.rx(0, 1, t, &frame), Rx::Meshkeep);
+    assert!(h.s.poll_output().is_none());
+    h.s.set_member_settled(false);
+    assert!(h.s.poll().is_none());
+    h.s.set_member_settled(true);
+    assert_eq!(h.s.poll().unwrap().frame, [0x50, OP_CONFIGURE, 5, OK]);
+    // A core error is answered without waiting for a record.
+    h.b.member_err = Some(-8);
+    assert_eq!(
+        h.rx(0, 1, t, &configure(CFG_INVITE, b"x", 6, 173)[0]),
+        Rx::Meshkeep
+    );
+    h.s.set_member_settled(false);
+    assert_eq!(h.s.poll().unwrap().frame, [0x50, OP_CONFIGURE, 6, 0x88]);
+}
+
+#[test]
+fn no_member_role_answers_member_ops_unknown_locked_or_unlocked() {
+    for tr in [Transport::Serial, Transport::OwnAp] {
+        let mut h = H::new(Config {
+            depot: true,
+            espnow: false,
+            member: false,
+        });
+        h.hello(0, 1, tr, 173);
+        for frame in [
+            configure(CFG_INVITE, b"invite", 1, 173)[0].clone(),
+            configure(CFG_REMOVE_CHANNEL, &[1], 2, 173)[0].clone(),
+            chunks(OP_COMMAND, 3, &send_command(1, "hi"), 173)[0].clone(),
+        ] {
+            assert_eq!(h.status(0, 1, tr, &frame), UNKNOWN_OP);
+        }
+        // A two-part invite is refused at its first part.
+        let long = alloc::vec![b'A'; 200];
+        let parts = configure(CFG_INVITE, &long, 4, 173);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(h.status(0, 1, tr, &parts[0]), UNKNOWN_OP);
+        assert!(h.b.member_calls.is_empty() && h.b.commands.is_empty());
+        // Unlock the depot session; the member ops stay UNKNOWN_OP.
+        let r = h.chunked(0, 1, tr, &chunks(OP_SET_PASSWORD, 5, PW, 173));
+        assert_eq!(r[3], OK);
+        for frame in [
+            configure(CFG_INVITE, b"invite", 6, 173)[0].clone(),
+            configure(CFG_REMOVE_CHANNEL, &[1], 7, 173)[0].clone(),
+            chunks(OP_COMMAND, 8, &send_command(1, "hi"), 173)[0].clone(),
+        ] {
+            assert_eq!(h.status(0, 1, tr, &frame), UNKNOWN_OP);
+        }
+        assert!(h.b.member_calls.is_empty() && h.b.commands.is_empty());
+    }
 }

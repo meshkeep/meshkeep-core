@@ -662,6 +662,7 @@ pub unsafe extern "C" fn mk_init(
     let server = Server::new(sp::Config {
         depot: geometry.is_some(),
         espnow: features & MK_FEATURE_ESPNOW != 0,
+        member: max_member_channels != 0,
     });
     // SAFETY: single-threaded contract, `Entered` held.
     let slot = unsafe { &mut *CORE.get() };
@@ -1144,6 +1145,8 @@ pub unsafe extern "C" fn mk_proto_poll(
             return Err(MK_ERR_ARG);
         }
         core.server.tick(now(n));
+        let settled = !core.node.records_unsaved();
+        core.server.set_member_settled(settled);
         let Some(rp) = core.server.peek() else {
             return Ok(0);
         };

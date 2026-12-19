@@ -432,6 +432,7 @@ fn main() {
     let mut server = Server::new(Config {
         depot: true,
         espnow: true,
+        member: false,
     });
     server.start(Now::new(0, None));
     let state = Arc::new(Mutex::new(State {

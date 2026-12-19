@@ -520,6 +520,13 @@ impl<R: RngCore> Node<R> {
         r.map_err(|c| self.fail(c))
     }
 
+    /// Member `CONFIGURE` kinds 2 and 3 from the proto server, behind a
+    /// non-inlined boundary so the depot-only stack graph leaves it out.
+    #[inline(never)]
+    pub fn member_configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        Node::configure(self, now, kind, bytes)
+    }
+
     #[inline(never)]
     fn set_invite(&mut self, now: Now, bytes: &[u8]) -> Result<(), i32> {
         let text = core::str::from_utf8(bytes).map_err(|_| MK_ERR_INPUT)?;
@@ -1119,6 +1126,13 @@ impl<R: RngCore> Node<R> {
             Command::ReportState { .. } | Command::Transmitted { .. } => unreachable!(),
         };
         r.map_err(|e| self.fail(code(&e)))
+    }
+
+    /// A member `COMMAND` from the proto server, behind a non-inlined
+    /// boundary so the depot-only stack graph leaves it out.
+    #[inline(never)]
+    pub fn member_command(&mut self, now: Now, cmd: &[u8]) -> Result<(), i32> {
+        Node::command(self, now, cmd)
     }
 
     /// `ReportState` for one channel or every channel, in the order the
@@ -1855,6 +1869,33 @@ impl<R: RngCore> Node<R> {
     /// A persist is out and not yet answered.
     pub fn persist_in_flight(&self) -> bool {
         self.inflight.is_some()
+    }
+
+    /// True while any record write this node or a member queued is not yet
+    /// durable: queued, in flight or waiting for a retry.
+    ///
+    /// Node-wide on purpose for now: a member op's reply waits for every
+    /// unsaved node or member record, not only those its call queued. That
+    /// is safe but conservative when another channel has a record stuck in
+    /// retry; exact per-call generations are a later change.
+    pub fn records_unsaved(&self) -> bool {
+        if self.inflight.is_some()
+            || !self.node_failed.is_empty()
+            || self
+                .held_out
+                .as_ref()
+                .is_some_and(|h| h.out.kind == MK_OUT_PERSIST)
+            || self.out.iter().any(|h| h.out.kind == MK_OUT_PERSIST)
+        {
+            return true;
+        }
+        if self.member_role() {
+            self.members.iter().any(|s| s.member.status().unsaved > 0)
+        } else {
+            self.member
+                .as_deref()
+                .is_some_and(|m| m.status().unsaved > 0)
+        }
     }
 
     pub fn started(&self) -> bool {
