@@ -1208,6 +1208,25 @@ impl Member {
         }
     }
 
+    /// Messages held in the outbox, oldest first, with their state. Empty
+    /// before start.
+    pub fn outbox_messages(&self) -> impl Iterator<Item = crate::outbox::OutboxMessage<'_>> + '_ {
+        let started = self.started;
+        self.outbox.messages().filter(move |_| started)
+    }
+
+    /// True while "earlier messages on the depot" is showing for a pinned
+    /// depot.
+    pub fn earlier_on_depot(&self, depot: DepotId) -> bool {
+        self.sync_index(depot)
+            .is_some_and(|i| self.syncs[i].earlier_on_depot())
+    }
+
+    /// True while "Depot D is not storing" is showing for a pinned depot.
+    pub fn depot_not_storing(&self, depot: DepotId) -> bool {
+        self.started && self.outbox.depot_not_storing(depot)
+    }
+
     /// Pinned depots, in invite order.
     pub fn depots(&self) -> Vec<DepotId> {
         self.syncs.iter().map(MemberSync::depot).collect()
