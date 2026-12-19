@@ -18,8 +18,8 @@ meshkeep-companion = { path = "../meshkeep-companion" }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 zeroize = "1"
 tokio-serial = "5.4"
-tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time", "signal"] }
 
 [dev-dependencies]
 meshkeep-sim = { path = "../meshkeep-sim" }
-tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "macros", "time", "signal"] }
