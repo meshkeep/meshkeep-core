@@ -819,7 +819,8 @@ fn replayed_requests_cost_nothing_then_a_stale_status_then_nothing() {
     advance(&mut d, &mut rng, t2, t3);
     assert!(d.on_raw(t3, &rec, &mut rng).is_empty());
 
-    // Ahead of the depot's clock by more than 60 s: dropped. Stamped 0: stale.
+    // Ahead of the depot's clock by more than 60 s: not answered, and the
+    // depot takes a new epoch (it went back). Stamped 0: stale.
     let ahead = request(
         2,
         stamp(t3) + 61,
@@ -827,7 +828,9 @@ fn replayed_requests_cost_nothing_then_a_stale_status_then_nothing() {
         Op::List { since: 0, max: 4 },
         &path(&[5, 5]),
     );
-    assert!(d.on_raw(t3, &ahead, &mut rng).is_empty());
+    assert_eq!(d.on_raw(t3, &ahead, &mut rng), vec![DepotOutput::Persist]);
+    d.persist_done(t3, true, &mut rng);
+    assert_ne!(d.epoch(), Some(epoch));
     let zero = request(3, 0, epoch, Op::List { since: 0, max: 4 }, &path(&[6, 6]));
     let t = txs(&d.on_raw(t3, &zero, &mut rng));
     assert_eq!(open_status(&t[0].1).1.code, StatusCode::Stale);
@@ -1954,4 +1957,88 @@ fn hops_are_read_past_transport_codes_and_only_for_direct_packets() {
     // A flood, scoped or not, has no hops to wait for.
     assert_eq!(hops_of(&[0x19, 0x42, 1, 2, 3, 4]), 0);
     assert_eq!(hops_of(&[0x18, 0x42, 0xbb, 0xcc, 0xdd, 0x41, 1, 2]), 0);
+}
+
+#[test]
+fn a_request_from_the_future_in_the_depots_epoch_takes_a_new_epoch() {
+    // A member holds a depot time the depot cannot have reported: the depot
+    // went back (restored from a snapshot, or wiped and given its old epoch).
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let old = d.epoch().unwrap();
+    let list = Op::List { since: 0, max: 4 };
+    let now = 10 * S;
+    let ahead = stamp(now) + 3 * 3600;
+    let reply = path(&[1, 2]);
+
+    // Not answered; a new epoch is drawn and asked to be written.
+    let out = d.on_raw(now, &request(1, ahead, old, list.clone(), &reply), &mut rng);
+    assert_eq!(out, vec![DepotOutput::Persist]);
+    let rec = d.persist().unwrap();
+    assert_ne!(rec.epoch, old);
+    assert!(rec.earlier.contains(&old));
+    // Nothing is used until it is durable.
+    assert_eq!(d.epoch(), None);
+    d.persist_done(now, true, &mut rng);
+    let new = d.epoch().unwrap();
+    assert_eq!(new, rec.epoch);
+
+    // The next request, still naming the old epoch, learns the new one.
+    let t = txs(&d.on_raw(now, &request(2, ahead, old, list, &reply), &mut rng));
+    let (h, s) = open_status(&t[0].1);
+    assert_eq!((h.epoch, s.code), (new, StatusCode::Stale));
+}
+
+#[test]
+fn a_replayed_request_never_moves_a_depot_that_did_not_go_back() {
+    // Honest stamps are times the depot reported, so a recorded request is
+    // never ahead of the clock of a depot that kept running.
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let epoch = d.epoch().unwrap();
+    let list = Op::List { since: 0, max: 4 };
+    let reply = path(&[1, 2]);
+    let t0 = 10 * S;
+    let recorded = request(1, stamp(t0), epoch, list, &reply);
+    assert_eq!(txs(&d.on_raw(t0, &recorded, &mut rng)).len(), 1);
+    for later in [t0 + MIN, t0 + 3 * MIN, t0 + 30 * MIN] {
+        let out = d.on_raw(later, &recorded, &mut rng);
+        assert!(!out.contains(&DepotOutput::Persist), "no epoch change");
+        assert_eq!(d.epoch(), Some(epoch));
+    }
+}
+
+#[test]
+fn requests_from_the_future_change_the_epoch_at_most_once_an_hour() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let list = Op::List { since: 0, max: 4 };
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let ahead = stamp(now) + 3 * 3600;
+    let first = d.epoch().unwrap();
+    d.on_raw(
+        now,
+        &request(1, ahead, first, list.clone(), &reply),
+        &mut rng,
+    );
+    d.persist_done(now, true, &mut rng);
+    let second = d.epoch().unwrap();
+    assert_ne!(first, second);
+
+    // Another within the hour, in the new epoch: ignored.
+    let out = d.on_raw(
+        now + MIN,
+        &request(2, ahead, second, list.clone(), &reply),
+        &mut rng,
+    );
+    assert!(out.is_empty());
+    assert_eq!(d.epoch(), Some(second));
+
+    // After the hour it is honoured again.
+    let later = now + 61 * MIN;
+    advance(&mut d, &mut rng, now + MIN, later);
+    let ahead = stamp(later) + 3 * 3600;
+    let out = d.on_raw(later, &request(3, ahead, second, list, &reply), &mut rng);
+    assert_eq!(out, vec![DepotOutput::Persist]);
 }

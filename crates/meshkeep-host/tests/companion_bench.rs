@@ -29,6 +29,21 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// A directory removed when dropped, so a failed assertion leaves nothing.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        Self(temp_dir(tag))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 async fn drive<F: Future>(clock: &FakeClock, f: F) -> F::Output {
     tokio::pin!(f);
     for _ in 0..4_000_000 {
@@ -837,10 +852,10 @@ async fn c2_refuses_to_reconnect_after_reset_off_the_bench_settings() {
 async fn c1_repeated_passes_with_a_host_depot() {
     let air = host_depot_air();
     let clock = FakeClock::new();
-    let data = temp_dir("c1hostrepdata");
+    let data = Scratch::new("c1hostrepdata");
     for k in 0..3u32 {
         let (r, notes) = go_clocked(
-            C1::new(RUN + 100 * k, invite()).with_host_depot_dir(data.clone()),
+            C1::new(RUN + 100 * k, invite()).with_host_depot_dir(data.0.clone()),
             &host_depot_bench(),
             &air,
             &clock,
@@ -856,9 +871,9 @@ async fn c1_after_c2_passes_with_a_host_depot() {
     let air = host_depot_air();
     let clock = FakeClock::new();
     let bench = host_depot_bench();
-    let data = temp_dir("c2hostrepdata");
+    let data = Scratch::new("c2hostrepdata");
     let (r, notes) = go_clocked(
-        C2::new(RUN, invite()).with_host_depot_dir(data.clone()),
+        C2::new(RUN, invite()).with_host_depot_dir(data.0.clone()),
         &bench,
         &air,
         &clock,
@@ -867,7 +882,7 @@ async fn c1_after_c2_passes_with_a_host_depot() {
     .await;
     assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
     let (r, notes) = go_clocked(
-        C1::new(RUN + 300, invite()),
+        C1::new(RUN + 300, invite()).with_host_depot_dir(data.0.clone()),
         &bench,
         &air,
         &clock,
@@ -909,4 +924,35 @@ async fn c2_repeated_passes_with_a_cli_depot() {
         .await;
         assert_eq!(r, Outcome::Ran(Verdict::Pass), "run {k}\n{notes}");
     }
+}
+
+#[tokio::test]
+async fn host_depot_state_is_keyed_by_channel_as_well_as_depot_id() {
+    let data = Scratch::new("hostkeyed");
+    let a = rig::open_host_depot(Some(&data.0), SECRET, DEPOT, RUN).unwrap();
+    let b = rig::open_host_depot(Some(&data.0), [0x6b; 16], DEPOT, RUN).unwrap();
+    drop((a, b));
+    let dirs: Vec<_> = fs::read_dir(&data.0).unwrap().collect();
+    assert_eq!(dirs.len(), 2, "one directory per channel: {dirs:?}");
+}
+
+#[test]
+fn host_depot_without_a_data_directory_cleans_up_after_itself() {
+    // A depot ID no other test uses, so the count is this test's alone.
+    let id = DepotId([0x99; 4]);
+    let mine = || {
+        fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("mkhost-depot-") && n.ends_with("-99999999")
+            })
+            .count()
+    };
+    assert_eq!(mine(), 0);
+    let h = rig::open_host_depot(None, SECRET, id, RUN).unwrap();
+    assert_eq!(mine(), 1);
+    drop(h);
+    assert_eq!(mine(), 0, "the run's directory is removed");
 }

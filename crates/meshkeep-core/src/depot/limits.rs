@@ -42,7 +42,8 @@ const HOUR_S: u32 = 3600;
 pub const REPLAY_CACHE_TTL_S: u32 = 2 * HOUR_S;
 /// Stamps older than this (other than 0) are dropped without a status.
 pub const DROP_AGE_S: u32 = 24 * HOUR_S;
-/// Stamps more than this far ahead of the depot's clock are dropped.
+/// Stamps more than this far ahead of the depot's clock are not answered:
+/// they show the depot went back ([`Fresh::Behind`]).
 pub const AHEAD_S: u32 = 60;
 /// Most request tags remembered.
 pub const REPLAY_CACHE_TAGS: usize = 512;
@@ -69,6 +70,13 @@ pub enum Fresh {
     Stale,
     /// Ignore it.
     Drop,
+    /// The stamp is more than [`AHEAD_S`] ahead of the depot's clock in its
+    /// own epoch. Honest stamps never are (a depot reports no time past its
+    /// durable ceiling and resumes above it), so a request whose MAC
+    /// verifies and which is ahead proves the depot went back: restored from
+    /// an older snapshot, or wiped and given its old epoch again. Ignore it
+    /// and take a new epoch ([`Depot`](super::Depot) rates the change).
+    Behind,
 }
 
 /// The replay cache and the restart point.
@@ -76,7 +84,7 @@ pub enum Fresh {
 /// Requests carry the depot's running time in seconds as the member last
 /// learned it. The rules are those of wire format, Request freshness, in
 /// order: a cached tag is dropped; another epoch is stale whatever its stamp;
-/// a stamp more than 60 s ahead is dropped; a nonzero stamp over 24 hours old
+/// a stamp more than 60 s ahead is [`Fresh::Behind`]; a nonzero stamp over 24 hours old
 /// is dropped; a stamp at or after the restart point and from `now - 2 h` to
 /// `now + 60 s` is answered; anything else (0, 2 to 24 hours old, before the
 /// restart point) is stale.
@@ -128,7 +136,7 @@ impl Freshness {
             return Fresh::Stale;
         }
         if stamp > now.saturating_add(AHEAD_S) {
-            return Fresh::Drop;
+            return Fresh::Behind;
         }
         if stamp != 0 && stamp < now.saturating_sub(DROP_AGE_S) {
             return Fresh::Drop;
@@ -436,9 +444,9 @@ mod tests {
         assert_eq!(f.classify(now, tag(1), true, now), Fresh::Answer);
         assert_eq!(f.classify(now, tag(1), true, now + 60), Fresh::Answer);
         assert_eq!(f.classify(now, tag(1), true, now - 2 * H), Fresh::Answer);
-        // More than 60 s ahead: dropped.
-        assert_eq!(f.classify(now, tag(1), true, now + 61), Fresh::Drop);
-        assert_eq!(f.classify(now, tag(1), true, u32::MAX), Fresh::Drop);
+        // More than 60 s ahead: not answered, and proof the depot went back.
+        assert_eq!(f.classify(now, tag(1), true, now + 61), Fresh::Behind);
+        assert_eq!(f.classify(now, tag(1), true, u32::MAX), Fresh::Behind);
         // 2 to 24 hours old: stale.
         assert_eq!(f.classify(now, tag(1), true, now - 2 * H - 1), Fresh::Stale);
         assert_eq!(f.classify(now, tag(1), true, now - 24 * H), Fresh::Stale);
@@ -563,7 +571,7 @@ mod tests {
         for i in 0..600u32 {
             assert_eq!(
                 serve(&mut f, now + 600, tag(i), true, now + 4000),
-                Fresh::Drop
+                Fresh::Behind
             );
             assert_eq!(serve(&mut f, now + 600, tag(i), true, 7), Fresh::Drop);
         }
@@ -572,8 +580,8 @@ mod tests {
     }
 
     #[test]
-    fn attack_ahead_stamp_is_dropped_and_never_cached() {
-        // A stamp ahead of the clock is dropped, not cached, so each replay
+    fn attack_ahead_stamp_is_behind_and_never_cached() {
+        // A stamp ahead of the clock is not cached, so each replay
         // is judged afresh. It could ripen only if a valid MAC ever carried a
         // time the depot had not reported; `clock` tests show none does.
         let mut f = Freshness::new(R);
@@ -581,7 +589,7 @@ mod tests {
         for k in 0..10u32 {
             assert_eq!(
                 serve(&mut f, now + k, tag(1), true, now + 3600),
-                Fresh::Drop
+                Fresh::Behind
             );
         }
         assert_eq!(f.cached(), 0);

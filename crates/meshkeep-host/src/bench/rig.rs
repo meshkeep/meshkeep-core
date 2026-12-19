@@ -554,6 +554,16 @@ pub struct HostDepot {
     depot: meshkeep_core::depot::Depot<crate::filestore::FileStore>,
     persist_path: std::path::PathBuf,
     rng: super::fake::TestRng,
+    /// A directory made for this run alone, removed when the depot drops.
+    scratch: Option<std::path::PathBuf>,
+}
+
+impl Drop for HostDepot {
+    fn drop(&mut self) {
+        if let Some(d) = self.scratch.take() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 }
 
 impl HostDepot {
@@ -604,6 +614,7 @@ impl HostDepot {
             depot: meshkeep_core::depot::Depot::new(keys, Vec::new(), store, persisted),
             persist_path,
             rng,
+            scratch: None,
         })
     }
 
@@ -665,8 +676,17 @@ pub fn open_host_depot(
     depot: meshkeep_core::DepotId,
     run: u32,
 ) -> Result<HostDepot, BenchError> {
+    let scratch = dir.is_none();
     let dir = match dir {
-        Some(d) => d.join(hex(&depot.0)),
+        // Keyed by the depot ID and a fingerprint of the channel, so two
+        // channels (or two events) served under one ID never share state.
+        Some(d) => {
+            let keys = meshkeep_core::DepotChannelKeys::for_depot(
+                &meshkeep_core::MemberKeys::derive(&meshkeep_core::ChannelSecret(secret)),
+                depot,
+            );
+            d.join(format!("{}-{}", hex(&depot.0), hex(&keys.depot[..4])))
+        }
         None => {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let fresh = std::env::temp_dir().join(format!(
@@ -679,7 +699,11 @@ pub fn open_host_depot(
             fresh
         }
     };
-    HostDepot::open(secret, depot, &dir, u64::from(run))
+    let mut h = HostDepot::open(secret, depot, &dir, u64::from(run))?;
+    if scratch {
+        h.scratch = Some(dir);
+    }
+    Ok(h)
 }
 
 /// Raw bytes of a message id (18 bytes).

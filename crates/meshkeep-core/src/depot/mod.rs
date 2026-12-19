@@ -81,6 +81,10 @@ pub const PERSIST_RETRY: [Millis; 3] = [1_000, 10_000, 60_000];
 pub const PERSIST_RETRY_LATER: Millis = 10 * 60_000;
 /// Earlier epochs the keyed record remembers (depot store, **Proposed**).
 pub const MAX_EARLIER_EPOCHS: usize = 16;
+
+/// Least running time between two changes of epoch forced by requests from
+/// the future (**Proposed** 1 hour).
+pub const ROLLBACK_GAP_S: u32 = 3600;
 /// Area paths a provisioning carries (wire format section 8).
 pub const MAX_AREA_PATHS: usize = 8;
 /// Push batches kept in RAM for needs.
@@ -266,6 +270,9 @@ pub struct Depot<S: Store> {
     persist_stale: bool,
     persist_failures: u8,
     persist_retry_at: Option<Millis>,
+    /// Running time of the last change of epoch forced by a request from the
+    /// future. RAM only.
+    rollback_at: Option<u32>,
     /// The last send counter value used or skipped in this epoch.
     send: u32,
     state: DepotState,
@@ -338,6 +345,7 @@ impl<S: Store> Depot<S> {
             persist_stale: false,
             persist_failures: 0,
             persist_retry_at: None,
+            rollback_at: None,
             send: 0,
             state: DepotState::Running,
             stuck_retry_at: None,
@@ -538,7 +546,7 @@ impl<S: Store> Depot<S> {
         self.follow_log(rng, &mut out);
         match raw.payload_type {
             PT_GRP_DATA => self.on_channel_packet(now, raw, &mut out),
-            PT_RAW_CUSTOM => self.on_link_packet(now, raw, &mut out),
+            PT_RAW_CUSTOM => self.on_link_packet(now, raw, rng, &mut out),
             _ => {}
         }
         self.recover_if_due(now, rng, &mut out);
@@ -1061,7 +1069,13 @@ impl<S: Store> Depot<S> {
 
     // ----- requests -----
 
-    fn on_link_packet(&mut self, now: Millis, raw: &RawPacket, out: &mut Vec<DepotOutput>) {
+    fn on_link_packet(
+        &mut self,
+        now: Millis,
+        raw: &RawPacket,
+        rng: &mut impl RngCore,
+        out: &mut Vec<DepotOutput>,
+    ) {
         // Only the final hop: a request still on its way is not for us yet.
         if raw.route != Route::Direct || raw.path.hops() != 0 {
             return;
@@ -1090,6 +1104,7 @@ impl<S: Store> Depot<S> {
             .classify(now_s, req.tag, hdr.epoch == epoch, req.depot_time)
         {
             Fresh::Drop => {}
+            Fresh::Behind => self.on_rollback(now_s, rng, out),
             Fresh::Stale => {
                 if self.limits.grant_stale(run, &req.reply_path) {
                     self.status(epoch, &req, now_s, StatusCode::Stale, 0, 0, out);
@@ -1101,6 +1116,28 @@ impl<S: Store> Depot<S> {
                 }
             }
         }
+    }
+
+    /// A request that verified named a depot time ahead of this depot's
+    /// clock in its own epoch: the depot went back (restored from an older
+    /// snapshot, or wiped and given its old epoch again), so members hold a
+    /// send counter and a view of the store it no longer has, and ignore its
+    /// announcements. It takes a new epoch, which members confirm by a list.
+    /// A recorded request cannot be ahead of a depot that never went back,
+    /// so a replay costs nothing; one change per [`ROLLBACK_GAP_S`] of
+    /// running time bounds what a key holder can force.
+    fn on_rollback(&mut self, now_s: u32, rng: &mut impl RngCore, out: &mut Vec<DepotOutput>) {
+        if self.pending.is_some() || self.state == DepotState::Stuck {
+            return;
+        }
+        if self
+            .rollback_at
+            .is_some_and(|t| now_s.saturating_sub(t) < ROLLBACK_GAP_S)
+        {
+            return;
+        }
+        self.rollback_at = Some(now_s);
+        self.new_epoch(rng, out);
     }
 
     /// Answers a fresh request. True if it was answered in a way that
