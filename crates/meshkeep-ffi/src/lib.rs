@@ -69,8 +69,10 @@ pub const MK_CFG_DEPOT_CHANNEL: u8 = 1;
 /// `mk_configure` kind: `MESHKEEP:` invite text.
 pub const MK_CFG_INVITE: u8 = 2;
 /// `mk_configure` kind: the member leaves a channel; one byte, the channel
-/// hash. Not done by this node yet (`MK_ERR_INPUT`), and never touches depot
-/// channels: use `MK_CFG_DEPOT_REMOVE`.
+/// hash. Drops the member, queues a delete (empty value) for every class 1
+/// to 3, 8 and 9 record of that channel, and emits `ChannelRemoved`. An
+/// unknown hash is `MK_OK`. Never touches depot channels: use
+/// `MK_CFG_DEPOT_REMOVE`.
 pub const MK_CFG_REMOVE_CHANNEL: u8 = 3;
 /// `mk_configure` kind: remove a depot channel by depot ID; four bytes. `MK_OK`
 /// also when the depot ID is not held.
@@ -114,6 +116,11 @@ pub(crate) const CLASS_DEPOT: u8 = 4;
 pub const MK_CLASS_PASSWORD: u8 = 5;
 pub const MK_CLASS_SETTINGS: u8 = 6;
 pub const MK_CLASS_DEPOT_RECORD: u8 = 7;
+
+/// Record class of a member channel's invite: the id is zeros with the
+/// channel hash in byte 15; the value is version 1 then the invite text.
+/// Written after `mk_start` and restored before it. Leaving deletes it.
+pub const MK_CLASS_INVITE: u8 = 8;
 
 /// `mk_proto_rx` transport: USB or hardware serial.
 pub const MK_TRANSPORT_SERIAL: u8 = 0;
@@ -969,7 +976,7 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
             rx_ignored: node.counters.rx_ignored,
             capabilities: caps,
             command_version: node.format(),
-            faults: u8::from(m.storage_fault) | core.server.faults(),
+            faults: u8::from(m.storage_fault) | core.server.faults() | u8::from(node.node_fault()),
             heap_budget: budget as u32,
             heap_used: used as u32,
             heap_peak: peak as u32,

@@ -100,8 +100,10 @@ typedef struct mk_core mk_core;
 
 /*
  `mk_configure` kind: the member leaves a channel; one byte, the channel
- hash. Not done by this node yet (`MK_ERR_INPUT`), and never touches depot
- channels: use `MK_CFG_DEPOT_REMOVE`.
+ hash. Drops the member, queues a delete (empty value) for every class 1
+ to 3, 8 and 9 record of that channel, and emits `ChannelRemoved`. An
+ unknown hash is `MK_OK`. Never touches depot channels: use
+ `MK_CFG_DEPOT_REMOVE`.
  */
 #define MK_CFG_REMOVE_CHANNEL 3
 
@@ -175,6 +177,13 @@ typedef struct mk_core mk_core;
 #define MK_CLASS_SETTINGS 6
 
 #define MK_CLASS_DEPOT_RECORD 7
+
+/*
+ Record class of a member channel's invite: the id is zeros with the
+ channel hash in byte 15; the value is version 1 then the invite text.
+ Written after `mk_start` and restored before it. Leaving deletes it.
+ */
+#define MK_CLASS_INVITE 8
 
 /*
  `mk_proto_rx` transport: USB or hardware serial.
