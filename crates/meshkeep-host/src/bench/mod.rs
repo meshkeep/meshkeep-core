@@ -40,6 +40,8 @@ pub mod b3;
 pub mod b4;
 pub mod b5;
 pub mod b7;
+pub mod c1;
+pub mod c2;
 pub mod cli;
 pub mod compat;
 pub mod fake;
@@ -65,6 +67,13 @@ pub const APP_NAME: &str = "mkhost-bench";
 pub const CMD_TIMEOUT_MS: u64 = 5_000;
 /// Quiet time that ends the drain of stale frames after connecting.
 pub const QUIET_MS: u64 = 500;
+
+// Stock companion command codes the bench uses beyond meshkeep-companion's set.
+pub const CMD_SEND_TXT_MSG: u8 = 2;
+pub const CMD_GET_CONTACTS: u8 = 4;
+pub const CMD_SET_ADVERT_NAME: u8 = 8;
+pub const CMD_ADD_UPDATE_CONTACT: u8 = 9;
+pub const CMD_REBOOT: u8 = 19;
 
 // ---------------------------------------------------------------------------
 // Bench settings and the guard
@@ -400,14 +409,33 @@ pub type SharedLog = Arc<Mutex<Log>>;
 /// Whether a command code may reach a radio. Before the guard passes, only the reads the harness
 /// uses; after it, raw sends, and channel loads on nodes whose role may load one. Settings
 /// changes and every other command never pass: they would move a radio off what the guard read.
-pub fn command_allowed(code: u8, armed: bool, may_set_channel: bool) -> bool {
+/// What a node's role may do once the guard is armed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub may_set_channel: bool,
+    /// SET_ADVERT_NAME, ADD_UPDATE_CONTACT and SEND_TXT_MSG.
+    pub may_admin: bool,
+    /// CMD_REBOOT.
+    pub may_reboot: bool,
+    /// CMD_MESHKEEP.
+    pub may_meshkeep: bool,
+}
+
+pub fn command_allowed(code: u8, armed: bool, scope: Scope) -> bool {
     match code {
-        cmd::APP_START | cmd::DEVICE_QUERY | cmd::SYNC_NEXT_MESSAGE | cmd::GET_CHANNEL => true,
+        cmd::APP_START
+        | cmd::DEVICE_QUERY
+        | cmd::SYNC_NEXT_MESSAGE
+        | cmd::GET_CHANNEL
+        | CMD_GET_CONTACTS => true,
         cmd::SEND_RAW_PACKET
         | cmd::SEND_SELF_ADVERT
         | cmd::SEND_CHANNEL_TXT_MSG
         | cmd::SEND_TRACE_PATH => armed,
-        cmd::SET_CHANNEL => armed && may_set_channel,
+        CMD_SEND_TXT_MSG | CMD_ADD_UPDATE_CONTACT | CMD_SET_ADVERT_NAME => armed && scope.may_admin,
+        CMD_REBOOT => armed && scope.may_reboot,
+        meshkeep_core::proto::CMD_MESHKEEP => armed && scope.may_meshkeep,
+        cmd::SET_CHANNEL => armed && scope.may_set_channel,
         _ => false,
     }
 }
@@ -421,8 +449,8 @@ pub struct Recorder<T, C> {
     node: usize,
     log: SharedLog,
     armed: Arc<AtomicBool>,
-    /// This node's role may load a channel.
-    may_set_channel: bool,
+    /// What this node's role may do once armed.
+    scope: Scope,
     clock: C,
     /// Length of a raw packet sent and not yet answered.
     pending_tx: Option<usize>,
@@ -434,7 +462,7 @@ impl<T: Transport, C: HostClock> Recorder<T, C> {
         node: usize,
         log: SharedLog,
         armed: Arc<AtomicBool>,
-        may_set_channel: bool,
+        scope: Scope,
         clock: C,
     ) -> Self {
         Recorder {
@@ -442,7 +470,7 @@ impl<T: Transport, C: HostClock> Recorder<T, C> {
             node,
             log,
             armed,
-            may_set_channel,
+            scope,
             clock,
             pending_tx: None,
         }
@@ -462,11 +490,7 @@ impl<T: Transport, C: HostClock> Recorder<T, C> {
 impl<T: Transport, C: HostClock> Transport for Recorder<T, C> {
     async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         let code = frame.first().copied().unwrap_or(0);
-        if !command_allowed(
-            code,
-            self.armed.load(Ordering::SeqCst),
-            self.may_set_channel,
-        ) {
+        if !command_allowed(code, self.armed.load(Ordering::SeqCst), self.scope) {
             self.record(Dir::Blocked, frame);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -520,6 +544,8 @@ pub trait Connector {
     type Cli: cli::CliLink;
     fn open(&mut self, node: &NodeSpec) -> impl Future<Output = io::Result<Self::T>>;
     fn open_cli(&mut self, node: &NodeSpec) -> impl Future<Output = io::Result<Self::Cli>>;
+    /// Gives the connector the run's clock, when it is a fake one, so fake radios tick on it.
+    fn set_fake_clock(&mut self, _clock: meshkeep_companion::FakeClock) {}
 }
 
 /// A CLI link to a serial port or a `host:port` bridge.
@@ -590,6 +616,11 @@ pub struct Node<K: Connector, C: HostClock> {
     pub report: Option<RadioReport>,
     /// This node is a repeater build reached through its CLI, not a companion.
     pub is_cli: bool,
+    /// Try companion first, then CLI.
+    pub probe: bool,
+    may_admin: bool,
+    may_reboot: bool,
+    may_meshkeep: bool,
     /// `None` while disconnected.
     pub cli: Option<K::Cli>,
     /// Last report read from the CLI.
@@ -620,6 +651,28 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         connector: K,
         clock: C,
     ) -> Self {
+        Self::with_cli_probe(
+            bench,
+            channel_roles,
+            cli_roles,
+            &[],
+            RolePerms::default(),
+            connector,
+            clock,
+        )
+    }
+
+    /// As [`Nodes::with_cli`], with `probe_roles`: roles tried as a companion
+    /// first, then as a CLI build if the companion handshake says unsupported.
+    pub fn with_cli_probe(
+        bench: &BenchFile,
+        channel_roles: &[&str],
+        cli_roles: &[&str],
+        probe_roles: &[&str],
+        roles: RolePerms,
+        connector: K,
+        clock: C,
+    ) -> Self {
         let log = SharedLog::default();
         log.lock().unwrap().airtime = vec![DeviceAirtime::default(); bench.nodes.len()];
         Nodes {
@@ -628,10 +681,14 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
                 .iter()
                 .map(|spec| Node {
                     may_set_channel: channel_roles.contains(&spec.role.as_str()),
+                    may_admin: roles.admin.contains(&spec.role.as_str()),
+                    may_reboot: roles.reboot.contains(&spec.role.as_str()),
+                    may_meshkeep: roles.meshkeep.contains(&spec.role.as_str()),
                     spec: spec.clone(),
                     comp: None,
                     report: None,
                     is_cli: cli_roles.contains(&spec.role.as_str()),
+                    probe: probe_roles.contains(&spec.role.as_str()),
                     cli: None,
                     cli_report: None,
                 })
@@ -686,13 +743,33 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         if self.nodes[i].is_cli {
             return self.connect_cli(i).await;
         }
-        self.connect_companion(i).await.map(|_| ())
+        let probe = self.nodes[i].probe;
+        match self.connect_companion(i).await {
+            Ok(_) => Ok(()),
+            Err(e) if probe => {
+                self.nodes[i].comp = None;
+                self.nodes[i].report = None;
+                self.nodes[i].is_cli = true;
+                match self.connect_cli_inner(i, true).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        self.nodes[i].is_cli = false;
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Opens a repeater node's CLI, drains boot output and reads its settings. Nothing that
     /// transmits or changes a setting is sent.
     async fn connect_cli(&mut self, i: usize) -> Result<(), BenchError> {
-        use cli::exchange;
+        self.connect_cli_inner(i, false).await
+    }
+
+    async fn connect_cli_inner(&mut self, i: usize, clear_line: bool) -> Result<(), BenchError> {
+        use cli::{CliLink, exchange};
         let name = self.name(i);
         let io_err =
             |name: &str, e: io::Error| BenchError::Radio(name.to_string(), CompError::Io(e));
@@ -701,6 +778,11 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
             .open_cli(&self.nodes[i].spec)
             .await
             .map_err(|e| io_err(&name, e))?;
+        if clear_line {
+            // A probe sent a binary stock frame into the line CLI's buffer; end that line
+            // and drain the reply before anything else.
+            let _ = link.send_line("").await;
+        }
         cli::drain(&mut link, &self.clock, cli::CLI_QUIET_MS)
             .await
             .map_err(|e| io_err(&name, e))?;
@@ -790,12 +872,18 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
             .open(&self.nodes[i].spec)
             .await
             .map_err(|e| BenchError::Radio(self.name(i), CompError::Io(e)))?;
+        let scope = Scope {
+            may_set_channel: self.nodes[i].may_set_channel,
+            may_admin: self.nodes[i].may_admin,
+            may_reboot: self.nodes[i].may_reboot,
+            may_meshkeep: self.nodes[i].may_meshkeep,
+        };
         let rec = Recorder::new(
             t,
             i,
             self.log.clone(),
             self.armed.clone(),
-            self.nodes[i].may_set_channel,
+            scope,
             self.clock.clone(),
         );
         let mut comp = Companion::with_clock(rec, self.clock.clone(), Some(CMD_TIMEOUT_MS));
@@ -862,20 +950,51 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         self.armed.store(true, Ordering::SeqCst);
     }
 
+    /// Checks one read of a radio's settings against the bench settings; a
+    /// mismatch disarms the guard for the rest of the run.
+    fn check_me(&mut self, i: usize, me: &SelfInfo) -> Result<(), BenchError> {
+        let name = self.name(i);
+        let off = BENCH.mismatches(me);
+        if !off.is_empty() {
+            self.armed.store(false, Ordering::SeqCst);
+            self.note(format!("{name}: {}", Refusal::Settings(off.clone())));
+            return Err(BenchError::Config(format!(
+                "{name}: {}",
+                Refusal::Settings(off)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Re-reads node `i`'s settings through its stock companion link.
+    pub async fn check_settings_now(&mut self, i: usize) -> Result<(), BenchError> {
+        let err = self.radio_err(i);
+        let me = self.comp(i)?.app_start(APP_NAME).await.map_err(&err)?;
+        self.check_me(i, &me)
+    }
+
+    /// Re-reads the settings of a radio reached through its companion session
+    /// (the S12 client) before a transmitting frame is written.
+    pub async fn recheck_radio<T: Transport>(
+        &mut self,
+        i: usize,
+        radio: &mut crate::radio_cmd::Radio<T, C>,
+    ) -> Result<(), BenchError> {
+        let name = self.name(i);
+        let me = radio
+            .self_info_now()
+            .await
+            .map_err(|e| BenchError::Config(format!("{name}: {}", e.text())))?;
+        self.check_me(i, &me)
+    }
+
     /// Sends a raw packet from node `i`, after re-reading its settings. Refuses (without
     /// sending) if the radio has moved off the bench settings since the guard.
     pub async fn send_raw(&mut self, i: usize, raw: &[u8]) -> Result<(), BenchError> {
         let name = self.name(i);
         let err = self.radio_err(i);
         let me = self.comp(i)?.app_start(APP_NAME).await.map_err(&err)?;
-        let off = BENCH.mismatches(&me);
-        if !off.is_empty() {
-            self.armed.store(false, Ordering::SeqCst);
-            return Err(BenchError::Config(format!(
-                "{name}: {}",
-                Refusal::Settings(off)
-            )));
-        }
+        self.check_me(i, &me)?;
         self.note(format!(
             "{name}: send {} bytes, airtime {}: {}",
             raw.len(),
@@ -949,6 +1068,14 @@ pub struct Planned {
     pub raw: Vec<u8>,
 }
 
+/// Roles a scenario lets use the extra armed commands.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RolePerms {
+    pub admin: &'static [&'static str],
+    pub reboot: &'static [&'static str],
+    pub meshkeep: &'static [&'static str],
+}
+
 /// A bench test.
 #[allow(async_fn_in_trait)]
 pub trait Scenario {
@@ -962,6 +1089,23 @@ pub trait Scenario {
     }
     /// Roles whose nodes are repeater builds reached through their CLI. None by default.
     fn cli_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Roles whose nodes may be either a companion or a CLI repeater build: the
+    /// harness tries the companion handshake first and falls back to the CLI.
+    fn probe_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Roles allowed SET_ADVERT_NAME, ADD_UPDATE_CONTACT and SEND_TXT_MSG when armed.
+    fn admin_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Roles allowed CMD_REBOOT when armed.
+    fn reboot_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Roles allowed CMD_MESHKEEP when armed.
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
         &[]
     }
     /// Every packet the test sends, in order.
@@ -1040,10 +1184,20 @@ pub async fn run<S: Scenario, K: Connector, C: HostClock>(
         return Ok(Outcome::DryRun);
     }
     fs::create_dir_all(dir)?;
-    let mut nodes = Nodes::with_cli(
+    let mut connector = connector;
+    if let Some(fc) = clock.fake_clock() {
+        connector.set_fake_clock(fc);
+    }
+    let mut nodes = Nodes::with_cli_probe(
         bench,
         scenario.channel_roles(),
         scenario.cli_roles(),
+        scenario.probe_roles(),
+        RolePerms {
+            admin: scenario.admin_roles(),
+            reboot: scenario.reboot_roles(),
+            meshkeep: scenario.meshkeep_roles(),
+        },
         connector,
         clock.clone(),
     );
@@ -1187,8 +1341,7 @@ pub fn write_evidence<K: Connector, C: HostClock>(
 // ---------------------------------------------------------------------------
 // Command line
 
-pub const USAGE: &str =
-    "mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>]";
+pub const USAGE: &str = "mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>] [--under-test depot|companion]";
 
 /// Tests `mkhost bench` knows.
 pub const TESTS: &[&str] = &[
@@ -1198,6 +1351,8 @@ pub const TESTS: &[&str] = &[
     b4::NAME,
     b5::NAME,
     b7::NAME,
+    c1::NAME,
+    c2::NAME,
     compat::NAME,
 ];
 
@@ -1295,14 +1450,63 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
             )
             .await?
         }
-        compat::NAME => {
+        c1::NAME => {
             let invite = meshkeep_core::invite::Invite::from_text(
                 fs::read_to_string(one_flag(args, "--invite-file").map_err(flag)?)?.trim(),
             )
             .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
             run(
-                &mut compat::Compat::new(clock.unix(), invite.secret)
-                    .with_depots(invite.depots.iter().map(|d| d.0).collect()),
+                &mut c1::C1::new(clock.unix(), invite),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        c2::NAME => {
+            let invite = meshkeep_core::invite::Invite::from_text(
+                fs::read_to_string(one_flag(args, "--invite-file").map_err(flag)?)?.trim(),
+            )
+            .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
+            run(
+                &mut c2::C2::new(clock.unix(), invite),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        compat::NAME => {
+            let invite = meshkeep_core::invite::Invite::from_text(
+                fs::read_to_string(one_flag(args, "--invite-file").map_err(flag)?)?.trim(),
+            )
+            .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
+            let under_test_companion = match flag_values(args, "--under-test").as_slice() {
+                [] => false,
+                [v] if v == "depot" => false,
+                [v] if v == "companion" => true,
+                [_] => {
+                    return Err(BenchError::Usage(
+                        "--under-test wants depot or companion".into(),
+                    ));
+                }
+                _ => return Err(BenchError::Usage("--under-test given twice".into())),
+            };
+            let text = invite.to_text();
+            let mut compat = compat::Compat::new(clock.unix(), invite.secret)
+                .with_depots(invite.depots.iter().map(|d| d.0).collect())
+                .with_invite_text(text);
+            if under_test_companion {
+                compat = compat.with_under_test_companion();
+            }
+            run(
+                &mut compat,
                 &bench,
                 RealConnector,
                 clock,

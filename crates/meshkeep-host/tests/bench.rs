@@ -154,11 +154,13 @@ fn guard_refuses_without_transmit() {
 
 #[test]
 fn only_the_commands_the_harness_uses_pass() {
+    use meshkeep_host::bench::Scope;
     let reads = [
         cmd::APP_START,
         cmd::DEVICE_QUERY,
         cmd::SYNC_NEXT_MESSAGE,
         cmd::GET_CHANNEL,
+        meshkeep_host::bench::CMD_GET_CONTACTS,
     ];
     let sends = [
         cmd::SEND_RAW_PACKET,
@@ -166,20 +168,43 @@ fn only_the_commands_the_harness_uses_pass() {
         cmd::SEND_CHANNEL_TXT_MSG,
         cmd::SEND_TRACE_PATH,
     ];
+    let admin = [
+        meshkeep_host::bench::CMD_SEND_TXT_MSG,
+        meshkeep_host::bench::CMD_ADD_UPDATE_CONTACT,
+        meshkeep_host::bench::CMD_SET_ADVERT_NAME,
+    ];
+    let reboot = [meshkeep_host::bench::CMD_REBOOT];
+    let meshkeep = [meshkeep_core::proto::CMD_MESHKEEP];
     for code in 0..=255u8 {
         let read = reads.contains(&code);
-        assert_eq!(command_allowed(code, false, false), read, "{code}");
-        assert_eq!(command_allowed(code, false, true), read, "{code}");
-        assert_eq!(
-            command_allowed(code, true, false),
-            read || sends.contains(&code),
-            "{code}"
-        );
-        assert_eq!(
-            command_allowed(code, true, true),
-            read || sends.contains(&code) || code == cmd::SET_CHANNEL,
-            "{code}"
-        );
+        for armed in [false, true] {
+            for may_set_channel in [false, true] {
+                for may_admin in [false, true] {
+                    for may_reboot in [false, true] {
+                        for may_meshkeep in [false, true] {
+                            let scope = Scope {
+                                may_set_channel,
+                                may_admin,
+                                may_reboot,
+                                may_meshkeep,
+                            };
+                            let allowed = read
+                                || (armed
+                                    && (sends.contains(&code)
+                                        || (may_admin && admin.contains(&code))
+                                        || (may_reboot && reboot.contains(&code))
+                                        || (may_meshkeep && meshkeep.contains(&code))
+                                        || (may_set_channel && code == cmd::SET_CHANNEL)));
+                            assert_eq!(
+                                command_allowed(code, armed, scope),
+                                allowed,
+                                "{code} {scope:?} armed {armed}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -544,4 +569,108 @@ async fn a_depot_node_is_named_and_nothing_is_sent() {
             .all(|f| f[0] != cmd::SEND_RAW_PACKET && f[0] != cmd::SET_CHANNEL)
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_connector_blocks_every_disallowed_code_to_a_meshkeep_companion() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use meshkeep_companion::Transport;
+    use meshkeep_host::bench::{
+        CMD_ADD_UPDATE_CONTACT, CMD_REBOOT, CMD_SEND_TXT_MSG, CMD_SET_ADVERT_NAME, Log, NodeSpec,
+        Recorder,
+    };
+
+    async fn phase(armed: bool, may_set_channel: bool) -> (Vec<u8>, Vec<u8>) {
+        let air = FakeAir::new();
+        air.add_mkcompanion("heltec", FakeSettings::bench(), 0x41);
+        let clock = FakeClock::new();
+        let spec = NodeSpec {
+            name: "heltec".into(),
+            port: "/dev/fake-heltec".into(),
+            role: "mkcompanion".into(),
+        };
+        let mut connector = air.clone();
+        let link = Connector::open(&mut connector, &spec).await.unwrap();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut rec = Recorder::new(
+            link,
+            0,
+            log,
+            Arc::new(AtomicBool::new(armed)),
+            meshkeep_host::bench::Scope {
+                may_set_channel,
+                may_admin: true,
+                may_reboot: true,
+                may_meshkeep: true,
+            },
+            clock,
+        );
+        let mut allowed = Vec::new();
+        for code in 0..=255u8 {
+            let ok = rec.send(&[code]).await.is_ok();
+            if ok {
+                allowed.push(code);
+            }
+        }
+        let sent: Vec<u8> = air.sent("heltec").iter().map(|f| f[0]).collect();
+        (allowed, sent)
+    }
+
+    let reads = [
+        cmd::APP_START,
+        cmd::DEVICE_QUERY,
+        cmd::SYNC_NEXT_MESSAGE,
+        cmd::GET_CHANNEL,
+        meshkeep_host::bench::CMD_GET_CONTACTS,
+    ];
+    let (allowed, sent) = phase(false, true).await;
+    let mut want: Vec<u8> = reads.to_vec();
+    want.sort_unstable();
+    assert_eq!(allowed, want);
+    assert_eq!(sent, want);
+
+    let mut want: Vec<u8> = vec![
+        cmd::APP_START,
+        cmd::DEVICE_QUERY,
+        cmd::SYNC_NEXT_MESSAGE,
+        cmd::GET_CHANNEL,
+        meshkeep_host::bench::CMD_GET_CONTACTS,
+        cmd::SET_CHANNEL,
+        cmd::SEND_RAW_PACKET,
+        cmd::SEND_SELF_ADVERT,
+        cmd::SEND_CHANNEL_TXT_MSG,
+        cmd::SEND_TRACE_PATH,
+        CMD_SEND_TXT_MSG,
+        CMD_ADD_UPDATE_CONTACT,
+        CMD_SET_ADVERT_NAME,
+        CMD_REBOOT,
+        meshkeep_core::proto::CMD_MESHKEEP,
+    ];
+    want.sort_unstable();
+    let (allowed, sent) = phase(true, true).await;
+    assert_eq!(allowed, want);
+    assert_eq!(sent, want);
+
+    let mut want: Vec<u8> = vec![
+        cmd::APP_START,
+        cmd::DEVICE_QUERY,
+        cmd::SYNC_NEXT_MESSAGE,
+        cmd::GET_CHANNEL,
+        meshkeep_host::bench::CMD_GET_CONTACTS,
+        cmd::SEND_RAW_PACKET,
+        cmd::SEND_SELF_ADVERT,
+        cmd::SEND_CHANNEL_TXT_MSG,
+        cmd::SEND_TRACE_PATH,
+        CMD_SEND_TXT_MSG,
+        CMD_ADD_UPDATE_CONTACT,
+        CMD_SET_ADVERT_NAME,
+        CMD_REBOOT,
+        meshkeep_core::proto::CMD_MESHKEEP,
+    ];
+    want.sort_unstable();
+    let (allowed, sent) = phase(true, false).await;
+    assert_eq!(allowed, want);
+    assert_eq!(sent, want);
 }

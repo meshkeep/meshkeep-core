@@ -9,18 +9,950 @@
 //! Channel data is opened with Meshkeep's own [`meshkeep_core::channel::open`], which also
 //! checks the admission trailer, so it only stands in for a stock radio for Meshkeep packets.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
-use meshkeep_companion::Transport;
 use meshkeep_companion::codes::{cmd, push, resp};
-use meshkeep_core::{ChannelSecret, MemberKeys, PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, channel};
+use meshkeep_companion::{Clock, FakeClock, Transport};
+use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_2};
+use meshkeep_core::depot::store::MemStore;
+use meshkeep_core::depot::{Depot, DepotOutput, DepotPersist};
+use meshkeep_core::link::{self, LinkKind};
+use meshkeep_core::member::{
+    Member, MemberConfig, MemberEvent, MemberLimits, MemberOutput, MemberTerms, RecordKey,
+};
+use meshkeep_core::outbox::OutboxState;
+use meshkeep_core::proto::journal::JournalStore;
+use meshkeep_core::proto::{
+    Backend, Config as ProtoConfig, DepotInfo, HelloInfo, JournalHandle, Rx, Server, StatusInfo,
+};
+use meshkeep_core::{
+    ChannelSecret, DepotChannelKeys, DepotId, Invite, MemberKeys, MessageId, Now, PT_GRP_DATA,
+    PT_RAW_CUSTOM, RawPacket, channel, channel_hash, region_key,
+};
+use rand_core::{CryptoRng, RngCore};
 
 use super::cli::CliLink;
 use super::{BENCH, Connector, NodeSpec};
+
+/// A fixed-seed generator for fake radios and depot machines. Not cryptographic.
+#[derive(Clone, Debug)]
+pub struct TestRng(pub u64);
+
+impl RngCore for TestRng {
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for chunk in dest.chunks_mut(8) {
+            let v = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for TestRng {}
+
+/// Faults a fake companion can be told to show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FakeFaults {
+    /// Drop every Meshkeep announcement before it reaches any radio.
+    pub drop_announcements: bool,
+    /// Queue two messages for each accepted Send.
+    pub duplicate_messages: bool,
+    /// Push a Meshkeep code frame during a stock contact sync.
+    pub leak_meshkeep: bool,
+}
+
+/// The two journal files and the keyed record map shared across a fake reboot.
+#[derive(Default)]
+pub struct MkStorage {
+    pub files: [Vec<u8>; 2],
+    pub records: BTreeMap<[u8; 17], Vec<u8>>,
+}
+
+struct SharedJournalStore(Arc<Mutex<MkStorage>>);
+
+impl JournalStore for SharedJournalStore {
+    fn len(&mut self, file: u8) -> Result<u32, ()> {
+        let s = self.0.lock().unwrap();
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        Ok(s.files[f].len() as u32)
+    }
+    fn read(&mut self, file: u8, off: u32, buf: &mut [u8]) -> Result<(), ()> {
+        let s = self.0.lock().unwrap();
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        let start = off as usize;
+        let end = start.checked_add(buf.len()).ok_or(())?;
+        let src = s.files[f].get(start..end).ok_or(())?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+    fn append(&mut self, file: u8, bytes: &[u8]) -> Result<(), ()> {
+        let mut s = self.0.lock().unwrap();
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        s.files[f].extend_from_slice(bytes);
+        Ok(())
+    }
+    fn reset(&mut self, file: u8) -> Result<(), ()> {
+        let mut s = self.0.lock().unwrap();
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        s.files[f].clear();
+        Ok(())
+    }
+}
+
+/// A fake companion's persistent state and runtime machines.
+pub struct MkRadio {
+    pub pubkey: [u8; 32],
+    storage: Arc<Mutex<MkStorage>>,
+    server_rng: TestRng,
+    member_rng: TestRng,
+    rt: Option<MkRuntime>,
+    booted: bool,
+    rtc_unix: Option<u32>,
+}
+
+struct MkRuntime {
+    server: Server,
+    journal: JournalHandle,
+    member: Option<Member>,
+    hash: Option<u8>,
+    invite: Option<Invite>,
+    refs: Vec<RefEntry>,
+    pending_refs: VecDeque<[u8; 12]>,
+}
+
+#[derive(Clone, Debug)]
+struct RefEntry {
+    reference: [u8; 12],
+    id: MessageId,
+    text: String,
+    sender_ts: u32,
+    state: Option<OutboxState>,
+}
+
+/// The core `api` reference list record (class 9).
+fn encode_refs(refs: &[RefEntry]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(2 + refs.len() * 30);
+    v.push(1);
+    v.push(refs.len().min(32) as u8);
+    for r in refs.iter().take(32) {
+        v.extend_from_slice(&r.reference);
+        v.extend_from_slice(&id_bytes(&r.id));
+    }
+    v
+}
+
+fn id_bytes(id: &MessageId) -> [u8; 18] {
+    let mut b = [0u8; 18];
+    b[0..4].copy_from_slice(&id.sender_prefix);
+    b[4..6].copy_from_slice(&id.sender_epoch.to_le_bytes());
+    b[6..10].copy_from_slice(&id.sequence.to_le_bytes());
+    b[10..18].copy_from_slice(&id.digest);
+    b
+}
+
+fn message_id_from_bytes(b: &[u8]) -> Option<MessageId> {
+    if b.len() < 18 {
+        return None;
+    }
+    Some(MessageId {
+        sender_prefix: [b[0], b[1], b[2], b[3]],
+        sender_epoch: u16::from_le_bytes([b[4], b[5]]),
+        sequence: u32::from_le_bytes([b[6], b[7], b[8], b[9]]),
+        digest: [b[10], b[11], b[12], b[13], b[14], b[15], b[16], b[17]],
+    })
+}
+
+fn decode_refs(v: &[u8]) -> Vec<RefEntry> {
+    let mut out = Vec::new();
+    if v.len() < 2 || v[0] != 1 {
+        return out;
+    }
+    let n = usize::from(v[1]).min(32);
+    let mut at = 2;
+    for _ in 0..n {
+        if at + 30 > v.len() {
+            break;
+        }
+        let mut reference = [0u8; 12];
+        reference.copy_from_slice(&v[at..at + 12]);
+        let Some(id) = message_id_from_bytes(&v[at + 12..at + 30]) else {
+            break;
+        };
+        out.push(RefEntry {
+            reference,
+            id,
+            text: String::new(),
+            sender_ts: 0,
+            state: None,
+        });
+        at += 30;
+    }
+    out
+}
+
+fn member_key_bytes(key: &RecordKey, hash: u8) -> [u8; 17] {
+    let mut k = [0u8; 17];
+    k[0] = key.class;
+    k[1..].copy_from_slice(&key.id);
+    if matches!(key.class, 1..=3) {
+        k[16] = hash;
+    }
+    k
+}
+
+fn record_key_from_bytes(b: &[u8; 17]) -> RecordKey {
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&b[1..]);
+    RecordKey { class: b[0], id }
+}
+
+fn invite_record_key(hash: u8) -> [u8; 17] {
+    let mut k = [0u8; 17];
+    k[0] = 8;
+    k[16] = hash;
+    k
+}
+
+fn refs_record_key(hash: u8) -> [u8; 17] {
+    let mut k = [0u8; 17];
+    k[0] = 9;
+    k[16] = hash;
+    k
+}
+
+fn invite_terms(invite: &Invite) -> MemberTerms {
+    let region = if invite.region.is_empty() {
+        None
+    } else {
+        region_key(&invite.region).ok()
+    };
+    MemberTerms {
+        depots: invite.depots.to_vec(),
+        valid_from: invite.valid_from,
+        valid_until: invite.valid_until,
+        region,
+    }
+}
+
+fn core_error_code(e: &meshkeep_core::Error) -> i32 {
+    match e {
+        meshkeep_core::Error::UnknownVersion => -6,
+        meshkeep_core::Error::TooLong | meshkeep_core::Error::BadLength => -3,
+        meshkeep_core::Error::UnknownKind => -5,
+        _ => -5,
+    }
+}
+
+/// The backend borrows the runtime's fields separately from `Server`.
+struct MkBackend<'a> {
+    member: &'a mut Option<Member>,
+    hash: &'a mut Option<u8>,
+    invite: &'a mut Option<Invite>,
+    refs: &'a mut Vec<RefEntry>,
+    pending_refs: &'a mut VecDeque<[u8; 12]>,
+    journal: JournalHandle,
+    storage: Arc<Mutex<MkStorage>>,
+    rng: &'a mut TestRng,
+    pubkey: [u8; 32],
+    faults: FakeFaults,
+}
+
+fn append_event(journal: &JournalHandle, ev: &ApiEvent) {
+    let _ = journal.append(&ev.encode());
+}
+
+fn set_ref_state(refs: &mut [RefEntry], id: &MessageId, state: OutboxState) {
+    for r in refs.iter_mut() {
+        if r.id == *id {
+            r.state = Some(state);
+        }
+    }
+}
+
+impl Backend for MkBackend<'_> {
+    fn hello(&self) -> HelloInfo {
+        HelloInfo {
+            abi_version: 9,
+            capabilities: 3,
+            command_version: FORMAT_2,
+            event_version: FORMAT_2,
+            roles: 1,
+            faults: 0,
+            clock: 0,
+            journal_id: 0,
+            first_sequence: 0,
+            next_sequence: 0,
+        }
+    }
+
+    fn status(&self) -> StatusInfo {
+        let m = self.member.as_ref().map(|m| m.status()).unwrap_or_default();
+        StatusInfo {
+            outbox_messages: m.outbox_messages,
+            faults: u8::from(m.storage_fault),
+            ..StatusInfo::default()
+        }
+    }
+
+    fn depot_info(&self) -> DepotInfo {
+        DepotInfo::default()
+    }
+
+    fn configure(&mut self, _now: Now, _kind: u8, _bytes: &[u8]) -> Result<(), i32> {
+        Err(-5)
+    }
+
+    fn configure_member(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        match kind {
+            2 => {
+                let text = core::str::from_utf8(bytes).map_err(|_| -5)?;
+                let invite = Invite::from_text(text).map_err(|e| core_error_code(&e))?;
+                let hash = channel_hash(&invite.secret);
+                if let Some(existing) = self.invite.as_ref() {
+                    if channel_hash(&existing.secret) != hash {
+                        return Err(-8);
+                    }
+                    if existing.secret.0 != invite.secret.0 {
+                        return Err(-8);
+                    }
+                }
+                let mut cfg = MemberConfig::new(
+                    MemberKeys::derive(&invite.secret),
+                    [
+                        self.pubkey[0],
+                        self.pubkey[1],
+                        self.pubkey[2],
+                        self.pubkey[3],
+                    ],
+                    invite_terms(&invite),
+                );
+                cfg.limits = MemberLimits::radio();
+                let mut m = Member::new(cfg);
+                {
+                    let recs = self.storage.lock().unwrap().records.clone();
+                    for (k, v) in recs {
+                        if matches!(k[0], 1..=3) && k[16] == hash {
+                            let mut clean = k;
+                            clean[16] = 0;
+                            let rk = record_key_from_bytes(&clean);
+                            let _ = m.restore(&rk, &v);
+                        }
+                    }
+                }
+                m.start(now, &mut *self.rng)
+                    .map_err(|e| core_error_code(&e))?;
+                m.companion_connected(now, &mut *self.rng);
+                {
+                    let mut st = self.storage.lock().unwrap();
+                    st.records.insert(invite_record_key(hash), {
+                        let mut v = vec![1u8];
+                        v.extend_from_slice(invite.to_text().as_bytes());
+                        v
+                    });
+                    if let Some(v) = st.records.get(&refs_record_key(hash)).cloned() {
+                        let mut loaded = decode_refs(&v);
+                        for r in loaded.iter_mut() {
+                            if let Some(msg) = m.outbox_messages().find(|msg| msg.id == r.id) {
+                                r.text = msg.text.to_string();
+                                r.sender_ts = msg.sender_ts;
+                                r.state = Some(msg.state);
+                            }
+                        }
+                        if self.refs.is_empty() {
+                            *self.refs = loaded;
+                        }
+                    }
+                }
+                let ch = ApiEvent::Channel {
+                    channel: Some(hash),
+                    invite_version: invite.version,
+                    valid_from: invite.valid_from,
+                    valid_until: invite.valid_until,
+                    depots: invite.depots.to_vec(),
+                    name: String::from(invite.event_name.as_str()),
+                };
+                append_event(&self.journal, &ch);
+                *self.member = Some(m);
+                *self.hash = Some(hash);
+                *self.invite = Some(invite);
+                Ok(())
+            }
+            3 => {
+                let Some(&hash) = bytes.first() else {
+                    return Err(-5);
+                };
+                if self.hash != &Some(hash) {
+                    return Ok(());
+                }
+                {
+                    let mut st = self.storage.lock().unwrap();
+                    st.records
+                        .retain(|k, _| !(matches!(k[0], 1..=3 | 8 | 9) && k[16] == hash));
+                }
+                *self.member = None;
+                *self.hash = None;
+                *self.invite = None;
+                self.refs.clear();
+                append_event(
+                    &self.journal,
+                    &ApiEvent::ChannelRemoved {
+                        channel: Some(hash),
+                    },
+                );
+                Ok(())
+            }
+            _ => Err(-5),
+        }
+    }
+
+    fn command(&mut self, now: Now, cmd_bytes: &[u8]) -> Result<(), i32> {
+        let cmd = ApiCommand::decode(cmd_bytes).map_err(|e| core_error_code(&e))?;
+        match cmd {
+            ApiCommand::Transmitted { handle } => {
+                if let Some(m) = self.member.as_mut() {
+                    m.transmitted(now, handle, &mut *self.rng);
+                }
+                Ok(())
+            }
+            ApiCommand::Send {
+                channel,
+                reference,
+                text,
+            } => {
+                let Some(hash) = *self.hash else {
+                    return Err(-5);
+                };
+                if let Some(ch) = channel
+                    && ch != hash
+                {
+                    return Err(-5);
+                }
+                let Some(m) = self.member.as_mut() else {
+                    return Err(-5);
+                };
+                let existing = if reference != [0; 12] {
+                    self.refs.iter().find(|r| r.reference == reference).cloned()
+                } else {
+                    None
+                };
+                if let Some(entry) = existing
+                    && !self.faults.duplicate_messages
+                {
+                    if let Some(msg) = m.outbox_messages().find(|msg| msg.id == entry.id) {
+                        let ev = ApiEvent::Queued {
+                            channel: Some(hash),
+                            id: entry.id,
+                            reference: entry.reference,
+                            sender_ts: msg.sender_ts,
+                            text: String::from(msg.text),
+                        };
+                        append_event(&self.journal, &ev);
+                    } else {
+                        let state = entry.state.unwrap_or(OutboxState::Discarded);
+                        let ev = ApiEvent::State {
+                            channel: Some(hash),
+                            id: entry.id,
+                            state,
+                        };
+                        append_event(&self.journal, &ev);
+                    }
+                    return Ok(());
+                }
+                self.pending_refs.push_back(reference);
+                match m.send(now, text, &mut *self.rng) {
+                    Ok(Some(id)) => {
+                        let (sender_ts, text_now) = m
+                            .outbox_messages()
+                            .find(|msg| msg.id == id)
+                            .map(|msg| (msg.sender_ts, msg.text.to_string()))
+                            .unwrap_or((0, text.to_string()));
+                        if reference != [0; 12] {
+                            if self.refs.len() >= 32 {
+                                self.refs.remove(0);
+                            }
+                            self.refs.push(RefEntry {
+                                reference,
+                                id,
+                                text: text_now,
+                                sender_ts,
+                                state: Some(OutboxState::Queued),
+                            });
+                            let v = encode_refs(self.refs);
+                            self.storage
+                                .lock()
+                                .unwrap()
+                                .records
+                                .insert(refs_record_key(hash), v);
+                        }
+                        if self.faults.duplicate_messages {
+                            self.pending_refs.push_back(reference);
+                            let _ = m.send(now, text, &mut *self.rng);
+                        }
+                        Ok(())
+                    }
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(core_error_code(&e)),
+                }
+            }
+            ApiCommand::Discard { channel, id } => {
+                let Some(hash) = *self.hash else {
+                    return Err(-5);
+                };
+                if let Some(ch) = channel
+                    && ch != hash
+                {
+                    return Err(-5);
+                }
+                if let Some(m) = self.member.as_mut() {
+                    m.discard(now, id, &mut *self.rng)
+                        .map_err(|e| core_error_code(&e))?;
+                }
+                Ok(())
+            }
+            ApiCommand::TryAgain { channel, id } => {
+                let Some(hash) = *self.hash else {
+                    return Err(-5);
+                };
+                if let Some(ch) = channel
+                    && ch != hash
+                {
+                    return Err(-5);
+                }
+                if let Some(m) = self.member.as_mut() {
+                    m.retry(now, id, &mut *self.rng)
+                        .map_err(|e| core_error_code(&e))?;
+                }
+                Ok(())
+            }
+            ApiCommand::FetchHistory { channel, depot } => {
+                let Some(hash) = *self.hash else {
+                    return Err(-5);
+                };
+                if let Some(ch) = channel
+                    && ch != hash
+                {
+                    return Err(-5);
+                }
+                if let Some(m) = self.member.as_mut() {
+                    m.fetch_older(now, depot, &mut *self.rng)
+                        .map_err(|e| core_error_code(&e))?;
+                }
+                Ok(())
+            }
+            ApiCommand::ReportState { all, channel } => {
+                let Some(hash) = *self.hash else {
+                    return Err(-5);
+                };
+                if let Some(ch) = channel
+                    && !all
+                    && ch != hash
+                {
+                    return Err(-5);
+                }
+                let Some(m) = self.member.as_ref() else {
+                    return Err(-5);
+                };
+                let Some(invite) = self.invite.as_ref() else {
+                    return Err(-5);
+                };
+                append_event(
+                    &self.journal,
+                    &ApiEvent::Channel {
+                        channel: Some(hash),
+                        invite_version: invite.version,
+                        valid_from: invite.valid_from,
+                        valid_until: invite.valid_until,
+                        depots: invite.depots.to_vec(),
+                        name: String::from(invite.event_name.as_str()),
+                    },
+                );
+                for msg in m.outbox_messages() {
+                    let reference = self
+                        .refs
+                        .iter()
+                        .find(|r| r.id == msg.id)
+                        .map_or([0; 12], |r| r.reference);
+                    append_event(
+                        &self.journal,
+                        &ApiEvent::Queued {
+                            channel: Some(hash),
+                            id: msg.id,
+                            reference,
+                            sender_ts: msg.sender_ts,
+                            text: String::from(msg.text),
+                        },
+                    );
+                    append_event(
+                        &self.journal,
+                        &ApiEvent::State {
+                            channel: Some(hash),
+                            id: msg.id,
+                            state: msg.state,
+                        },
+                    );
+                }
+                let refs = self.refs.iter().map(|r| (r.reference, r.id)).collect();
+                append_event(
+                    &self.journal,
+                    &ApiEvent::References {
+                        channel: Some(hash),
+                        references: refs,
+                    },
+                );
+                append_event(
+                    &self.journal,
+                    &ApiEvent::ReportDone {
+                        all,
+                        channel: Some(hash),
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn depot_channel(&self, _index: u8) -> Option<meshkeep_core::proto::ChannelRead> {
+        None
+    }
+
+    fn depot_announcements(&self, _index: u8, _out: &mut Vec<u8>) {}
+}
+
+impl MkRadio {
+    fn new(pubkey: [u8; 32], seed: u64) -> Self {
+        Self {
+            pubkey,
+            storage: Arc::new(Mutex::new(MkStorage::default())),
+            server_rng: TestRng(seed ^ 0x9e37_79b9_7f4a_7c15),
+            member_rng: TestRng(seed ^ 0xd1b5_4a32_d192_ed03),
+            rt: None,
+            booted: false,
+            rtc_unix: None,
+        }
+    }
+
+    fn now(&self, now_ms: u64) -> Now {
+        let unix = self
+            .rt
+            .as_ref()
+            .and_then(|rt| rt.server.unix(Now::new(now_ms, None)))
+            .or(self.rtc_unix);
+        Now::new(now_ms, unix)
+    }
+
+    fn boot(&mut self, now_ms: u64, faults: FakeFaults) {
+        self.rt = None;
+        let mut jrng = TestRng(self.server_rng.0 ^ 0x517c_c1b7_2722_0a95);
+        let journal = JournalHandle::open(
+            Box::new(SharedJournalStore(self.storage.clone())),
+            64 * 1024,
+            &mut jrng,
+        )
+        .expect("fake journal opens");
+        let mut server = Server::new(ProtoConfig {
+            depot: false,
+            espnow: false,
+            member: true,
+        });
+        server.set_journal(journal.clone());
+        let now = Now::new(now_ms, self.rtc_unix);
+        server.start(now);
+        let invite_records: Vec<(u8, Invite)> = {
+            let st = self.storage.lock().unwrap();
+            st.records
+                .iter()
+                .filter_map(|(k, v)| {
+                    if k[0] == 8 && k[1..16].iter().all(|&b| b == 0) {
+                        let (&version, body) = v.split_first()?;
+                        if version != 1 {
+                            return None;
+                        }
+                        let text = core::str::from_utf8(body).ok()?;
+                        let inv = Invite::from_text(text).ok()?;
+                        Some((k[16], inv))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut rt = MkRuntime {
+            server,
+            journal,
+            member: None,
+            hash: None,
+            invite: None,
+            refs: Vec::new(),
+            pending_refs: VecDeque::new(),
+        };
+        if let Some((hash, invite)) = invite_records.into_iter().next() {
+            let mut cfg = MemberConfig::new(
+                MemberKeys::derive(&invite.secret),
+                [
+                    self.pubkey[0],
+                    self.pubkey[1],
+                    self.pubkey[2],
+                    self.pubkey[3],
+                ],
+                invite_terms(&invite),
+            );
+            cfg.limits = MemberLimits::radio();
+            let mut m = Member::new(cfg);
+            {
+                let recs = self.storage.lock().unwrap().records.clone();
+                for (k, v) in recs {
+                    if matches!(k[0], 1..=3) && k[16] == hash {
+                        let mut clean = k;
+                        clean[16] = 0;
+                        let rk = record_key_from_bytes(&clean);
+                        let _ = m.restore(&rk, &v);
+                    }
+                }
+            }
+            let now = Now::new(now_ms, self.rtc_unix);
+            if m.start(now, &mut self.member_rng).is_ok() {
+                m.companion_connected(now, &mut self.member_rng);
+                rt.member = Some(m);
+                rt.hash = Some(hash);
+                rt.invite = Some(invite);
+                let refs_v = self
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .records
+                    .get(&refs_record_key(hash))
+                    .cloned();
+                if let Some(v) = refs_v {
+                    let mut loaded = decode_refs(&v);
+                    if let Some(m) = rt.member.as_ref() {
+                        for r in loaded.iter_mut() {
+                            if let Some(msg) = m.outbox_messages().find(|msg| msg.id == r.id) {
+                                r.text = msg.text.to_string();
+                                r.sender_ts = msg.sender_ts;
+                                r.state = Some(msg.state);
+                            }
+                        }
+                    }
+                    rt.refs = loaded;
+                }
+            }
+        }
+        self.rt = Some(rt);
+        self.booted = true;
+        let _ = faults;
+    }
+
+    fn server_rx(&mut self, now_ms: u64, frame: &[u8], faults: FakeFaults) -> Rx {
+        let now = self.now(now_ms);
+        let Some(rt) = self.rt.as_mut() else {
+            return Rx::Stock;
+        };
+        let MkRuntime {
+            server,
+            journal,
+            member,
+            hash,
+            invite,
+            refs,
+            pending_refs,
+        } = rt;
+        let mut backend = MkBackend {
+            member,
+            hash,
+            invite,
+            refs,
+            pending_refs,
+            journal: journal.clone(),
+            storage: self.storage.clone(),
+            rng: &mut self.member_rng,
+            pubkey: self.pubkey,
+            faults,
+        };
+        server.rx(
+            now,
+            meshkeep_core::proto::Transport::Serial,
+            1,
+            frame,
+            &mut backend,
+            &mut self.server_rng,
+        )
+    }
+
+    fn pump(&mut self, now_ms: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut air = Vec::new();
+        let mut app = Vec::new();
+        loop {
+            let mut changed = false;
+            let now = self.now(now_ms);
+            let Some(rt) = self.rt.as_mut() else {
+                break;
+            };
+            if let Some(m) = rt.member.as_mut() {
+                while let Some(out) = m.poll_output() {
+                    changed = true;
+                    match out {
+                        MemberOutput::Persist { key, value } => {
+                            let hash = rt.hash.unwrap_or(0);
+                            let kb = member_key_bytes(&key, hash);
+                            {
+                                let mut st = self.storage.lock().unwrap();
+                                if value.is_empty() {
+                                    st.records.remove(&kb);
+                                } else {
+                                    st.records.insert(kb, value);
+                                }
+                            }
+                            m.persist_done(now, true);
+                        }
+                        MemberOutput::Event(e) => {
+                            let hash = rt.hash.unwrap_or(0);
+                            let reference = match &e {
+                                MemberEvent::Queued { message, .. } => {
+                                    let popped = rt.pending_refs.pop_front();
+                                    rt.refs
+                                        .iter()
+                                        .find(|r| r.id == *message)
+                                        .map(|r| r.reference)
+                                        .or(popped)
+                                        .unwrap_or([0; 12])
+                                }
+                                MemberEvent::Refused { .. } => {
+                                    rt.pending_refs.pop_front().unwrap_or([0; 12])
+                                }
+                                _ => [0; 12],
+                            };
+                            if let MemberEvent::State { message, state } = &e {
+                                let msg = *message;
+                                let st = *state;
+                                set_ref_state(&mut rt.refs, &msg, st);
+                            }
+                            let mut ev = ApiEvent::from(&e);
+                            match &mut ev {
+                                ApiEvent::Queued {
+                                    channel,
+                                    reference: r,
+                                    ..
+                                }
+                                | ApiEvent::Refused {
+                                    channel,
+                                    reference: r,
+                                    ..
+                                } => {
+                                    *channel = Some(hash);
+                                    *r = reference;
+                                }
+                                ApiEvent::State { channel, .. }
+                                | ApiEvent::DepotNotStoring { channel, .. }
+                                | ApiEvent::DepotStoring { channel, .. }
+                                | ApiEvent::Heard { channel, .. }
+                                | ApiEvent::Message { channel, .. }
+                                | ApiEvent::Gap { channel, .. }
+                                | ApiEvent::InviteUpdate { channel, .. }
+                                | ApiEvent::CheckedAt { channel, .. }
+                                | ApiEvent::DepotState { channel, .. }
+                                | ApiEvent::EarlierOnDepot { channel, .. }
+                                | ApiEvent::Channel { channel, .. }
+                                | ApiEvent::ChannelRemoved { channel }
+                                | ApiEvent::References { channel, .. }
+                                | ApiEvent::ReportDone { channel, .. } => *channel = Some(hash),
+                                ApiEvent::StorageFault | ApiEvent::StorageRecovered => {}
+                            }
+                            append_event(&rt.journal, &ev);
+                        }
+                    }
+                }
+                while let Some(tx) = m.poll_transmit(now) {
+                    changed = true;
+                    if let Some(handle) = tx.handle {
+                        m.transmitted(now, handle, &mut self.member_rng);
+                    }
+                    air.push(tx.raw.to_vec());
+                }
+            }
+            while let Some(reply) = rt.server.poll() {
+                changed = true;
+                app.push(reply.frame);
+            }
+            if !changed {
+                break;
+            }
+        }
+        (air, app)
+    }
+
+    fn on_raw(
+        &mut self,
+        now_ms: u64,
+        raw: &[u8],
+        snr_x4: i8,
+        rssi: i8,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let now = self.now(now_ms);
+        if let Some(rt) = self.rt.as_mut()
+            && let Some(m) = rt.member.as_mut()
+        {
+            let meta = meshkeep_core::RxMeta { snr_x4, rssi };
+            m.on_rx_with(now, raw, Some(meta), &mut self.member_rng);
+        }
+        self.pump(now_ms)
+    }
+
+    fn tick(&mut self, now_ms: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let now = self.now(now_ms);
+        if let Some(rt) = self.rt.as_mut() {
+            let due = rt
+                .member
+                .as_ref()
+                .and_then(|m| m.next_deadline())
+                .is_none_or(|d| d <= now_ms);
+            if due && let Some(m) = rt.member.as_mut() {
+                m.tick(now, &mut self.member_rng);
+            }
+            rt.server.tick(now);
+        }
+        self.pump(now_ms)
+    }
+    fn reboot(&mut self, now_ms: u64, faults: FakeFaults) {
+        self.boot(now_ms, faults);
+    }
+
+    fn session_end(&mut self) {
+        if let Some(rt) = self.rt.as_mut() {
+            rt.server
+                .session_end(meshkeep_core::proto::Transport::Serial, 1);
+        }
+    }
+}
 
 /// `ERR_CODE_UNSUPPORTED_CMD`, MyMesh.cpp:135.
 const ERR_UNSUPPORTED: u8 = 1;
@@ -28,6 +960,8 @@ const ERR_UNSUPPORTED: u8 = 1;
 const ERR_NOT_FOUND: u8 = 2;
 /// SNR (quarter dB) and RSSI every fake reception reports.
 const SNR_X4: u8 = 40;
+const RESP_CONTACTS_START: u8 = 2;
+const RESP_END_OF_CONTACTS: u8 = 4;
 const RSSI: i8 = -50;
 const CHANNELS: u8 = 8;
 
@@ -54,9 +988,73 @@ impl FakeSettings {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Contact {
+    pubkey: [u8; 32],
+    out_path_len: u8,
+    name: String,
+}
+
+struct FakeDepot {
+    depot: Depot<MemStore>,
+    record: Option<DepotPersist>,
+    rng: TestRng,
+}
+
+impl FakeDepot {
+    fn new(keys: DepotChannelKeys, seed: u64) -> Self {
+        let store = MemStore::new(40, 4096).expect("fake depot store");
+        Self {
+            depot: Depot::new(keys, Vec::new(), store, None),
+            record: None,
+            rng: TestRng(seed ^ 0x6a09_e667_f3bc_c909),
+        }
+    }
+
+    fn apply(&mut self, now: u64, mut work: Vec<DepotOutput>) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let mut next = Vec::new();
+            for o in std::mem::take(&mut work) {
+                match o {
+                    DepotOutput::Persist => {
+                        self.record = self.depot.persist();
+                        next.extend(self.depot.persist_done(now, true, &mut self.rng));
+                    }
+                    DepotOutput::Transmit { raw, .. } => out.push(raw.to_vec()),
+                    DepotOutput::StateChanged(_) | DepotOutput::Omitted { .. } => {}
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            work = next;
+        }
+        out
+    }
+
+    fn on_raw(&mut self, now: u64, raw: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(pkt) = RawPacket::decode(raw) else {
+            return Vec::new();
+        };
+        let out = self.depot.on_raw(now, &pkt, &mut self.rng);
+        self.apply(now, out)
+    }
+
+    fn on_tick(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let out = self.depot.on_tick(now, &mut self.rng);
+        self.apply(now, out)
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        self.depot.next_deadline()
+    }
+}
+
 #[derive(Default)]
 struct Radio {
     name: String,
+    advert_name: String,
     settings: Option<FakeSettings>,
     connected: bool,
     /// Frames for the connected app.
@@ -65,6 +1063,7 @@ struct Radio {
     /// Offline queue (`CMD_SYNC_NEXT_MESSAGE`).
     queue: VecDeque<Vec<u8>>,
     channels: Vec<(u8, String, [u8; 16])>,
+    contacts: Vec<Contact>,
     /// Every frame the host wrote.
     sent: Vec<Vec<u8>>,
     /// Every raw packet put on air.
@@ -73,10 +1072,16 @@ struct Radio {
     opens: u32,
     /// Hears nothing on air.
     deaf: bool,
-    /// Public key: a companion's is `[0xAB; 32]`.
+    /// Public key: a companion's is `[0xAB; 32]` unless set.
     pubkey: [u8; 32],
     /// Set on a repeater build, which answers CLI lines.
     cli: Option<CliState>,
+    /// Set on our Meshkeep companion.
+    mk: Option<MkRadio>,
+    /// Settings to report after the next reboot (applied on next open).
+    settings_on_reboot: Option<FakeSettings>,
+    /// Settings to apply on the next open of this link.
+    settings_on_open: Option<FakeSettings>,
 }
 
 /// A fake repeater build (stock repeater or Meshkeep depot) on its CLI.
@@ -96,7 +1101,7 @@ struct CliState {
     /// Flips a bit in every relay it makes.
     corrupt: bool,
     /// A depot: opens Meshkeep records of this channel and announces them.
-    depot: Option<MemberKeys>,
+    depot: Option<FakeDepot>,
     /// Every CLI line the host sent.
     lines: Vec<String>,
     /// Handles every packet again, as if it kept no seen table.
@@ -122,6 +1127,11 @@ pub fn fake_advert(flood: bool, key: &[u8; 32], ts: u32, flags: u8, name: &str) 
     f
 }
 
+struct StockAct {
+    air: Vec<Vec<u8>>,
+    reboot: bool,
+}
+
 impl Radio {
     fn deliver(&mut self, frame: Vec<u8>) {
         if self.connected {
@@ -134,6 +1144,9 @@ impl Radio {
 
     fn reply(&mut self, frame: Vec<u8>) {
         self.inbox.push_back(frame);
+        if let Some(w) = self.waker.take() {
+            w.wake();
+        }
     }
 
     fn self_info(&self) -> Vec<u8> {
@@ -146,7 +1159,7 @@ impl Radio {
         f.extend_from_slice(&s.bw_hz.to_le_bytes());
         f.push(s.sf);
         f.push(s.cr);
-        f.extend_from_slice(self.name.as_bytes());
+        f.extend_from_slice(self.advert_name.as_bytes());
         f
     }
 
@@ -164,11 +1177,244 @@ impl Radio {
         f.push(0);
         f
     }
+
+    fn contact_frame(&self, code: u8, c: &Contact) -> Vec<u8> {
+        let mut f = vec![code];
+        f.extend_from_slice(&c.pubkey);
+        f.push(1);
+        f.push(0);
+        f.push(c.out_path_len);
+        f.extend_from_slice(&[0u8; 64]);
+        let mut n = c.name.as_bytes().to_vec();
+        n.resize(32, 0);
+        f.extend_from_slice(&n);
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&0i32.to_le_bytes());
+        f.extend_from_slice(&0i32.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f
+    }
 }
+
+const CMD_SEND_TXT_MSG: u8 = 2;
+const CMD_GET_CONTACTS: u8 = 4;
+const CMD_SET_ADVERT_NAME: u8 = 8;
+const CMD_ADD_UPDATE_CONTACT: u8 = 9;
+const CMD_REBOOT: u8 = 19;
+const CMD_GET_DEVICE_TIME: u8 = 5;
+const CMD_SET_DEVICE_TIME: u8 = 6;
+
+fn stock_handle(r: &mut Radio, frame: &[u8], faults: FakeFaults, now_ms: u64) -> StockAct {
+    let mut act = StockAct {
+        air: Vec::new(),
+        reboot: false,
+    };
+    if frame.is_empty() {
+        return act;
+    }
+    let code = frame[0];
+    match code {
+        cmd::DEVICE_QUERY => {
+            let f = r.device_info();
+            r.reply(f);
+        }
+        cmd::APP_START => {
+            let f = r.self_info();
+            r.reply(f);
+        }
+        cmd::SET_CHANNEL if frame.len() >= 50 => {
+            let slot = frame[1];
+            let end = frame[2..34].iter().position(|&b| b == 0).unwrap_or(32);
+            let name = String::from_utf8_lossy(&frame[2..2 + end]).into_owned();
+            let mut secret = [0u8; 16];
+            secret.copy_from_slice(&frame[34..50]);
+            r.channels.retain(|c| c.0 != slot);
+            r.channels.push((slot, name, secret));
+            r.reply(vec![resp::OK]);
+        }
+        cmd::GET_CHANNEL if frame.len() >= 2 => {
+            let slot = frame[1];
+            if slot >= CHANNELS {
+                r.reply(vec![resp::ERR, ERR_NOT_FOUND]);
+            } else {
+                let mut f = vec![resp::CHANNEL_INFO, slot];
+                let (name, secret) = r
+                    .channels
+                    .iter()
+                    .find(|c| c.0 == slot)
+                    .map_or((String::new(), [0; 16]), |c| (c.1.clone(), c.2));
+                let mut n = name.into_bytes();
+                n.resize(32, 0);
+                f.extend_from_slice(&n);
+                f.extend_from_slice(&secret);
+                r.reply(f);
+            }
+        }
+        cmd::SYNC_NEXT_MESSAGE => {
+            let f = r.queue.pop_front().unwrap_or(vec![resp::NO_MORE_MESSAGES]);
+            r.reply(f);
+        }
+        cmd::SEND_SELF_ADVERT => {
+            let ts = 1_766_000_000 + r.transmitted.len() as u32;
+            let raw = fake_advert(
+                frame.get(1) == Some(&1),
+                &r.pubkey,
+                ts,
+                0x81,
+                &r.advert_name,
+            );
+            r.reply(vec![resp::OK]);
+            act.air.push(raw);
+        }
+        cmd::SEND_CHANNEL_TXT_MSG if frame.len() >= 7 => {
+            let slot = frame[2];
+            let Some((_, _, secret)) = r.channels.iter().find(|c| c.0 == slot).cloned() else {
+                r.reply(vec![resp::ERR, ERR_NOT_FOUND]);
+                return act;
+            };
+            let name = r.advert_name.clone();
+            let keys = MemberKeys::derive(&ChannelSecret(secret));
+            // Header: flood GRP_TXT, no path. Body shape of upstream's
+            // timestamp (4), type (1) and sender-prefixed text, with a
+            // deterministic stand-in envelope keyed by the channel secret.
+            let mut inner = Vec::new();
+            inner.extend_from_slice(&frame[3..7]);
+            inner.push(0);
+            inner.extend_from_slice(name.as_bytes());
+            inner.extend_from_slice(b": ");
+            inner.extend_from_slice(&frame[7..]);
+            let key = keys.enc;
+            let mut body = vec![keys.channel_hash];
+            body.extend_from_slice(&[
+                key[0] ^ inner[0],
+                key[1] ^ inner.get(1).copied().unwrap_or(0),
+            ]);
+            for (i, b) in inner.iter().enumerate() {
+                body.push(b ^ key[i % key.len()]);
+            }
+            let mut raw = vec![0x01 | (PT_GRP_TXT << 2), 0];
+            raw.extend_from_slice(&body);
+            r.reply(vec![resp::OK]);
+            act.air.push(raw);
+        }
+        cmd::SEND_TRACE_PATH if frame.len() > 10 => {
+            let mut raw = vec![0x02 | (PT_TRACE << 2), 0];
+            raw.extend_from_slice(&frame[1..]);
+            let mut f = vec![resp::SENT, 0];
+            f.extend_from_slice(&frame[1..5]);
+            f.extend_from_slice(&1000u32.to_le_bytes());
+            r.reply(f);
+            act.air.push(raw);
+        }
+        cmd::SEND_RAW_PACKET if frame.len() >= 4 => {
+            let raw = frame[2..].to_vec();
+            r.reply(vec![resp::OK]);
+            act.air.push(raw);
+        }
+        CMD_SET_ADVERT_NAME if frame.len() >= 2 => {
+            let n = (frame.len() - 1).min(31);
+            r.advert_name = String::from_utf8_lossy(&frame[1..1 + n]).into_owned();
+            r.reply(vec![resp::OK]);
+        }
+        CMD_ADD_UPDATE_CONTACT if frame.len() >= 136 => {
+            let mut pubkey = [0u8; 32];
+            pubkey.copy_from_slice(&frame[1..33]);
+            let out_path_len = frame[35];
+            let end = frame[100..132].iter().position(|&b| b == 0).unwrap_or(32);
+            let name = String::from_utf8_lossy(&frame[100..100 + end]).into_owned();
+            r.contacts.retain(|c| c.pubkey != pubkey);
+            r.contacts.push(Contact {
+                pubkey,
+                out_path_len,
+                name,
+            });
+            r.reply(vec![resp::OK]);
+        }
+        CMD_GET_CONTACTS => {
+            let mut start = vec![RESP_CONTACTS_START, 0, 0, 0, 0];
+            start[1..5].copy_from_slice(&(r.contacts.len() as u32).to_le_bytes());
+            r.reply(start);
+            let frames: Vec<Vec<u8>> = r.contacts.iter().map(|c| r.contact_frame(3, c)).collect();
+            for f in frames {
+                r.reply(f);
+            }
+            r.reply(vec![RESP_END_OF_CONTACTS, 0, 0, 0, 0]);
+            if faults.leak_meshkeep {
+                r.reply(vec![0x50, 0x01, 0, 0]);
+            }
+        }
+        CMD_SEND_TXT_MSG if frame.len() >= 14 => {
+            if frame[1] != 0 {
+                r.reply(vec![resp::ERR, ERR_UNSUPPORTED]);
+                return act;
+            }
+            let attempt = frame[2];
+            let ts = frame[3..7].to_vec();
+            let want = &frame[7..13];
+            let Some(c) = r.contacts.iter().find(|c| c.pubkey[..6] == *want).cloned() else {
+                r.reply(vec![resp::ERR, ERR_NOT_FOUND]);
+                return act;
+            };
+            let text = &frame[13..];
+            // Direct message envelope shape: dest hash, src hash, MAC, encrypted body.
+            let mut payload = Vec::new();
+            payload.push(c.pubkey[0]);
+            payload.push(r.pubkey[0]);
+            payload.extend_from_slice(&[r.pubkey[1] ^ 0x33, r.pubkey[2] ^ 0x44]);
+            let mut plain = Vec::new();
+            plain.extend_from_slice(&ts);
+            plain.push(attempt);
+            plain.extend_from_slice(text);
+            let shared = {
+                let mut v = Vec::new();
+                for i in 0..16 {
+                    v.push(c.pubkey[i] ^ r.pubkey[i] ^ 0x5a);
+                }
+                v
+            };
+            for (i, b) in plain.iter().enumerate() {
+                payload.push(b ^ shared[i % shared.len()]);
+            }
+            // pad to a 16-byte boundary as upstream does
+            while (payload.len() - 2) % 16 != 0 {
+                payload.push(0);
+            }
+            let mut raw = vec![0x01 | (PT_TXT_MSG_CONST << 2), 0];
+            raw.extend_from_slice(&payload);
+            let mut f = vec![resp::SENT, 1];
+            f.extend_from_slice(&0u32.to_le_bytes());
+            f.extend_from_slice(&1000u32.to_le_bytes());
+            r.reply(f);
+            act.air.push(raw);
+        }
+        CMD_REBOOT if frame.len() >= 7 && &frame[1..7] == b"reboot" => {
+            act.reboot = true;
+        }
+        CMD_GET_DEVICE_TIME => {
+            let mut f = vec![resp::CURR_TIME];
+            f.extend_from_slice(&1_800_000_000u32.to_le_bytes());
+            r.reply(f);
+        }
+        CMD_SET_DEVICE_TIME if frame.len() >= 5 => {
+            r.reply(vec![resp::OK]);
+        }
+        _ => {
+            let _ = now_ms;
+            r.reply(vec![resp::ERR, ERR_UNSUPPORTED]);
+        }
+    }
+    act
+}
+
+const PT_TXT_MSG_CONST: u8 = 2;
 
 #[derive(Default)]
 struct State {
     radios: Vec<Radio>,
+    air: VecDeque<(usize, Vec<u8>)>,
+    clock: Option<FakeClock>,
+    faults: FakeFaults,
+    ticker_started: bool,
 }
 
 impl State {
@@ -176,107 +1422,100 @@ impl State {
         self.radios.iter().position(|r| r.name == name)
     }
 
-    fn handle(&mut self, i: usize, frame: &[u8]) {
-        self.radios[i].sent.push(frame.to_vec());
-        let code = frame[0];
-        let r = &mut self.radios[i];
-        if r.settings.is_none() || r.cli.is_some() {
-            // A depot: every stock frame is unsupported (meshkeep-firmware depot.cpp).
-            r.reply(vec![resp::ERR, ERR_UNSUPPORTED]);
-            return;
-        }
-        match code {
-            cmd::DEVICE_QUERY => {
-                let f = r.device_info();
-                r.reply(f);
-            }
-            cmd::APP_START => {
-                let f = r.self_info();
-                r.reply(f);
-            }
-            cmd::SET_CHANNEL if frame.len() >= 50 => {
-                let slot = frame[1];
-                let end = frame[2..34].iter().position(|&b| b == 0).unwrap_or(32);
-                let name = String::from_utf8_lossy(&frame[2..2 + end]).into_owned();
-                let mut secret = [0u8; 16];
-                secret.copy_from_slice(&frame[34..50]);
-                r.channels.retain(|c| c.0 != slot);
-                r.channels.push((slot, name, secret));
-                r.reply(vec![resp::OK]);
-            }
-            cmd::GET_CHANNEL if frame.len() >= 2 => {
-                let slot = frame[1];
-                if slot >= CHANNELS {
-                    r.reply(vec![resp::ERR, ERR_NOT_FOUND]);
-                } else {
-                    let mut f = vec![resp::CHANNEL_INFO, slot];
-                    let (name, secret) = r
-                        .channels
-                        .iter()
-                        .find(|c| c.0 == slot)
-                        .map_or((String::new(), [0; 16]), |c| (c.1.clone(), c.2));
-                    let mut n = name.into_bytes();
-                    n.resize(32, 0);
-                    f.extend_from_slice(&n);
-                    f.extend_from_slice(&secret);
-                    r.reply(f);
-                }
-            }
-            cmd::SYNC_NEXT_MESSAGE => {
-                let f = r.queue.pop_front().unwrap_or(vec![resp::NO_MORE_MESSAGES]);
-                r.reply(f);
-            }
-            cmd::SEND_SELF_ADVERT => {
-                let ts = 1_766_000_000 + r.transmitted.len() as u32;
-                let raw = fake_advert(frame.get(1) == Some(&1), &r.pubkey, ts, 0x81, &r.name);
-                r.transmitted.push(raw.clone());
-                r.reply(vec![resp::OK]);
-                self.on_air(i, &raw);
-            }
-            cmd::SEND_CHANNEL_TXT_MSG if frame.len() >= 7 => {
-                let slot = frame[2];
-                let Some((_, _, secret)) = r.channels.iter().find(|c| c.0 == slot).cloned() else {
-                    r.reply(vec![resp::ERR, ERR_NOT_FOUND]);
-                    return;
-                };
-                let keys = MemberKeys::derive(&ChannelSecret(secret));
-                // Header: flood GRP_TXT, no path. Body: channel hash, 2 MAC bytes and filler.
-                let mut raw = vec![0x01 | (PT_GRP_TXT << 2), 0, keys.channel_hash, 0x11, 0x22];
-                raw.extend_from_slice(&frame[3..7]);
-                raw.extend_from_slice(&frame[7..]);
-                r.transmitted.push(raw.clone());
-                r.reply(vec![resp::OK]);
-                self.on_air(i, &raw);
-            }
-            cmd::SEND_TRACE_PATH if frame.len() > 10 => {
-                let mut raw = vec![0x02 | (PT_TRACE << 2), 0];
-                raw.extend_from_slice(&frame[1..]);
-                r.transmitted.push(raw.clone());
-                let mut f = vec![resp::SENT, 0];
-                f.extend_from_slice(&frame[1..5]);
-                f.extend_from_slice(&1000u32.to_le_bytes());
-                r.reply(f);
-                self.on_air(i, &raw);
-            }
-            cmd::SEND_RAW_PACKET if frame.len() >= 4 => {
-                let raw = frame[2..].to_vec();
-                r.transmitted.push(raw.clone());
-                r.reply(vec![resp::OK]);
-                self.on_air(i, &raw);
-            }
-            _ => r.reply(vec![resp::ERR, ERR_UNSUPPORTED]),
-        }
+    fn now_ms(&self) -> u64 {
+        self.clock.as_ref().map_or(0, |c| c.now_ms())
     }
 
-    fn on_air(&mut self, from: usize, raw: &[u8]) {
-        let mut queue = VecDeque::from([(from, raw.to_vec())]);
-        while let Some((from, raw)) = queue.pop_front() {
-            let s = self.radios[from].settings.unwrap();
+    fn handle(&mut self, i: usize, frame: &[u8]) {
+        self.radios[i].sent.push(frame.to_vec());
+        if frame.is_empty() {
+            return;
+        }
+        let now = self.now_ms();
+        if self.radios[i].settings.is_none() || self.radios[i].cli.is_some() {
+            // A depot: every stock frame is unsupported (meshkeep-firmware depot.cpp).
+            self.radios[i].reply(vec![resp::ERR, ERR_UNSUPPORTED]);
+            return;
+        }
+        let is_mk = self.radios[i].mk.is_some();
+        let faults = self.faults;
+        if is_mk {
+            let rx = self.radios[i]
+                .mk
+                .as_mut()
+                .unwrap()
+                .server_rx(now, frame, faults);
+            if rx == Rx::Meshkeep {
+                let (air, app) = self.radios[i].mk.as_mut().unwrap().pump(now);
+                for f in app {
+                    self.radios[i].deliver(f);
+                }
+                for raw in air {
+                    self.radios[i].transmitted.push(raw.clone());
+                    self.air.push_back((i, raw));
+                }
+                self.pump_air(now);
+                return;
+            }
+        }
+        let act = stock_handle(&mut self.radios[i], frame, faults, now);
+        if act.reboot {
+            if let Some(mk) = self.radios[i].mk.as_mut() {
+                mk.reboot(now, faults);
+            }
+            if let Some(s) = self.radios[i].settings_on_reboot.take() {
+                self.radios[i].settings_on_open = Some(s);
+            }
+            self.radios[i].connected = false;
+            self.radios[i].inbox.clear();
+            return;
+        }
+        for raw in act.air {
+            self.radios[i].transmitted.push(raw.clone());
+            self.air.push_back((i, raw));
+        }
+        if is_mk {
+            let (air, app) = self.radios[i].mk.as_mut().unwrap().pump(now);
+            for f in app {
+                self.radios[i].deliver(f);
+            }
+            for raw in air {
+                self.radios[i].transmitted.push(raw.clone());
+                self.air.push_back((i, raw));
+            }
+            // A stock contact sync on our companion must see no Meshkeep code.
+        }
+        self.pump_air(now);
+    }
+
+    fn is_announcement(raw: &[u8]) -> bool {
+        let Ok(p) = RawPacket::decode(raw) else {
+            return false;
+        };
+        p.payload_type == PT_RAW_CUSTOM
+            && matches!(link::peek(&p.payload), Ok(h) if h.kind == LinkKind::Announce)
+    }
+
+    fn pump_air(&mut self, now: u64) {
+        let mut guard = 0usize;
+        while let Some((from, raw)) = self.air.pop_front() {
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+            if self.faults.drop_announcements && Self::is_announcement(&raw) {
+                continue;
+            }
+            let Some(s) = self.radios.get(from).and_then(|r| r.settings) else {
+                continue;
+            };
+            let mut new_air: Vec<(usize, Vec<u8>)> = Vec::new();
             for j in 0..self.radios.len() {
-                let r = &mut self.radios[j];
-                let Some(rs) = r.settings else { continue };
+                let Some(rs) = self.radios[j].settings else {
+                    continue;
+                };
                 if j == from
-                    || r.deaf
+                    || self.radios[j].deaf
                     || rs.freq_khz != s.freq_khz
                     || rs.bw_hz != s.bw_hz
                     || rs.sf != s.sf
@@ -286,21 +1525,76 @@ impl State {
                 if raw.len() + 3 <= 176 {
                     let mut f = vec![push::LOG_RX_DATA, SNR_X4, RSSI as u8];
                     f.extend_from_slice(&raw);
-                    r.deliver(f);
+                    self.radios[j].deliver(f);
                 }
-                if r.cli.is_some() {
-                    for out in cli_receive(r, &raw) {
-                        r.transmitted.push(out.clone());
-                        queue.push_back((j, out));
+                if self.radios[j].cli.is_some() {
+                    let mut out = cli_receive(&mut self.radios[j], &raw, now);
+                    for o in out.drain(..) {
+                        self.radios[j].transmitted.push(o.clone());
+                        new_air.push((j, o));
+                    }
+                } else if self.radios[j].mk.is_some() {
+                    let (air, app) =
+                        self.radios[j]
+                            .mk
+                            .as_mut()
+                            .unwrap()
+                            .on_raw(now, &raw, SNR_X4 as i8, RSSI);
+                    for f in app {
+                        self.radios[j].deliver(f);
+                    }
+                    for o in air {
+                        self.radios[j].transmitted.push(o.clone());
+                        new_air.push((j, o));
                     }
                 } else {
-                    receive(r, &raw);
+                    receive(&mut self.radios[j], &raw);
                 }
+            }
+            for e in new_air {
+                self.air.push_back(e);
             }
         }
     }
 
+    fn advance(&mut self, now: u64) {
+        let mut air: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut app: Vec<(usize, Vec<u8>)> = Vec::new();
+        for i in 0..self.radios.len() {
+            if let Some(cli) = self.radios[i].cli.as_mut()
+                && let Some(dep) = cli.depot.as_mut()
+            {
+                let due = dep.next_deadline().is_none_or(|d| d <= now);
+                if due {
+                    let outs = dep.on_tick(now);
+                    for raw in outs {
+                        self.radios[i].transmitted.push(raw.clone());
+                        air.push((i, raw));
+                    }
+                }
+            }
+            if self.radios[i].mk.is_some() && self.radios[i].settings.is_some() {
+                let (ma, ma_app) = self.radios[i].mk.as_mut().unwrap().tick(now);
+                for raw in ma {
+                    self.radios[i].transmitted.push(raw.clone());
+                    air.push((i, raw));
+                }
+                for f in ma_app {
+                    app.push((i, f));
+                }
+            }
+        }
+        for (i, f) in app {
+            self.radios[i].deliver(f);
+        }
+        for (i, raw) in air {
+            self.air.push_back((i, raw));
+        }
+        self.pump_air(now);
+    }
+
     fn cli_line(&mut self, i: usize, line: &str) {
+        let now = self.now_ms();
         let r = &mut self.radios[i];
         let s = r.settings.unwrap();
         let mut transmit = None;
@@ -341,7 +1635,6 @@ impl State {
                     format!("{{\"recv\":{},\"sent\":{}}}", cli.recv, r.transmitted.len())
                 }
                 "stats-radio" => {
-                    // Whole seconds of transmit time, as the firmware reports them.
                     let us: u64 = r
                         .transmitted
                         .iter()
@@ -379,15 +1672,16 @@ impl State {
         }
         if let Some(raw) = transmit {
             r.transmitted.push(raw.clone());
-            self.on_air(i, &raw);
+            self.air.push_back((i, raw));
         }
+        self.pump_air(now);
     }
 }
 
-/// What a fake repeater build puts on air for a packet it heard: a depot's announcements of a
-/// record it admits, then the relay or forward a repeater with repeat on makes. Path hashes are one
-/// byte, the first byte of the key.
-fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
+/// What a fake repeater build puts on air for a packet it heard: a depot's
+/// announcements and replies, then the relay or forward a repeater with repeat
+/// on makes. Path hashes are one byte, the first byte of the key.
+fn cli_receive(r: &mut Radio, raw: &[u8], now: u64) -> Vec<Vec<u8>> {
     let pubkey = r.pubkey;
     let pk0 = pubkey[0];
     let cli = r.cli.as_mut().unwrap();
@@ -398,12 +1692,10 @@ fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
     let flood = p.route != meshkeep_core::Route::Direct;
     let hops = p.path.hops();
     let hs = usize::from(p.path.hash_size());
-    // A direct packet whose next hop is another node is released without entering the seen table
-    // (Mesh.cpp:79-110 at a2921870).
     if !flood
         && hops > 0
         && p.payload_type != PT_TRACE
-        && p.path.bytes()[..hs.min(p.path.bytes().len())] != pubkey[..hs.min(p.path.bytes().len())]
+        && p.path.bytes()[..hs.min(p.path.bytes().len())] != pubkey[..hs.min(pubkey.len())]
     {
         return Vec::new();
     }
@@ -413,40 +1705,18 @@ fn cli_receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    if p.payload_type == PT_ADVERT && hops == 0 && p.payload.len() > 100 {
-        // Only repeaters are neighbours (MyMesh.cpp:787-790).
-        if p.payload[100] & 0x0f == 2 {
-            let mut n = [0u8; 4];
-            n.copy_from_slice(&p.payload[..4]);
-            cli.neighbors.push(n);
-        }
-    }
-    if let Some(keys) = &cli.depot
-        && p.payload_type == PT_GRP_DATA
-        && channel::open(keys, &p.payload).is_ok()
+    if p.payload_type == PT_ADVERT
+        && hops == 0
+        && p.payload.len() > 100
+        && p.payload[100] & 0x0f == 2
     {
-        let depot_id = [r.pubkey[0]; 4];
-        let ann = |path: meshkeep_core::Path, n: u32| {
-            // Link kind 1: marker, version and kind, depot ID, epoch, send counter, filler.
-            let mut body = vec![0x6b, 0x11];
-            body.extend_from_slice(&depot_id);
-            body.extend_from_slice(&[0xe0, 0xce]);
-            body.extend_from_slice(&(n + 1).to_le_bytes());
-            body.extend_from_slice(&[0x5a; 30]);
-            RawPacket {
-                route: meshkeep_core::Route::Direct,
-                payload_type: meshkeep_core::PT_RAW_CUSTOM,
-                path,
-                payload: heapless::Vec::from_slice(&body).expect("fits"),
-            }
-            .encode()
-            .expect("encodes")
-            .to_vec()
-        };
-        out.push(ann(meshkeep_core::Path::empty(1), 0));
-        if hops > 0 {
-            out.push(ann(p.path.reversed(), 1));
-        }
+        let mut n = [0u8; 4];
+        n.copy_from_slice(&p.payload[..4]);
+        cli.neighbors.push(n);
+    }
+    if let Some(dep) = cli.depot.as_mut() {
+        let mut d = dep.on_raw(now, raw);
+        out.append(&mut d);
     }
     if !cli.repeat || hs > 2 {
         return out;
@@ -521,7 +1791,6 @@ fn receive(r: &mut Radio, raw: &[u8]) {
         return;
     }
     if ptype == PT_TRACE && !flood && payload.len() > 9 {
-        // A trace has come back once every hash in it has added its SNR to the path.
         let hashes = &payload[9..];
         if usize::from(pl & 63) == hashes.len() {
             let mut f = vec![push::TRACE_DATA, 0, hashes.len() as u8, payload[8]];
@@ -533,7 +1802,6 @@ fn receive(r: &mut Radio, raw: &[u8]) {
         }
         return;
     }
-    // A direct packet is for this radio only once its path is used up (zero-hop here).
     if !flood && pl & 63 != 0 {
         return;
     }
@@ -562,7 +1830,6 @@ fn receive(r: &mut Radio, raw: &[u8]) {
             return;
         }
     } else if ptype == PT_RAW_CUSTOM && !flood {
-        // Raw custom packets are only taken direct (Mesh.cpp:292-298).
         let mut f = vec![push::RAW_DATA, SNR_X4, RSSI as u8, 0xFF];
         f.extend_from_slice(payload);
         r.deliver(f);
@@ -582,12 +1849,53 @@ impl FakeAir {
 
     /// Adds a radio, named as its bench file node, reporting `settings`.
     pub fn add(&self, name: &str, settings: FakeSettings) {
+        self.add_with_key(name, settings, [0xAB; 32]);
+    }
+
+    /// Adds a stock companion with a chosen public key.
+    pub fn add_with_key(&self, name: &str, settings: FakeSettings, pubkey: [u8; 32]) {
         self.state.lock().unwrap().radios.push(Radio {
             name: name.to_string(),
+            advert_name: name.to_string(),
             settings: Some(settings),
-            pubkey: [0xAB; 32],
+            pubkey,
             ..Radio::default()
         });
+    }
+
+    /// Adds our Meshkeep companion with a fixed seed for its RNGs and key.
+    pub fn add_mkcompanion(&self, name: &str, settings: FakeSettings, seed: u8) {
+        let pubkey = [seed; 32];
+        self.state.lock().unwrap().radios.push(Radio {
+            name: name.to_string(),
+            advert_name: name.to_string(),
+            settings: Some(settings),
+            pubkey,
+            mk: Some(MkRadio::new(pubkey, u64::from(seed) << 8 | 0x18)),
+            ..Radio::default()
+        });
+    }
+
+    /// Sets the fake clock the radios run on and starts their background ticker.
+    pub fn set_clock(&self, clock: FakeClock) {
+        let mut st = self.state.lock().unwrap();
+        st.clock = Some(clock);
+        st.ticker_started = false;
+    }
+
+    /// Drops every announcement before any radio hears it.
+    pub fn drop_announcements(&self) {
+        self.state.lock().unwrap().faults.drop_announcements = true;
+    }
+
+    /// Queues two messages for every accepted Send.
+    pub fn duplicate_messages(&self) {
+        self.state.lock().unwrap().faults.duplicate_messages = true;
+    }
+
+    /// Leaks a Meshkeep code frame into a stock contact sync.
+    pub fn leak_meshkeep(&self) {
+        self.state.lock().unwrap().faults.leak_meshkeep = true;
     }
 
     /// Adds a repeater build on its CLI: a stock repeater, or with `depot` a Meshkeep depot that
@@ -601,13 +1909,18 @@ impl FakeAir {
         repeat: bool,
         depot: Option<[u8; 16]>,
     ) {
+        let keys = depot.map(|secret| {
+            let mk = MemberKeys::derive(&ChannelSecret(secret));
+            DepotChannelKeys::for_depot(&mk, DepotId([seed; 4]))
+        });
         self.state.lock().unwrap().radios.push(Radio {
             name: name.to_string(),
+            advert_name: name.to_string(),
             settings: Some(settings),
             pubkey: [seed; 32],
             cli: Some(CliState {
                 repeat,
-                depot: depot.map(|s| MemberKeys::derive(&ChannelSecret(s))),
+                depot: keys.map(|k| FakeDepot::new(k, u64::from(seed) | 0xd0_0000)),
                 ..CliState::default()
             }),
             ..Radio::default()
@@ -656,6 +1969,7 @@ impl FakeAir {
     pub fn add_depot(&self, name: &str) {
         self.state.lock().unwrap().radios.push(Radio {
             name: name.to_string(),
+            advert_name: name.to_string(),
             ..Radio::default()
         });
     }
@@ -694,6 +2008,42 @@ impl FakeAir {
         let i = st.index(name).expect("fake radio");
         st.radios[i].settings = Some(settings);
     }
+
+    /// Makes this radio come back from its next reboot reporting `settings`
+    /// when its link is next opened.
+    pub fn set_settings_on_reboot(&self, name: &str, settings: FakeSettings) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].settings_on_reboot = Some(settings);
+    }
+
+    /// Starts a task that advances the fake radios whenever the fake clock moves.
+    pub fn start_ticker(&self) {
+        let (clock, spawn) = {
+            let mut st = self.state.lock().unwrap();
+            let spawn = !st.ticker_started && st.clock.is_some();
+            if spawn {
+                st.ticker_started = true;
+            }
+            (st.clock.clone(), spawn)
+        };
+        let Some(clock) = clock else {
+            return;
+        };
+        if !spawn {
+            return;
+        }
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            loop {
+                clock.sleep_ms(10).await;
+                let now = clock.now_ms();
+                if let Ok(mut st) = state.lock() {
+                    st.advance(now);
+                }
+            }
+        });
+    }
 }
 
 /// The link to one fake radio. Dropping it disconnects the app.
@@ -708,6 +2058,9 @@ impl Drop for FakeLink {
         let r = &mut st.radios[self.i];
         r.connected = false;
         r.inbox.clear();
+        if let Some(mk) = r.mk.as_mut() {
+            mk.session_end();
+        }
     }
 }
 
@@ -739,13 +2092,27 @@ impl Transport for FakeLink {
 impl Connector for FakeAir {
     type T = FakeLink;
     type Cli = FakeCliLink;
+    fn set_fake_clock(&mut self, clock: FakeClock) {
+        self.set_clock(clock);
+    }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<FakeCliLink> {
+        self.start_ticker();
         let mut st = self.state.lock().unwrap();
+        let now = st.now_ms();
+        let faults = st.faults;
         let i = st
             .index(&node.name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such fake radio"))?;
         let r = &mut st.radios[i];
         r.opens += 1;
+        if let Some(s) = r.settings_on_open.take() {
+            r.settings = Some(s);
+        }
+        if let Some(mk) = r.mk.as_mut()
+            && !mk.booted
+        {
+            mk.boot(now, faults);
+        }
         r.cli
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not a repeater build"))?
@@ -757,7 +2124,10 @@ impl Connector for FakeAir {
         })
     }
     async fn open(&mut self, node: &NodeSpec) -> io::Result<FakeLink> {
+        self.start_ticker();
         let mut st = self.state.lock().unwrap();
+        let now = st.now_ms();
+        let faults = st.faults;
         let i = st
             .index(&node.name)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such fake radio"))?;
@@ -765,6 +2135,14 @@ impl Connector for FakeAir {
         r.connected = true;
         r.inbox.clear();
         r.opens += 1;
+        if let Some(s) = r.settings_on_open.take() {
+            r.settings = Some(s);
+        }
+        if let Some(mk) = r.mk.as_mut()
+            && !mk.booted
+        {
+            mk.boot(now, faults);
+        }
         Ok(FakeLink {
             state: self.state.clone(),
             i,

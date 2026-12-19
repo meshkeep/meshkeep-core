@@ -32,14 +32,20 @@
 //! `get tx`, which report stored settings.
 
 use meshkeep_companion::Event;
-use meshkeep_companion::codes::push;
+use meshkeep_companion::codes::{push, resp};
+use meshkeep_core::api::{Command, FORMAT_2};
 use meshkeep_core::channel;
+use meshkeep_core::record::{Content, Opened};
 use meshkeep_core::{
     ChannelSecret, MemberKeys, PT_GRP_DATA, PT_RAW_CUSTOM, Path, RawPacket, Route, record,
 };
 
 use super::cli::CliReport;
-use super::{BenchError, Connector, Nodes, Planned, Scenario, Verdict};
+use super::rig::{LinkSession, MKCOMPANION as MK_ROLE};
+use super::{
+    BenchError, CMD_ADD_UPDATE_CONTACT, CMD_GET_CONTACTS, CMD_SEND_TXT_MSG, CMD_SET_ADVERT_NAME,
+    Connector, Nodes, Planned, Scenario, Verdict,
+};
 use crate::clock::HostClock;
 use crate::depot_cmd::hex;
 
@@ -47,6 +53,14 @@ pub const NAME: &str = "compat";
 pub const COMPANION: &str = "companion";
 pub const REPEATER: &str = "repeater";
 pub const DEPOT: &str = "depot";
+pub const MKCOMPANION: &str = "mkcompanion";
+/// How long the companion-under-test checks listen for ordinary traffic.
+pub const COMPANION_WAIT_MS: u64 = 10_000;
+const RESP_END_OF_CONTACTS: u8 = 4;
+/// Short listen after contact sync for any late Meshkeep frame.
+const MK_STOCK_TAIL_MS: u64 = 2_000;
+const PT_TXT_MSG: u8 = 2;
+const PT_TRACE: u8 = 9;
 
 /// Channel the companion's ordinary text goes on. Fixed so repeated runs reuse one slot.
 pub const CHANNEL_NAME: &str = "mk-compat";
@@ -342,11 +356,20 @@ enum Step {
     Skip(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnderTest {
+    Depot,
+    Companion,
+}
+
 pub struct Compat {
     run: u32,
     invite_keys: MemberKeys,
     /// Depot IDs the invite names; empty accepts an announcement from any depot.
     depots: Vec<[u8; 4]>,
+    /// The invite text, needed to join our companion in the companion layout.
+    invite_text: String,
+    under_test: UnderTest,
 }
 
 impl Compat {
@@ -357,12 +380,26 @@ impl Compat {
             run,
             invite_keys: MemberKeys::derive(&invite_secret),
             depots: Vec::new(),
+            invite_text: String::new(),
+            under_test: UnderTest::Depot,
         }
     }
 
     /// Only announcements from these depot IDs count.
     pub fn with_depots(mut self, depots: Vec<[u8; 4]>) -> Self {
         self.depots = depots;
+        self
+    }
+
+    /// Run the companion-under-test layout rather than the depot one.
+    pub fn with_under_test_companion(mut self) -> Self {
+        self.under_test = UnderTest::Companion;
+        self
+    }
+
+    /// The invite text used to join our companion.
+    pub fn with_invite_text(mut self, text: String) -> Self {
+        self.invite_text = text;
         self
     }
 
@@ -830,21 +867,678 @@ fn relay_of_companion(p: &RawPacket, ptype: u8, co_key: &[u8; 32]) -> bool {
         && (ptype != PT_ADVERT || p.payload[..32] == co_key[..])
 }
 
+// ---------------------------------------------------------------------------
+// Companion under test
+
+async fn stock_exchange_on<K: Connector, C: HostClock>(
+    nodes: &mut Nodes<K, C>,
+    idx: usize,
+    clock: &C,
+    frame: &[u8],
+    want: u8,
+) -> Result<Vec<u8>, BenchError> {
+    let name = nodes.nodes[idx].spec.name.clone();
+    let mut s = LinkSession::new(nodes, idx, clock.clone())?;
+    s.stock_exchange(frame, want)
+        .await
+        .map_err(|e| BenchError::Config(format!("{name}: {e}")))
+}
+
+async fn listen_on<K: Connector, C: HostClock>(
+    nodes: &mut Nodes<K, C>,
+    idx: usize,
+    clock: &C,
+    ms: u64,
+    heard: &mut Vec<Heard>,
+) -> Result<Vec<(u8, Vec<u8>)>, BenchError> {
+    let mut s = LinkSession::new(nodes, idx, clock.clone())?;
+    s.listen(ms).await;
+    let pushes = s.take_stock_pushes();
+    heard.extend(s.take_heard());
+    Ok(pushes)
+}
+
+fn contact_frame(pubkey: &[u8; 32], name: &str) -> Vec<u8> {
+    let mut f = vec![CMD_ADD_UPDATE_CONTACT];
+    f.extend_from_slice(pubkey);
+    f.push(1); // chat
+    f.push(0);
+    f.push(0xff); // out_path unknown
+    f.extend_from_slice(&[0u8; 64]);
+    let mut n = name.as_bytes().to_vec();
+    n.resize(32, 0);
+    f.extend_from_slice(&n);
+    f.extend_from_slice(&0u32.to_le_bytes());
+    f
+}
+
+fn set_name_frame(name: &str) -> Vec<u8> {
+    let mut f = vec![CMD_SET_ADVERT_NAME];
+    f.extend_from_slice(name.as_bytes());
+    f
+}
+
+fn send_channel_text_frame(slot: u8, ts: u32, text: &str) -> Vec<u8> {
+    let mut f = vec![
+        meshkeep_companion::codes::cmd::SEND_CHANNEL_TXT_MSG,
+        0,
+        slot,
+    ];
+    f.extend_from_slice(&ts.to_le_bytes());
+    f.extend_from_slice(text.as_bytes());
+    f
+}
+
+fn send_txt_frame(recipient: &[u8; 32], ts: u32, text: &str) -> Vec<u8> {
+    let mut f = vec![CMD_SEND_TXT_MSG, 0, 0];
+    f.extend_from_slice(&ts.to_le_bytes());
+    f.extend_from_slice(&recipient[..6]);
+    f.extend_from_slice(text.as_bytes());
+    f
+}
+
+fn trace_frame(tag: u32, auth: u32, path: &[u8]) -> Vec<u8> {
+    let mut f = vec![meshkeep_companion::codes::cmd::SEND_TRACE_PATH];
+    f.extend_from_slice(&tag.to_le_bytes());
+    f.extend_from_slice(&auth.to_le_bytes());
+    f.push(0);
+    f.extend_from_slice(path);
+    f
+}
+
+/// What differs between two packets that must be equal byte for byte.
+fn compare_exact(a: &RawPacket, b: &RawPacket) -> Vec<String> {
+    let mut d = Vec::new();
+    if a.route != b.route {
+        d.push(format!("route {:?} vs {:?}", a.route, b.route));
+    }
+    if a.payload_type != b.payload_type {
+        d.push(format!(
+            "payload type {} vs {}",
+            a.payload_type, b.payload_type
+        ));
+    }
+    if a.path.hash_size() != b.path.hash_size() || a.path.hops() != b.path.hops() {
+        d.push(format!(
+            "path {} hops of {} vs {} of {}",
+            a.path.hops(),
+            a.path.hash_size(),
+            b.path.hops(),
+            b.path.hash_size()
+        ));
+    }
+    if a.path.bytes() != b.path.bytes() {
+        d.push(format!(
+            "path bytes [{}] vs [{}]",
+            hex(a.path.bytes()),
+            hex(b.path.bytes())
+        ));
+    }
+    if a.payload != b.payload {
+        d.push(format!(
+            "payload {} vs {} bytes differ",
+            a.payload.len(),
+            b.payload.len()
+        ));
+    }
+    d
+}
+
+/// What differs between two direct-message packets beyond the allowed key and
+/// ciphertext differences: route, type, path and total length must match.
+fn compare_direct_shape(a: &RawPacket, b: &RawPacket) -> Vec<String> {
+    let mut d = Vec::new();
+    if a.route != b.route {
+        d.push(format!("route {:?} vs {:?}", a.route, b.route));
+    }
+    if a.payload_type != b.payload_type {
+        d.push(format!(
+            "payload type {} vs {}",
+            a.payload_type, b.payload_type
+        ));
+    }
+    if a.path.hash_size() != b.path.hash_size()
+        || a.path.hops() != b.path.hops()
+        || a.path.bytes() != b.path.bytes()
+    {
+        d.push("path differs".into());
+    }
+    if a.payload.len() != b.payload.len() {
+        d.push(format!(
+            "payload length {} vs {}",
+            a.payload.len(),
+            b.payload.len()
+        ));
+    }
+    d
+}
+
+fn find_origin(heard: &[Heard], ptype: u8, flood: bool) -> Option<&RawPacket> {
+    heard.iter().filter_map(|h| h.pkt.as_ref()).find(|p| {
+        p.payload_type == ptype && p.path.hops() == 0 && (p.route == Route::Direct) != flood
+    })
+}
+
+fn record_result<K: Connector, C: HostClock>(
+    nodes: &Nodes<K, C>,
+    failed: &mut Vec<String>,
+    part: &str,
+    r: Result<String, String>,
+) {
+    match r {
+        Ok(s) => nodes.note(format!("{part}: pass, {s}")),
+        Err(s) => {
+            nodes.note(format!("{part}: FAIL, {s}"));
+            failed.push(format!("{part}: {s}"));
+        }
+    }
+}
+
+impl Compat {
+    async fn companion_steps<K: Connector, C: HostClock>(
+        &mut self,
+        nodes: &mut Nodes<K, C>,
+        clock: &C,
+    ) -> Result<Verdict, BenchError> {
+        let mk = nodes.role(MK_ROLE)?;
+        let obs = nodes.role(COMPANION)?;
+        let rep = nodes.role(REPEATER)?;
+        let rep_report: CliReport = nodes.nodes[rep]
+            .cli_report
+            .clone()
+            .expect("read at connect");
+        let mk_report = nodes.nodes[mk].report.clone().expect("read at connect");
+        let obs_report = nodes.nodes[obs].report.clone().expect("read at connect");
+        let mk_key = mk_report.me.public_key;
+        let obs_key = obs_report.me.public_key;
+        let rep_key = rep_report.public_key;
+        if !rep_report.repeat {
+            return Ok(Verdict::Inconclusive(
+                "the stock repeater has repeat off: set repeat on".into(),
+            ));
+        }
+        let keys = [mk_key, obs_key, rep_key];
+        if keys[0][0] == keys[1][0] || keys[0][0] == keys[2][0] || keys[1][0] == keys[2][0] {
+            return Ok(Verdict::Inconclusive(
+                "two nodes share the first key byte, so their path hashes cannot be told apart"
+                    .into(),
+            ));
+        }
+        if self.invite_text.is_empty() {
+            return Ok(Verdict::Inconclusive(
+                "no invite text for the companion under test".into(),
+            ));
+        }
+        nodes.note(format!("run {}", self.run));
+        nodes.note(format!(
+            "companion under test: {}, stock companion observer: {}, stock repeater: {}",
+            mk_report.device.version, obs_report.device.version, rep_report.ver
+        ));
+        nodes.check_settings_now(mk).await?;
+        nodes.check_settings_now(obs).await?;
+        let mut failed: Vec<String> = Vec::new();
+
+        // Load the ordinary bench channel on both companions and keep the slots.
+        let Some(mk_slot) =
+            super::b4::load_channel(nodes, mk, CHANNEL_NAME, CHANNEL_SECRET).await?
+        else {
+            return Ok(Verdict::Inconclusive(
+                "companion under test has no empty channel slot".into(),
+            ));
+        };
+        let Some(obs_slot) =
+            super::b4::load_channel(nodes, obs, CHANNEL_NAME, CHANNEL_SECRET).await?
+        else {
+            return Ok(Verdict::Inconclusive(
+                "stock companion observer has no empty channel slot".into(),
+            ));
+        };
+
+        // A stock handshake and contact sync on our companion must see no
+        // Meshkeep response or push code.
+        let stock_frames = {
+            let name = nodes.nodes[mk].spec.name.clone();
+            let mut s = LinkSession::new(nodes, mk, clock.clone())?;
+            let mut seen = Vec::new();
+            match s
+                .stock_exchange(
+                    &[meshkeep_companion::codes::cmd::DEVICE_QUERY, 3],
+                    resp::DEVICE_INFO,
+                )
+                .await
+            {
+                Ok(_) => seen.extend(s.last_frames()),
+                Err(e) => {
+                    return Ok(Verdict::Inconclusive(format!(
+                        "{name}: stock device query: {e}"
+                    )));
+                }
+            }
+            let mut app = vec![
+                meshkeep_companion::codes::cmd::APP_START,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ];
+            app.extend_from_slice(b"mkhost-bench");
+            match s.stock_exchange(&app, resp::SELF_INFO).await {
+                Ok(_) => seen.extend(s.last_frames()),
+                Err(e) => {
+                    return Ok(Verdict::Inconclusive(format!(
+                        "{name}: stock app start: {e}"
+                    )));
+                }
+            }
+            match s
+                .stock_until(&[CMD_GET_CONTACTS], RESP_END_OF_CONTACTS)
+                .await
+            {
+                Ok(frames) => seen.extend(frames),
+                Err(e) => return Ok(Verdict::Inconclusive(format!("{name}: contact sync: {e}"))),
+            }
+            match s.stock_listen(MK_STOCK_TAIL_MS).await {
+                Ok(frames) => seen.extend(frames),
+                Err(e) => {
+                    return Ok(Verdict::Inconclusive(format!(
+                        "{name}: after contact sync: {e}"
+                    )));
+                }
+            }
+            seen
+        };
+        let leaked: Vec<u8> = stock_frames
+            .iter()
+            .filter_map(|f| f.first().copied())
+            .filter(|c| *c == 0x50 || *c == 0xD0)
+            .collect();
+        record_result(
+            nodes,
+            &mut failed,
+            "stock handshake and contact sync see no Meshkeep frame",
+            if leaked.is_empty() {
+                Ok(format!(
+                    "{} stock frames seen, all clear",
+                    stock_frames.len()
+                ))
+            } else {
+                Err(format!(
+                    "Meshkeep code frame(s) seen: {}",
+                    leaked
+                        .iter()
+                        .map(|c| format!("{c:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            },
+        );
+
+        // Same advert name and each other as contacts, so the same action can
+        // be byte-compared between the two boards.
+        let same_name = "mkcompat";
+        let orig_mk_name = mk_report.me.name.clone();
+        let orig_obs_name = obs_report.me.name.clone();
+        let outcome: Result<Verdict, BenchError> = async {
+        stock_exchange_on(nodes, mk, clock, &set_name_frame(same_name), resp::OK).await?;
+        stock_exchange_on(nodes, obs, clock, &set_name_frame(same_name), resp::OK).await?;
+        stock_exchange_on(
+            nodes,
+            mk,
+            clock,
+            &contact_frame(&obs_key, "observer"),
+            resp::OK,
+        )
+        .await?;
+        stock_exchange_on(
+            nodes,
+            obs,
+            clock,
+            &contact_frame(&mk_key, "companion"),
+            resp::OK,
+        )
+        .await?;
+        nodes.note(format!(
+            "set both companions' advert name to {same_name:?} for the byte comparison (was {orig_mk_name:?} and {orig_obs_name:?})"
+        ));
+
+        let mut mk_heard: Vec<Heard> = Vec::new();
+        let mut obs_heard: Vec<Heard> = Vec::new();
+
+        // 1. Flood adverts, both ways.
+        let mk_mark = mk_heard.len();
+        stock_exchange_on(nodes, obs, clock, &[7, 1], resp::OK).await?;
+        let _ = listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?;
+        let obs_advert = origin_advert(&mk_heard[mk_mark..], &obs_key, true).cloned();
+        let obs_mark = obs_heard.len();
+        stock_exchange_on(nodes, mk, clock, &[7, 1], resp::OK).await?;
+        let _ = listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?;
+        let mk_advert = origin_advert(&obs_heard[obs_mark..], &mk_key, true).cloned();
+        let advert_part = match (&obs_advert, &mk_advert) {
+            (Some(a), Some(b)) => {
+                let d = compare_adverts(a, b);
+                if d.is_empty() {
+                    Ok("stock and ours match but for key, timestamp, signature and name".into())
+                } else {
+                    Err(d.join(", "))
+                }
+            }
+            (None, _) => {
+                Err("companion under test heard no flood advert from the stock observer".into())
+            }
+            (_, None) => {
+                Err("stock observer heard no flood advert from the companion under test".into())
+            }
+        };
+        record_result(nodes, &mut failed, "flood adverts match stock, both ways", advert_part);
+
+        // 2. Channel messages, both ways, byte-compared.
+        let ts = self.run;
+        let text = format!("mk-compat run {} ordinary", self.run);
+        let mk_mark = mk_heard.len();
+        stock_exchange_on(
+            nodes,
+            obs,
+            clock,
+            &send_channel_text_frame(obs_slot, ts, &text),
+            resp::OK,
+        )
+        .await?;
+        let _ = listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?;
+        let obs_chan = find_origin(&mk_heard[mk_mark..], 5, true).cloned();
+        let obs_mark = obs_heard.len();
+        stock_exchange_on(
+            nodes,
+            mk,
+            clock,
+            &send_channel_text_frame(mk_slot, ts, &text),
+            resp::OK,
+        )
+        .await?;
+        let _ = listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?;
+        let mk_chan = find_origin(&obs_heard[obs_mark..], 5, true).cloned();
+        let chan_part = match (&obs_chan, &mk_chan) {
+            (Some(a), Some(b)) => {
+                let d = compare_exact(a, b);
+                if d.is_empty() {
+                    Ok(format!(
+                        "{} byte packet identical both ways",
+                        a.payload.len() + 2
+                    ))
+                } else {
+                    Err(d.join(", "))
+                }
+            }
+            (None, _) => {
+                Err("companion under test heard no channel message from the stock observer".into())
+            }
+            (_, None) => {
+                Err("stock observer heard no channel message from the companion under test".into())
+            }
+        };
+        record_result(nodes, &mut failed, "channel messages match stock, both ways", chan_part);
+
+        // 3. Direct messages, both ways.
+        let dm_text = format!("mk-compat dm {}", self.run);
+        let mk_mark = mk_heard.len();
+        stock_exchange_on(
+            nodes,
+            obs,
+            clock,
+            &send_txt_frame(&mk_key, ts, &dm_text),
+            resp::SENT,
+        )
+        .await?;
+        let _ = listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?;
+        let obs_dm = find_origin(&mk_heard[mk_mark..], PT_TXT_MSG, true).cloned();
+        let obs_mark = obs_heard.len();
+        stock_exchange_on(
+            nodes,
+            mk,
+            clock,
+            &send_txt_frame(&obs_key, ts, &dm_text),
+            resp::SENT,
+        )
+        .await?;
+        let _ = listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?;
+        let mk_dm = find_origin(&obs_heard[obs_mark..], PT_TXT_MSG, true).cloned();
+        let dm_part = match (&obs_dm, &mk_dm) {
+            (Some(a), Some(b)) => {
+                let d = compare_direct_shape(a, b);
+                if d.is_empty() {
+                    Ok(format!(
+                        "same header, path and {} payload bytes both ways (key and ciphertext differ)",
+                        a.payload.len()
+                    ))
+                } else {
+                    Err(d.join(", "))
+                }
+            }
+            (None, _) => {
+                Err("companion under test heard no direct message from the stock observer".into())
+            }
+            (_, None) => {
+                Err("stock observer heard no direct message from the companion under test".into())
+            }
+        };
+        record_result(nodes, &mut failed, "direct messages match stock, both ways", dm_part);
+
+        // 4. Path discovery by trace through the stock repeater, both ways.
+        let tag_a = self.run.wrapping_add(0x11);
+        let tag_b = self.run.wrapping_add(0x22);
+        let mk_mark = mk_heard.len();
+        let rep_hash = [rep_key[0]];
+        let mut pushes: Vec<(u8, Vec<u8>)> = Vec::new();
+        stock_exchange_on(
+            nodes,
+            obs,
+            clock,
+            &trace_frame(tag_a, 0x6b6d, &rep_hash),
+            resp::SENT,
+        )
+        .await?;
+        pushes.extend(listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?);
+        let obs_trace = find_origin(&mk_heard[mk_mark..], PT_TRACE, false).cloned();
+        pushes.extend(listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?);
+        let obs_mark = obs_heard.len();
+        stock_exchange_on(
+            nodes,
+            mk,
+            clock,
+            &trace_frame(tag_b, 0x6b6d, &rep_hash),
+            resp::SENT,
+        )
+        .await?;
+        pushes.extend(listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?);
+        let mk_trace = find_origin(&obs_heard[obs_mark..], PT_TRACE, false).cloned();
+        pushes.extend(listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?);
+        let mut trace_problem: Option<String> = None;
+        match (&obs_trace, &mk_trace) {
+            (Some(a), Some(b)) => {
+                // The trace tags differ only so the two responses can be told apart;
+                // rewrite them to the same tag before comparing the wire shape.
+                let mut a2 = a.clone();
+                let mut b2 = b.clone();
+                if a2.payload.len() >= 4 && b2.payload.len() >= 4 {
+                    a2.payload[0..4].fill(0);
+                    b2.payload[0..4].fill(0);
+                }
+                let d = compare_exact(&a2, &b2);
+                if !d.is_empty() {
+                    trace_problem = Some(d.join(", "));
+                }
+            }
+            (None, _) => {
+                trace_problem =
+                    Some("companion under test heard no trace from the stock observer".into())
+            }
+            (_, None) => {
+                trace_problem =
+                    Some("stock observer heard no trace from the companion under test".into())
+            }
+        }
+        let got_trace = |pushes: &[(u8, Vec<u8>)], tag: u32| {
+            pushes
+                .iter()
+                .filter(|(c, _)| *c == push::TRACE_DATA)
+                .filter_map(|(_, b)| parse_trace(b))
+                .find(|t| t.tag == tag)
+        };
+        if trace_problem.is_none() {
+            let got_mk = got_trace(&pushes, tag_b);
+            let got_obs = got_trace(&pushes, tag_a);
+            match (got_obs, got_mk) {
+                (Some(t), Some(u))
+                    if t.hashes == rep_hash
+                        && u.hashes == rep_hash
+                        && t.snrs == 1
+                        && u.snrs == 1 => {}
+                (a, b) => {
+                    trace_problem = Some(format!(
+                        "trace responses not both one hop through the repeater: our {a:?}, stock {b:?}"
+                    ));
+                }
+            }
+        }
+        record_result(nodes, &mut failed,
+
+            "path discovery matches stock, both ways",
+            match trace_problem {
+                None => Ok(
+                    "trace packets byte-identical and both responses returned the repeater hash"
+                        .into(),
+                ),
+                Some(e) => Err(e),
+            },
+        );
+
+        // 5. A Meshkeep flood from our companion passes the stock repeater.
+        let mesh_text = format!("mk-compat meshkeep run {}", self.run);
+        let mesh_ref = {
+            let mut r = [0u8; 12];
+            r[0..4].copy_from_slice(&self.run.to_le_bytes());
+            r[11] = 0x5a;
+            r
+        };
+        let mesh_channel = self.invite_keys.channel_hash;
+        {
+            let name = nodes.nodes[mk].spec.name.clone();
+            let mut s = LinkSession::new(nodes, mk, clock.clone())?;
+            if let Err(e) = s.hello().await {
+                return Ok(Verdict::Inconclusive(format!("{name}: HELLO: {e}")));
+            }
+            if let Err(e) = s.set_clock(self.run).await {
+                return Ok(Verdict::Inconclusive(format!("{name}: SET_CLOCK: {e}")));
+            }
+            if let Err(e) = s.configure_invite(self.invite_text.as_bytes()).await {
+                return Ok(Verdict::Inconclusive(format!("{name}: join: {e}")));
+            }
+            let cmd = Command::Send {
+                channel: Some(mesh_channel),
+                reference: mesh_ref,
+                text: &mesh_text,
+            };
+            let bytes = match cmd.encode(FORMAT_2) {
+                Ok(b) => b,
+                Err(e) => return Ok(Verdict::Inconclusive(format!("encode Send: {e:?}"))),
+            };
+            if let Err(e) = s.command(&bytes).await {
+                return Ok(Verdict::Inconclusive(format!("{name}: Meshkeep Send: {e}")));
+            }
+        }
+        let _ = listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?;
+        let flood = obs_heard.iter().filter_map(|h| h.pkt.as_ref()).find(|p| {
+            p.payload_type == PT_GRP_DATA
+                && p.path.hops() == 0
+                && p.payload.first() == Some(&mesh_channel)
+        });
+        let mesh_part = match flood {
+            None => Err("stock observer heard no Meshkeep flood from the companion".into()),
+            Some(p) => {
+                let text_ok = channel::open(&self.invite_keys, &p.payload)
+                    .ok()
+                    .and_then(|rec| record::open(&self.invite_keys, &rec).ok())
+                    .is_some_and(|o| {
+                        matches!(o, Opened::Known { content: Content::Text(t), .. } if t.as_str() == mesh_text)
+                    });
+                if !text_ok {
+                    Err("Meshkeep flood did not decrypt to the sent text".into())
+                } else {
+                    let relay = relays_by(&obs_heard, PT_GRP_DATA, &rep_key)
+                        .into_iter()
+                        .find(|r| r.payload == p.payload);
+                    match relay {
+                        Some(r) => Ok(format!(
+                            "meshkeep flood {} bytes relayed by stock repeater, path [{}]",
+                            p.payload.len() + 2,
+                            hex(r.path.bytes())
+                        )),
+                        None => Err("stock repeater did not relay the Meshkeep flood".into()),
+                    }
+                }
+            }
+        };
+        record_result(nodes, &mut failed,
+
+            "Meshkeep flood from our companion passes the stock repeater",
+            mesh_part,
+        );
+
+            Ok(if failed.is_empty() {
+                Verdict::Pass
+            } else {
+                Verdict::Fail(failed.join("; "))
+            })
+        }
+        .await;
+        // Restore the bench names on every exit path.
+        let _ = stock_exchange_on(nodes, mk, clock, &set_name_frame(&orig_mk_name), resp::OK).await;
+        let _ =
+            stock_exchange_on(nodes, obs, clock, &set_name_frame(&orig_obs_name), resp::OK).await;
+        outcome
+    }
+}
+
 impl Scenario for Compat {
     fn name(&self) -> &'static str {
         NAME
     }
 
     fn roles(&self) -> &'static [&'static str] {
-        &[COMPANION, REPEATER, DEPOT]
+        match self.under_test {
+            UnderTest::Depot => &[COMPANION, REPEATER, DEPOT],
+            UnderTest::Companion => &[MKCOMPANION, COMPANION, REPEATER],
+        }
     }
 
     fn channel_roles(&self) -> &'static [&'static str] {
-        &[COMPANION]
+        match self.under_test {
+            UnderTest::Depot => &[COMPANION],
+            UnderTest::Companion => &[MKCOMPANION, COMPANION],
+        }
     }
 
     fn cli_roles(&self) -> &'static [&'static str] {
-        &[REPEATER, DEPOT]
+        match self.under_test {
+            UnderTest::Depot => &[REPEATER, DEPOT],
+            UnderTest::Companion => &[REPEATER],
+        }
+    }
+
+    fn admin_roles(&self) -> &'static [&'static str] {
+        match self.under_test {
+            UnderTest::Depot => &[],
+            UnderTest::Companion => &[MKCOMPANION, COMPANION],
+        }
+    }
+
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
+        match self.under_test {
+            UnderTest::Depot => &[],
+            UnderTest::Companion => &[MKCOMPANION],
+        }
     }
 
     fn plan(&self) -> Vec<Planned> {
@@ -853,6 +1547,27 @@ impl Scenario for Compat {
             what: what.into(),
             raw: Vec::new(),
         };
+        if self.under_test == UnderTest::Companion {
+            return vec![
+                cmd(
+                    MKCOMPANION,
+                    "stock handshake, contact sync and ordinary channel traffic (no Meshkeep frame)",
+                ),
+                cmd(
+                    COMPANION,
+                    "stock observer sends ordinary advert, channel message, direct message and trace",
+                ),
+                cmd(
+                    MKCOMPANION,
+                    "companion sends the same advert, channel message, direct message and trace for byte comparison",
+                ),
+                cmd(
+                    MKCOMPANION,
+                    "Meshkeep join from the invite and a COMMAND Send flood",
+                ),
+                cmd(REPEATER, "stock repeater relays the Meshkeep flood"),
+            ];
+        }
         vec![
             cmd(REPEATER, "CLI advert (flood), the baseline"),
             cmd(DEPOT, "CLI advert (flood)"),
@@ -873,9 +1588,13 @@ impl Scenario for Compat {
     async fn run<K: Connector, C: HostClock>(
         &mut self,
         nodes: &mut Nodes<K, C>,
-        _clock: &C,
+        clock: &C,
     ) -> Verdict {
-        match self.steps(nodes).await {
+        let r = match self.under_test {
+            UnderTest::Depot => self.steps(nodes).await,
+            UnderTest::Companion => self.companion_steps(nodes, clock).await,
+        };
+        match r {
             Ok(v) => v,
             Err(e) => Verdict::Inconclusive(e.to_string()),
         }

@@ -1,0 +1,701 @@
+//! S18 companion bench scenarios on fake radios and a fake clock.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use meshkeep_companion::FakeClock;
+use meshkeep_core::api::{Command, FORMAT_2};
+use meshkeep_core::{ChannelSecret, DepotId, Invite, channel_hash};
+use meshkeep_host::bench::c1::C1;
+use meshkeep_host::bench::c2::C2;
+use meshkeep_host::bench::compat::{self, Compat};
+use meshkeep_host::bench::fake::{FakeAir, FakeSettings};
+use meshkeep_host::bench::rig::LinkSession;
+use meshkeep_host::bench::{BenchFile, Outcome, Scenario, Verdict, rig, run};
+
+const RUN: u32 = 1_765_929_600;
+const SECRET: [u8; 16] = [0x5a; 16];
+const DEPOT: DepotId = DepotId([0x32; 4]);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "mkcmp-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&d);
+    d
+}
+
+async fn drive<F: Future>(clock: &FakeClock, f: F) -> F::Output {
+    tokio::pin!(f);
+    for _ in 0..4_000_000 {
+        tokio::select! {
+            biased;
+            r = &mut f => return r,
+            _ = tokio::task::yield_now() => clock.advance(10),
+        }
+    }
+    panic!("run did not finish");
+}
+
+fn invite() -> Invite {
+    Invite {
+        version: 1,
+        secret: ChannelSecret(SECRET),
+        valid_from: 0,
+        valid_until: u32::MAX,
+        depots: heapless::Vec::from_slice(&[DEPOT]).unwrap(),
+        region: heapless::String::new(),
+        event_name: heapless::String::try_from("Test").unwrap(),
+        espnow_channel: None,
+    }
+}
+
+fn bench() -> BenchFile {
+    let mut s = String::new();
+    for (name, port, role) in [
+        ("wio1", "/dev/fake-wio1", rig::MKCOMPANION),
+        ("heltec", "/dev/fake-heltec", rig::DEPOT),
+        ("wio2", "radio2.lan:7000", rig::REPEATER),
+    ] {
+        s.push_str(&format!(
+            "[[node]]\nname = \"{name}\"\nport = \"{port}\"\nrole = \"{role}\"\n\n"
+        ));
+    }
+    BenchFile::parse(&s).unwrap()
+}
+
+fn air() -> FakeAir {
+    let air = FakeAir::new();
+    air.add_mkcompanion("wio1", FakeSettings::bench(), 0x41);
+    air.add_cli("heltec", FakeSettings::bench(), 0x32, true, Some(SECRET));
+    air.add_cli("wio2", FakeSettings::bench(), 0x21, true, None);
+    air
+}
+
+async fn go<S: Scenario>(mut scn: S, air: &FakeAir, tag: &str) -> (Outcome, String) {
+    let clock = FakeClock::new();
+    let dir = temp_dir(tag);
+    let r = drive(
+        &clock,
+        run(
+            &mut scn,
+            &bench(),
+            air.clone(),
+            clock.clone(),
+            true,
+            &dir,
+            &mut Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (r, notes)
+}
+
+#[tokio::test]
+async fn c1_passes_on_a_good_fake() {
+    let air = air();
+    let (r, notes) = go(C1::new(RUN, invite()), &air, "c1good").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        notes.contains("journal shows Sent then Stored: pass"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(
+            "depot announcement heard by the observer: not run, no observer companion on this bench"
+        ),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
+async fn c1_fails_when_the_depot_announcement_is_dropped() {
+    let air = air();
+    air.drop_announcements();
+    let (r, notes) = go(C1::new(RUN, invite()), &air, "c1drop").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("journal shows Sent then Stored"),
+        "{why}\n{notes}"
+    );
+}
+
+#[tokio::test]
+async fn c2_passes_on_a_good_fake() {
+    let air = air();
+    let (r, notes) = go(C2::new(RUN, invite()), &air, "c2good").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        notes.contains("announced on air once: not run, no observer companion on this bench"),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
+async fn c2_fails_when_the_message_is_duplicated() {
+    let air = air();
+    air.duplicate_messages();
+    let (r, notes) = go(C2::new(RUN, invite()), &air, "c2dup").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("distinct messages"), "{why}\n{notes}");
+}
+
+#[tokio::test]
+async fn c1_dry_run_opens_nothing() {
+    let air = air();
+    let mut out = Vec::new();
+    let clock = FakeClock::new();
+    let r = run(
+        &mut C1::new(RUN, invite()),
+        &bench(),
+        air.clone(),
+        clock,
+        false,
+        &temp_dir("c1dry"),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r, Outcome::DryRun);
+    for n in ["wio1", "heltec", "wio2"] {
+        assert_eq!(air.opens(n), 0, "{n}");
+    }
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("bench c1: dry run"), "{text}");
+    assert!(text.is_ascii());
+}
+
+#[tokio::test]
+async fn c2_dry_run_opens_nothing() {
+    let air = air();
+    let mut out = Vec::new();
+    let clock = FakeClock::new();
+    let r = run(
+        &mut C2::new(RUN, invite()),
+        &bench(),
+        air.clone(),
+        clock,
+        false,
+        &temp_dir("c2dry"),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r, Outcome::DryRun);
+    for n in ["wio1", "heltec", "wio2"] {
+        assert_eq!(air.opens(n), 0, "{n}");
+    }
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("bench c2: dry run"), "{text}");
+    assert!(text.is_ascii());
+}
+
+fn compat_bench() -> BenchFile {
+    let mut s = String::new();
+    for (name, port, role) in [
+        ("heltec", "/dev/fake-heltec", compat::MKCOMPANION),
+        ("wio1", "/dev/fake-wio1", compat::COMPANION),
+        ("wio2", "radio2.lan:7000", compat::REPEATER),
+    ] {
+        s.push_str(&format!(
+            "[[node]]\nname = \"{name}\"\nport = \"{port}\"\nrole = \"{role}\"\n\n"
+        ));
+    }
+    BenchFile::parse(&s).unwrap()
+}
+
+fn compat_air() -> FakeAir {
+    let air = FakeAir::new();
+    air.add_mkcompanion("heltec", FakeSettings::bench(), 0x41);
+    air.add_with_key("wio1", FakeSettings::bench(), [0xAB; 32]);
+    air.add_cli("wio2", FakeSettings::bench(), 0x21, true, None);
+    air
+}
+
+fn compat_for(inv: &Invite) -> Compat {
+    Compat::new(RUN, inv.secret.clone())
+        .with_depots(inv.depots.iter().map(|d| d.0).collect())
+        .with_invite_text(inv.to_text())
+        .with_under_test_companion()
+}
+
+async fn go_compat(air: &FakeAir, tag: &str) -> (Outcome, String) {
+    let clock = FakeClock::new();
+    let dir = temp_dir(tag);
+    let inv = invite();
+    let r = drive(
+        &clock,
+        run(
+            &mut compat_for(&inv),
+            &compat_bench(),
+            air.clone(),
+            clock.clone(),
+            true,
+            &dir,
+            &mut Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (r, notes)
+}
+
+#[tokio::test]
+async fn compat_companion_passes_on_a_good_fake() {
+    let air = compat_air();
+    let (r, notes) = go_compat(&air, "ccompatgood").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    for part in [
+        "stock handshake and contact sync see no Meshkeep frame: pass",
+        "flood adverts match stock, both ways: pass",
+        "channel messages match stock, both ways: pass",
+        "direct messages match stock, both ways: pass",
+        "path discovery matches stock, both ways: pass",
+        "Meshkeep flood from our companion passes the stock repeater: pass",
+    ] {
+        assert!(notes.contains(part), "{part}\n{notes}");
+    }
+}
+
+#[tokio::test]
+async fn compat_companion_fails_when_a_meshkeep_frame_leaks_to_a_stock_session() {
+    let air = compat_air();
+    air.leak_meshkeep();
+    let (r, notes) = go_compat(&air, "ccompatleak").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("stock handshake and contact sync see no Meshkeep frame"),
+        "{why}\n{notes}"
+    );
+}
+
+#[tokio::test]
+async fn compat_companion_dry_run_opens_nothing() {
+    let air = compat_air();
+    let mut out = Vec::new();
+    let clock = FakeClock::new();
+    let inv = invite();
+    let r = run(
+        &mut compat_for(&inv),
+        &compat_bench(),
+        air.clone(),
+        clock,
+        false,
+        &temp_dir("ccompatdry"),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r, Outcome::DryRun);
+    for n in ["heltec", "wio1", "wio2"] {
+        assert_eq!(air.opens(n), 0, "{n}");
+    }
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("bench compat: dry run"), "{text}");
+    assert!(text.is_ascii());
+}
+
+fn host_depot_bench() -> BenchFile {
+    let mut s = String::new();
+    for (name, port, role) in [
+        ("heltec", "/dev/fake-heltec", rig::MKCOMPANION),
+        ("wio1", "/dev/fake-wio1", rig::DEPOT),
+        ("wio2", "radio2.lan:7000", rig::REPEATER),
+    ] {
+        s.push_str(&format!(
+            "[[node]]\nname = \"{name}\"\nport = \"{port}\"\nrole = \"{role}\"\n\n"
+        ));
+    }
+    BenchFile::parse(&s).unwrap()
+}
+
+fn host_depot_air() -> FakeAir {
+    let air = FakeAir::new();
+    air.add_mkcompanion("heltec", FakeSettings::bench(), 0x41);
+    air.add_with_key("wio1", FakeSettings::bench(), [0xAB; 32]);
+    air.add_cli("wio2", FakeSettings::bench(), 0x21, true, None);
+    air
+}
+
+async fn go_host<S: Scenario>(mut scn: S, air: &FakeAir, tag: &str) -> (Outcome, String) {
+    let clock = FakeClock::new();
+    let dir = temp_dir(tag);
+    let r = drive(
+        &clock,
+        run(
+            &mut scn,
+            &host_depot_bench(),
+            air.clone(),
+            clock.clone(),
+            true,
+            &dir,
+            &mut Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (r, notes)
+}
+
+#[tokio::test]
+async fn c1_passes_with_a_host_depot_observer() {
+    let air = host_depot_air();
+    let (r, notes) = go_host(C1::new(RUN, invite()), &air, "c1host").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        notes.contains("depot announcement heard by the observer: pass"),
+        "{notes}"
+    );
+    assert!(notes.contains("announcement packet(s)"), "{notes}");
+}
+
+#[tokio::test]
+async fn c2_passes_with_a_host_depot_observer() {
+    let air = host_depot_air();
+    let (r, notes) = go_host(C2::new(RUN, invite()), &air, "c2host").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(notes.contains("announced on air once: pass"), "{notes}");
+}
+
+#[tokio::test]
+async fn c1_fails_with_a_host_depot_when_announcements_are_dropped() {
+    let air = host_depot_air();
+    air.drop_announcements();
+    let (r, notes) = go_host(C1::new(RUN, invite()), &air, "c1hostdrop").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("no Stored state") || why.contains("depot announcement heard by the observer"),
+        "{why}\n{notes}"
+    );
+}
+
+#[tokio::test]
+async fn c2_fails_when_the_depot_announcement_is_dropped() {
+    let air = air();
+    air.drop_announcements();
+    let (r, notes) = go(C2::new(RUN, invite()), &air, "c2drop").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("exactly one message announced") || why.contains("no Stored state"),
+        "{why}\n{notes}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Guard drift and reconnect checks
+
+async fn go_on<S: Scenario>(
+    mut scn: S,
+    air: &FakeAir,
+    bf: &BenchFile,
+    tag: &str,
+) -> (Outcome, String) {
+    let clock = FakeClock::new();
+    let dir = temp_dir(tag);
+    let r = drive(
+        &clock,
+        run(
+            &mut scn,
+            bf,
+            air.clone(),
+            clock.clone(),
+            true,
+            &dir,
+            &mut Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (r, notes)
+}
+
+struct Drift<S> {
+    inner: S,
+    air: FakeAir,
+    node: &'static str,
+}
+
+impl<S: Scenario> Scenario for Drift<S> {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn roles(&self) -> &'static [&'static str] {
+        self.inner.roles()
+    }
+    fn channel_roles(&self) -> &'static [&'static str] {
+        self.inner.channel_roles()
+    }
+    fn cli_roles(&self) -> &'static [&'static str] {
+        self.inner.cli_roles()
+    }
+    fn probe_roles(&self) -> &'static [&'static str] {
+        self.inner.probe_roles()
+    }
+    fn admin_roles(&self) -> &'static [&'static str] {
+        self.inner.admin_roles()
+    }
+    fn reboot_roles(&self) -> &'static [&'static str] {
+        self.inner.reboot_roles()
+    }
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
+        self.inner.meshkeep_roles()
+    }
+    fn plan(&self) -> Vec<meshkeep_host::bench::Planned> {
+        self.inner.plan()
+    }
+    async fn run<K: meshkeep_host::bench::Connector, C: meshkeep_host::clock::HostClock>(
+        &mut self,
+        nodes: &mut meshkeep_host::bench::Nodes<K, C>,
+        clock: &C,
+    ) -> Verdict {
+        self.air.set_settings(
+            self.node,
+            FakeSettings {
+                tx_dbm: 10,
+                ..FakeSettings::bench()
+            },
+        );
+        self.inner.run(nodes, clock).await
+    }
+}
+
+#[tokio::test]
+async fn c1_refuses_when_the_companion_drifts_after_the_guard() {
+    let air = air();
+    let scn = Drift {
+        inner: C1::new(RUN, invite()),
+        air: air.clone(),
+        node: "wio1",
+    };
+    let (r, notes) = go_on(scn, &air, &bench(), "c1drift").await;
+    let Outcome::Ran(Verdict::Inconclusive(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("TX power 10 dBm"), "{why}\n{notes}");
+    assert!(air.transmitted("wio1").is_empty(), "{notes}");
+    let codes: Vec<u8> = air.sent("wio1").iter().map(|f| f[0]).collect();
+    assert!(
+        codes.iter().all(|c| matches!(*c, 1 | 22)),
+        "{codes:?}\n{notes}"
+    );
+}
+
+#[tokio::test]
+async fn c2_refuses_when_the_companion_drifts_after_the_guard() {
+    let air = air();
+    let scn = Drift {
+        inner: C2::new(RUN, invite()),
+        air: air.clone(),
+        node: "wio1",
+    };
+    let (r, notes) = go_on(scn, &air, &bench(), "c2drift").await;
+    let Outcome::Ran(Verdict::Inconclusive(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("TX power 10 dBm"), "{why}\n{notes}");
+    assert!(air.transmitted("wio1").is_empty(), "{notes}");
+    let codes: Vec<u8> = air.sent("wio1").iter().map(|f| f[0]).collect();
+    assert!(
+        codes.iter().all(|c| matches!(*c, 1 | 22)),
+        "{codes:?}\n{notes}"
+    );
+}
+
+#[tokio::test]
+async fn compat_companion_refuses_when_the_companion_drifts_after_the_guard() {
+    let air = compat_air();
+    let inv = invite();
+    let scn = Drift {
+        inner: compat_for(&inv),
+        air: air.clone(),
+        node: "heltec",
+    };
+    let (r, notes) = go_on(scn, &air, &compat_bench(), "ccompatdrift").await;
+    let Outcome::Ran(Verdict::Inconclusive(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("TX power 10 dBm"), "{why}\n{notes}");
+    for n in ["heltec", "wio1"] {
+        assert!(air.transmitted(n).is_empty(), "{n}\n{notes}");
+    }
+    let codes: Vec<u8> = air.sent("heltec").iter().map(|f| f[0]).collect();
+    assert!(
+        codes.iter().all(|c| matches!(*c, 1 | 22)),
+        "{codes:?}\n{notes}"
+    );
+}
+
+struct DriftSession {
+    air: FakeAir,
+    invite: Invite,
+    what: &'static str,
+}
+
+impl Scenario for DriftSession {
+    fn name(&self) -> &'static str {
+        "drift-session"
+    }
+    fn roles(&self) -> &'static [&'static str] {
+        &[rig::MKCOMPANION]
+    }
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
+        &[rig::MKCOMPANION]
+    }
+    fn plan(&self) -> Vec<meshkeep_host::bench::Planned> {
+        Vec::new()
+    }
+    async fn run<K: meshkeep_host::bench::Connector, C: meshkeep_host::clock::HostClock>(
+        &mut self,
+        nodes: &mut meshkeep_host::bench::Nodes<K, C>,
+        clock: &C,
+    ) -> Verdict {
+        let mk = nodes.role(rig::MKCOMPANION).unwrap();
+        let mut s = match LinkSession::new(nodes, mk, clock.clone()) {
+            Ok(s) => s,
+            Err(e) => return e.into(),
+        };
+        if let Err(e) = s.hello().await {
+            return Verdict::Inconclusive(format!("HELLO: {e}"));
+        }
+        if let Err(e) = s.set_clock(RUN).await {
+            return Verdict::Inconclusive(format!("SET_CLOCK: {e}"));
+        }
+        let channel = channel_hash(&self.invite.secret);
+        if matches!(self.what, "command" | "command_start") {
+            let text = self.invite.to_text();
+            if let Err(e) = s.configure_invite(text.as_bytes()).await {
+                return Verdict::Inconclusive(format!("join: {e}"));
+            }
+        }
+        // Move the radio off the bench settings after the session is open.
+        self.air.set_settings(
+            "heltec",
+            FakeSettings {
+                tx_dbm: 10,
+                ..FakeSettings::bench()
+            },
+        );
+        let mut reference = [0u8; 12];
+        reference[0] = 0x5a;
+        let text = "guard drift";
+        let send = Command::Send {
+            channel: Some(channel),
+            reference,
+            text,
+        }
+        .encode(FORMAT_2)
+        .unwrap();
+        let err = match self.what {
+            "command" => s.command(&send).await.err(),
+            "command_start" => s.command_start_only(&send).await.err(),
+            "stock" => s.stock_exchange(&[7, 1], 0).await.err(),
+            "reboot" => s
+                .send_frame(&[19, b'r', b'e', b'b', b'o', b'o', b't'])
+                .await
+                .err(),
+            _ => unreachable!(),
+        };
+        drop(s);
+        let Some(e) = err else {
+            return Verdict::Fail(format!("{} send was not refused", self.what));
+        };
+        if !e.contains("TX power 10 dBm") {
+            return Verdict::Fail(format!("wrong refusal: {e}"));
+        }
+        if !self.air.transmitted("heltec").is_empty() {
+            return Verdict::Fail(format!("{} sent packets after drift", self.what));
+        }
+        let bad = match self.what {
+            "command" | "command_start" => self.air.sent("heltec").iter().any(|f| {
+                f.len() >= 2
+                    && f[0] == meshkeep_core::proto::CMD_MESHKEEP
+                    && f[1] == meshkeep_core::proto::OP_COMMAND
+            }),
+            "stock" => self
+                .air
+                .sent("heltec")
+                .iter()
+                .any(|f| f.first() == Some(&7)),
+            "reboot" => self
+                .air
+                .sent("heltec")
+                .iter()
+                .any(|f| f.first() == Some(&19)),
+            _ => false,
+        };
+        if bad {
+            return Verdict::Fail(format!("{} frame reached the fake", self.what));
+        }
+        Verdict::Pass
+    }
+}
+
+#[tokio::test]
+async fn link_session_rereads_settings_before_every_transmitting_send() {
+    let single = BenchFile::parse(
+        "[[node]]\nname = \"heltec\"\nport = \"/dev/fake-heltec\"\nrole = \"mkcompanion\"\n",
+    )
+    .unwrap();
+    for what in ["command", "command_start", "stock", "reboot"] {
+        let air = FakeAir::new();
+        air.add_mkcompanion("heltec", FakeSettings::bench(), 0x41);
+        let scn = DriftSession {
+            air: air.clone(),
+            invite: invite(),
+            what,
+        };
+        let (r, notes) = go_on(scn, &air, &single, &format!("drifts-{what}")).await;
+        assert_eq!(r, Outcome::Ran(Verdict::Pass), "{what}: {notes}");
+    }
+}
+
+#[tokio::test]
+async fn c2_refuses_to_reconnect_after_reset_off_the_bench_settings() {
+    let air = air();
+    air.set_settings_on_reboot(
+        "wio1",
+        FakeSettings {
+            tx_dbm: 10,
+            ..FakeSettings::bench()
+        },
+    );
+    let (r, notes) = go(C2::new(RUN, invite()), &air, "c2reconnect").await;
+    let Outcome::Ran(Verdict::Inconclusive(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("TX power 10 dBm"), "{why}\n{notes}");
+    let sent = air.sent("wio1");
+    let reboot_pos = sent
+        .iter()
+        .position(|f| f.first() == Some(&19))
+        .expect("reboot frame");
+    let after: Vec<u8> = sent[reboot_pos + 1..].iter().map(|f| f[0]).collect();
+    assert!(!after.is_empty(), "{notes}");
+    assert!(
+        after.iter().all(|c| matches!(*c, 1 | 22)),
+        "frames after reset: {after:?}\n{notes}"
+    );
+}

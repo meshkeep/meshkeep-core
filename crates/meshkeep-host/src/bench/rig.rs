@@ -315,3 +315,295 @@ pub fn direct_custom(path: meshkeep_core::Path, payload: &[u8]) -> RawPacket {
         payload: heapless::Vec::from_slice(payload).expect("payload fits"),
     }
 }
+
+/// The bench file role of our Meshkeep companion build.
+pub const MKCOMPANION: &str = "mkcompanion";
+
+/// A companion link using S12's `radio_cmd::Radio` session over the guarded
+/// recorder. The node's transport is moved out of `Nodes` while the session
+/// lives and put back on drop.
+pub struct LinkSession<'a, K: Connector, C: HostClock> {
+    nodes: &'a mut Nodes<K, C>,
+    idx: usize,
+    clock: C,
+    radio: Option<crate::radio_cmd::Radio<super::Recorder<K::T, C>, C>>,
+}
+
+fn stock_frame_transmits(frame: &[u8]) -> bool {
+    matches!(
+        frame.first().copied(),
+        Some(
+            meshkeep_companion::codes::cmd::SEND_RAW_PACKET
+                | meshkeep_companion::codes::cmd::SEND_SELF_ADVERT
+                | meshkeep_companion::codes::cmd::SEND_CHANNEL_TXT_MSG
+                | meshkeep_companion::codes::cmd::SEND_TRACE_PATH
+                | super::CMD_SEND_TXT_MSG
+                | super::CMD_REBOOT
+        )
+    )
+}
+
+fn command_transmits(bytes: &[u8]) -> bool {
+    matches!(
+        meshkeep_core::api::Command::decode(bytes),
+        Ok(meshkeep_core::api::Command::Send { .. }
+            | meshkeep_core::api::Command::TryAgain { .. }
+            | meshkeep_core::api::Command::FetchHistory { .. })
+    )
+}
+
+impl<'a, K: Connector, C: HostClock> LinkSession<'a, K, C> {
+    pub fn new(nodes: &'a mut Nodes<K, C>, idx: usize, clock: C) -> Result<Self, BenchError> {
+        let name = nodes.nodes[idx].spec.name.clone();
+        let comp = nodes.nodes[idx]
+            .comp
+            .take()
+            .ok_or_else(|| BenchError::Config(format!("{name}: not connected")))?;
+        let rec = comp.into_transport();
+        let radio = crate::radio_cmd::Radio::from_transport(rec, clock.clone());
+        Ok(Self {
+            nodes,
+            idx,
+            clock,
+            radio: Some(radio),
+        })
+    }
+
+    fn radio(&mut self) -> &mut crate::radio_cmd::Radio<super::Recorder<K::T, C>, C> {
+        self.radio.as_mut().expect("link session open")
+    }
+
+    /// Re-reads the radio's settings through `Nodes` before a transmitting send.
+    async fn recheck(&mut self) -> Result<(), String> {
+        let Self {
+            nodes, idx, radio, ..
+        } = self;
+        let r = radio.as_mut().expect("link session open");
+        nodes
+            .recheck_radio(*idx, r)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn hello(&mut self) -> Result<meshkeep_core::proto::client::HelloReply, String> {
+        let r = self.radio();
+        r.hello_op().await.map_err(crate::radio_cmd::Fail::text)
+    }
+
+    pub async fn set_clock(&mut self, unix: u32) -> Result<(), String> {
+        let r = self.radio();
+        r.set_clock_op(unix)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    pub async fn configure_invite(&mut self, text: &[u8]) -> Result<(), String> {
+        let r = self.radio();
+        r.configure_invite_op(text)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    pub async fn command(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if command_transmits(bytes) {
+            self.recheck().await?;
+            // APP_START ended the Meshkeep session; reopen it before COMMAND.
+            let r = self.radio();
+            r.hello_op().await.map_err(crate::radio_cmd::Fail::text)?;
+        }
+        let r = self.radio();
+        r.command_op(bytes)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    /// Starts `COMMAND` and writes its first frame without waiting for the reply.
+    pub async fn command_start_only(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if command_transmits(bytes) {
+            self.recheck().await?;
+            let r = self.radio();
+            r.hello_op().await.map_err(crate::radio_cmd::Fail::text)?;
+        }
+        let r = self.radio();
+        r.command_start_only_op(bytes)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    /// Replays from `cursor` (or first on GAP) and collects events up to the
+    /// `next` the READ_EVENTS reply gave.
+    pub async fn read_events_from(
+        &mut self,
+        journal: u32,
+        cursor: u32,
+        wait_ms: u64,
+    ) -> Result<(u8, u32, u32, Vec<(u32, meshkeep_core::api::Event)>), String> {
+        let r = self.radio();
+        r.read_events_collect(journal, cursor, wait_ms)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    /// Sends a frame (used for the reset command), re-reading settings first.
+    pub async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        if stock_frame_transmits(frame) {
+            self.recheck().await?;
+        }
+        let r = self.radio();
+        r.send_frame(frame)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    /// Sends a stock command frame and waits for a reply whose first byte is `want`.
+    pub async fn stock_exchange(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, String> {
+        if stock_frame_transmits(frame) {
+            self.recheck().await?;
+        }
+        let r = self.radio();
+        r.stock_exchange(frame, want)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    /// Sends a stock frame and reads every frame until one starts with `end_code`.
+    pub async fn stock_until(
+        &mut self,
+        frame: &[u8],
+        end_code: u8,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if stock_frame_transmits(frame) {
+            self.recheck().await?;
+        }
+        let r = self.radio();
+        r.stock_until(frame, end_code)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    /// Reads frames for `ms` on the clock into `last_frames`, rx logs and pushes.
+    pub async fn stock_listen(&mut self, ms: u64) -> Result<Vec<Vec<u8>>, String> {
+        let r = self.radio();
+        r.stock_listen(ms)
+            .await
+            .map_err(crate::radio_cmd::Fail::text)?;
+        Ok(r.last_frames())
+    }
+
+    /// Waits up to `ms` on the clock and records every rx-log push heard.
+    pub async fn listen(&mut self, ms: u64) {
+        let r = self.radio();
+        let _ = r.stock_listen(ms).await;
+    }
+
+    pub fn take_heard(&mut self) -> Vec<Heard> {
+        let now = self.clock.now_ms();
+        self.radio()
+            .take_heard()
+            .into_iter()
+            .map(|raw| Heard::new(now, raw))
+            .collect()
+    }
+
+    pub fn take_stock_pushes(&mut self) -> Vec<(u8, Vec<u8>)> {
+        self.radio().take_stock_pushes()
+    }
+
+    pub fn last_frames(&self) -> Vec<Vec<u8>> {
+        self.radio
+            .as_ref()
+            .expect("link session open")
+            .last_frames()
+    }
+}
+
+impl<K: Connector, C: HostClock> Drop for LinkSession<'_, K, C> {
+    fn drop(&mut self) {
+        if let Some(radio) = self.radio.take() {
+            let rec = radio.into_transport();
+            let comp = meshkeep_companion::Companion::with_clock(
+                rec,
+                self.clock.clone(),
+                Some(super::CMD_TIMEOUT_MS),
+            );
+            self.nodes.nodes[self.idx].comp = Some(comp);
+        }
+    }
+}
+
+/// A host depot machine driven over a stock companion by a scenario.
+pub struct HostDepot {
+    depot: meshkeep_core::depot::Depot<meshkeep_core::depot::store::MemStore>,
+    record: Option<meshkeep_core::depot::DepotPersist>,
+    rng: super::fake::TestRng,
+}
+
+impl HostDepot {
+    pub fn new(secret: [u8; 16], depot: meshkeep_core::DepotId) -> Self {
+        let keys = meshkeep_core::DepotChannelKeys::for_depot(
+            &meshkeep_core::MemberKeys::derive(&meshkeep_core::ChannelSecret(secret)),
+            depot,
+        );
+        let store = meshkeep_core::depot::store::MemStore::new(40, 4096).expect("host depot store");
+        Self {
+            depot: meshkeep_core::depot::Depot::new(keys, Vec::new(), store, None),
+            record: None,
+            rng: super::fake::TestRng(0x51a7_c0de_0000_0018),
+        }
+    }
+
+    fn apply(
+        &mut self,
+        now: u64,
+        mut work: Vec<meshkeep_core::depot::DepotOutput>,
+    ) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let mut next = Vec::new();
+            for o in std::mem::take(&mut work) {
+                match o {
+                    meshkeep_core::depot::DepotOutput::Persist => {
+                        self.record = self.depot.persist();
+                        next.extend(self.depot.persist_done(now, true, &mut self.rng));
+                    }
+                    meshkeep_core::depot::DepotOutput::Transmit { raw, .. } => {
+                        out.push(raw.to_vec())
+                    }
+                    _ => {}
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            work = next;
+        }
+        out
+    }
+
+    pub fn on_raw(&mut self, now: u64, raw: &[u8]) -> Vec<Vec<u8>> {
+        let Ok(pkt) = meshkeep_core::RawPacket::decode(raw) else {
+            return Vec::new();
+        };
+        let out = self.depot.on_raw(now, &pkt, &mut self.rng);
+        self.apply(now, out)
+    }
+
+    pub fn on_tick(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let out = self.depot.on_tick(now, &mut self.rng);
+        self.apply(now, out)
+    }
+
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.depot.next_deadline()
+    }
+}
+
+/// Raw bytes of a message id (18 bytes).
+pub fn id_bytes(id: &meshkeep_core::MessageId) -> [u8; 18] {
+    let mut b = [0u8; 18];
+    b[0..4].copy_from_slice(&id.sender_prefix);
+    b[4..6].copy_from_slice(&id.sender_epoch.to_le_bytes());
+    b[6..10].copy_from_slice(&id.sequence.to_le_bytes());
+    b[10..18].copy_from_slice(&id.digest);
+    b
+}
