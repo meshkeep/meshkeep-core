@@ -103,6 +103,46 @@ impl Client {
         let d = depot_id(depot).map_err(js_error)?;
         Ok(Exchange(self.0.configure_depot_remove(d)))
     }
+
+    /// `STATUS`: counters and faults.
+    pub fn status(&mut self) -> Exchange {
+        Exchange(self.0.status())
+    }
+
+    /// `SET_CLOCK`: Unix seconds, non-zero.
+    #[wasm_bindgen(js_name = setClock)]
+    pub fn set_clock(&mut self, unix: u32) -> Exchange {
+        Exchange(self.0.set_clock(unix))
+    }
+
+    /// `CONFIGURE` kind 2: join from an invite or apply an invite update.
+    /// The copy of the invite text here is wiped.
+    #[wasm_bindgen(js_name = configureInvite)]
+    pub fn configure_invite(&mut self, mut text: Vec<u8>) -> Exchange {
+        let e = Exchange(self.0.configure_invite(&text));
+        text.zeroize();
+        e
+    }
+
+    /// `CONFIGURE` kind 3: leave the channel with hash `ch`.
+    #[wasm_bindgen(js_name = configureRemove)]
+    pub fn configure_remove(&mut self, ch: u8) -> Exchange {
+        Exchange(self.0.configure_remove(ch))
+    }
+
+    /// `COMMAND`: one core command encoding, chunked.
+    pub fn command(&mut self, mut bytes: Vec<u8>) -> Exchange {
+        let e = Exchange(self.0.command(&bytes));
+        bytes.zeroize();
+        e
+    }
+
+    /// `READ_EVENTS` from the journal ID and cursor the app holds, or 0 and
+    /// 0 if it holds none.
+    #[wasm_bindgen(js_name = readEvents)]
+    pub fn read_events(&mut self, journal_id: u32, cursor: u32) -> Exchange {
+        Exchange(self.0.read_events(journal_id, cursor))
+    }
 }
 
 /// One request and its reply, chunked and resent as the protocol needs.
@@ -319,6 +359,165 @@ impl HelloReply {
     pub fn next_sequence(&self) -> u32 {
         self.0.next_sequence
     }
+    /// The radio writes events at a version above the app's.
+    #[wasm_bindgen(js_name = needsAppUpdate)]
+    pub fn needs_app_update(&self, app_event_version: u8) -> bool {
+        self.0.needs_app_update(app_event_version)
+    }
+}
+
+/// `STATUS`'s reply body.
+#[wasm_bindgen]
+pub struct StatusReply(core::StatusReply);
+
+/// `STATUS`'s reply body, or `undefined` if it is too short.
+#[wasm_bindgen(js_name = parseStatus)]
+pub fn parse_status(body: &[u8]) -> Option<StatusReply> {
+    core::StatusReply::parse(body).map(StatusReply)
+}
+
+#[wasm_bindgen]
+impl StatusReply {
+    #[wasm_bindgen(getter, js_name = storeState)]
+    pub fn store_state(&self) -> u8 {
+        self.0.store_state
+    }
+    #[wasm_bindgen(getter, js_name = storeEpoch)]
+    pub fn store_epoch(&self) -> u16 {
+        self.0.store_epoch
+    }
+    #[wasm_bindgen(getter, js_name = heldPackets)]
+    pub fn held_packets(&self) -> u32 {
+        self.0.held_packets
+    }
+    #[wasm_bindgen(getter, js_name = oldestHeldS)]
+    pub fn oldest_held_s(&self) -> u32 {
+        self.0.oldest_held_s
+    }
+    #[wasm_bindgen(getter, js_name = outboxMessages)]
+    pub fn outbox_messages(&self) -> u32 {
+        self.0.outbox_messages
+    }
+    #[wasm_bindgen(getter, js_name = rxTaken)]
+    pub fn rx_taken(&self) -> u32 {
+        self.0.rx_taken
+    }
+    #[wasm_bindgen(getter, js_name = rxIgnored)]
+    pub fn rx_ignored(&self) -> u32 {
+        self.0.rx_ignored
+    }
+    #[wasm_bindgen(getter, js_name = heapBudget)]
+    pub fn heap_budget(&self) -> u32 {
+        self.0.heap_budget
+    }
+    #[wasm_bindgen(getter, js_name = heapUsed)]
+    pub fn heap_used(&self) -> u32 {
+        self.0.heap_used
+    }
+    #[wasm_bindgen(getter, js_name = heapPeak)]
+    pub fn heap_peak(&self) -> u32 {
+        self.0.heap_peak
+    }
+    #[wasm_bindgen(getter, js_name = lastError)]
+    pub fn last_error(&self) -> i32 {
+        self.0.last_error
+    }
+    #[wasm_bindgen(getter)]
+    pub fn faults(&self) -> u8 {
+        self.0.faults
+    }
+}
+
+/// `READ_EVENTS`'s reply body: the journal's first and next sequences.
+#[wasm_bindgen]
+pub struct ReadEventsReply(core::ReadEventsReply);
+
+/// `READ_EVENTS`'s reply body, or `undefined` if it is too short.
+#[wasm_bindgen(js_name = parseReadEvents)]
+pub fn parse_read_events(body: &[u8]) -> Option<ReadEventsReply> {
+    core::ReadEventsReply::parse(body).map(ReadEventsReply)
+}
+
+#[wasm_bindgen]
+impl ReadEventsReply {
+    #[wasm_bindgen(getter, js_name = firstSequence)]
+    pub fn first_sequence(&self) -> u32 {
+        self.0.first_sequence
+    }
+    #[wasm_bindgen(getter, js_name = nextSequence)]
+    pub fn next_sequence(&self) -> u32 {
+        self.0.next_sequence
+    }
+}
+
+/// A whole journal event read from the radio.
+#[wasm_bindgen]
+pub struct JournalEvent {
+    sequence: u32,
+    data: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl JournalEvent {
+    #[wasm_bindgen(getter)]
+    pub fn sequence(&self) -> u32 {
+        self.sequence
+    }
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+}
+
+/// Reassembles journal events from `PUSH_CODE_MESHKEEP` frames.
+#[wasm_bindgen]
+pub struct EventReader(core::EventReader);
+
+#[wasm_bindgen]
+impl EventReader {
+    /// `cursor` is the last sequence already consumed; sequences at or below
+    /// it are skipped. Pass no cursor to read from the first event.
+    #[wasm_bindgen(constructor)]
+    pub fn new(cursor: Option<u32>) -> EventReader {
+        EventReader(core::EventReader::new(cursor))
+    }
+
+    /// The sequence after the last event consumed, if any.
+    #[wasm_bindgen(getter, js_name = nextSequence)]
+    pub fn next_sequence(&self) -> Option<u32> {
+        self.0.next_sequence()
+    }
+
+    /// Drops a partly received event: call when a new `READ_EVENTS` starts.
+    pub fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    /// Feed one `PUSH_CODE_MESHKEEP` frame. Returns the whole event when its
+    /// last part arrives.
+    #[wasm_bindgen(js_name = onFrame)]
+    pub fn on_frame(&mut self, frame: &[u8]) -> Option<JournalEvent> {
+        self.0
+            .on_frame(frame)
+            .map(|(sequence, data)| JournalEvent { sequence, data })
+    }
+}
+
+/// Whether a `Send` that got no `OK` may be resent with the same reference.
+#[wasm_bindgen(js_name = mayResend)]
+pub fn may_resend(
+    sent_to: &[u8],
+    connected: &[u8],
+    caught_up: bool,
+    queued_seen: bool,
+) -> Result<bool, JsError> {
+    let a: &[u8; 32] = sent_to
+        .try_into()
+        .map_err(|_| JsError::new("sent_to must be 32 bytes"))?;
+    let b: &[u8; 32] = connected
+        .try_into()
+        .map_err(|_| JsError::new("connected must be 32 bytes"))?;
+    Ok(core::may_resend(a, b, caught_up, queued_seen))
 }
 
 /// `DEPOT_INFO`'s reply body.

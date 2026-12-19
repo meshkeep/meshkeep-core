@@ -25,9 +25,10 @@ use meshkeep_core::error::Error;
 use wasm_bindgen::prelude::JsError;
 
 pub use client::{
-    ChannelEntry, ChannelReply, Client, DepotInfoReply, Exchange, HelloReply, Response, Step,
-    op_name, parse_depot_channel, parse_depot_info, parse_hello, parse_response, reply_timeout_ms,
-    status_name,
+    ChannelEntry, ChannelReply, Client, DepotInfoReply, EventReader, Exchange, HelloReply,
+    JournalEvent, ReadEventsReply, Response, StatusReply, Step, may_resend, op_name,
+    parse_depot_channel, parse_depot_info, parse_hello, parse_read_events, parse_response,
+    parse_status, reply_timeout_ms, status_name,
 };
 pub use invite::Invite;
 
