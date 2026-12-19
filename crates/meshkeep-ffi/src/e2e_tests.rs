@@ -12,7 +12,9 @@ use std::rc::Rc;
 use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_2};
 use meshkeep_core::depot::store::{MemStore, Store};
 use meshkeep_core::link::{self, LinkKind};
+use meshkeep_core::member::CLASS_MESSAGE;
 use meshkeep_core::outbox::OutboxState;
+use meshkeep_core::proto::journal::{Journal, JournalStore};
 use meshkeep_core::raw::{PT_GRP_DATA, PT_RAW_CUSTOM, RawPacket, Route};
 use meshkeep_core::record::{Content, Opened, RecordHeader};
 use meshkeep_core::{
@@ -108,27 +110,71 @@ unsafe extern "C" fn j_reset(ctx: *mut core::ffi::c_void, file: u8) -> i32 {
     0
 }
 
-fn journal_events(store: &Rc<RefCell<JStore>>) -> Vec<(u32, Vec<u8>)> {
-    let store = store.borrow();
-    let mut out = Vec::new();
-    for file in &store.files {
-        if file.len() < 16 {
-            continue;
+/// The two journal files behind the core's own journal reader.
+struct JRead(Rc<RefCell<JStore>>);
+
+impl JournalStore for JRead {
+    fn len(&mut self, file: u8) -> Result<u32, ()> {
+        let s = self.0.borrow();
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
         }
-        let mut off = 16usize;
-        while off + 6 <= file.len() {
-            let l = u16::from_le_bytes([file[off], file[off + 1]]) as usize;
-            if l < 10 || off + l > file.len() {
-                break;
-            }
-            let seq =
-                u32::from_le_bytes([file[off + 2], file[off + 3], file[off + 4], file[off + 5]]);
-            let ev = file[off + 6..off + l - 4].to_vec();
-            out.push((seq, ev));
-            off += l;
-        }
+        Ok(s.files[f].len() as u32)
     }
-    out.sort_by_key(|(seq, _)| *seq);
+
+    fn read(&mut self, file: u8, off: u32, buf: &mut [u8]) -> Result<(), ()> {
+        let s = self.0.borrow();
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        let start = off as usize;
+        let Some(src) = s.files[f].get(start..start + buf.len()) else {
+            return Err(());
+        };
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn append(&mut self, file: u8, bytes: &[u8]) -> Result<(), ()> {
+        let mut s = self.0.borrow_mut();
+        if s.fail_append {
+            return Err(());
+        }
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        s.files[f].extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn reset(&mut self, file: u8) -> Result<(), ()> {
+        let mut s = self.0.borrow_mut();
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        s.files[f].clear();
+        Ok(())
+    }
+}
+
+fn journal_events(store: &Rc<RefCell<JStore>>) -> Vec<(u32, Vec<u8>)> {
+    let mut jread = JRead(store.clone());
+    let mut rng = SimRng::derive(0x5130_0000_0000_0055, 0x55);
+    let mut journal = Journal::open(&mut jread, 64 * 1024, &mut rng).expect("journal opens");
+    let (first, next) = (journal.first(), journal.next());
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; meshkeep_core::proto::journal::MAX_EVENT];
+    for seq in first..next {
+        let len = journal
+            .read(&mut jread, seq, &mut buf)
+            .expect("journal read")
+            .expect("journal holds the sequence");
+        out.push((seq, buf[..len].to_vec()));
+    }
     out
 }
 
@@ -176,7 +222,7 @@ struct RadioNode {
 }
 
 impl RadioNode {
-    fn new(
+    fn unbooted(
         jstore: Rc<RefCell<JStore>>,
         records: Rc<RefCell<BTreeMap<RecordKeyBytes, Vec<u8>>>>,
         rng: Rc<RefCell<SimRng>>,
@@ -215,6 +261,16 @@ impl RadioNode {
             clock_taken: None,
         };
         node.platform.ctx = Rc::as_ptr(&node.rng) as *mut RefCell<SimRng> as *mut core::ffi::c_void;
+        node
+    }
+
+    fn new(
+        jstore: Rc<RefCell<JStore>>,
+        records: Rc<RefCell<BTreeMap<RecordKeyBytes, Vec<u8>>>>,
+        rng: Rc<RefCell<SimRng>>,
+        rtc_unix: u32,
+    ) -> Self {
+        let mut node = Self::unbooted(jstore, records, rng, rtc_unix);
         node.boot(0);
         node
     }
@@ -237,7 +293,7 @@ impl RadioNode {
         }
     }
 
-    fn boot(&mut self, now: u64) {
+    fn try_boot(&mut self, now: u64) -> i32 {
         self.frames.clear();
         self.pending_tx.clear();
         self.hold_persist_class = None;
@@ -248,7 +304,10 @@ impl RadioNode {
         // SAFETY: the platform points at live backing stores.
         let r = unsafe { mk_init(0, MK_ABI_MINOR, &self.platform, &mut c) };
         self.platform.journal = core::ptr::null();
-        assert_eq!(r, MK_OK, "mk_init");
+        if r != MK_OK {
+            self.core = core::ptr::null_mut();
+            return r;
+        }
         self.core = c;
         let stored: Vec<(RecordKeyBytes, Vec<u8>)> = self
             .records
@@ -265,6 +324,11 @@ impl RadioNode {
         let r = unsafe { mk_start(self.core, self.now(now)) };
         assert_eq!(r, MK_OK, "mk_start");
         self.pump(now);
+        MK_OK
+    }
+
+    fn boot(&mut self, now: u64) {
+        assert_eq!(self.try_boot(now), MK_OK, "mk_init");
         assert!(
             self.pending_tx.is_empty(),
             "no transmits at boot before the app joins"
@@ -449,6 +513,9 @@ impl RadioNode {
 
 impl SimNode for RadioNode {
     fn on_receive(&mut self, now: u64, rx: &meshkeep_sim::Rx<'_>, _rng: &mut SimRng) -> Vec<Tx> {
+        if self.core.is_null() {
+            return Vec::new();
+        }
         self.rx_log.push((now, rx.raw.to_vec()));
         // SAFETY: `c` is the node and the raw packet is valid for its length.
         let r = unsafe {
@@ -467,6 +534,9 @@ impl SimNode for RadioNode {
     }
 
     fn on_timer(&mut self, now: u64, _rng: &mut SimRng) -> Vec<Tx> {
+        if self.core.is_null() {
+            return Vec::new();
+        }
         // SAFETY: `c` is the node.
         let r = unsafe { mk_tick(self.core, self.now(now)) };
         assert_eq!(r, MK_OK, "mk_tick");
@@ -475,12 +545,18 @@ impl SimNode for RadioNode {
     }
 
     fn next_deadline(&self) -> Option<u64> {
+        if self.core.is_null() {
+            return None;
+        }
         // SAFETY: `c` is the node.
         let d = unsafe { mk_next_deadline(self.core) };
         (d != MK_NO_DEADLINE).then_some(d)
     }
 
     fn on_transmitted(&mut self, now: u64, token: u64, _rng: &mut SimRng) -> Vec<Tx> {
+        if self.core.is_null() {
+            return Vec::new();
+        }
         if token != 0 {
             let handle = (token - 1) as u32;
             let cmd = ApiCommand::Transmitted { handle }.encode(FORMAT_2).unwrap();
@@ -519,6 +595,31 @@ impl Rig {
         sim.link_both(radio, depot, LinkCfg::perfect());
         // Start the depot at time 0 and let its epoch record become durable.
         sim.run_until(1_000).unwrap();
+        Self {
+            sim,
+            radio,
+            depot,
+            jstore,
+            records,
+        }
+    }
+
+    /// A rig whose radio has not called `mk_init` yet, at simulated time 0.
+    fn unbooted(seed: u64, rtc_unix: u32) -> Self {
+        let mut sim = Sim::new(SimConfig::new(seed));
+        let keys = DepotChannelKeys::for_depot(&MemberKeys::derive(&ChannelSecret(SECRET)), DEPOT);
+        let store = MemStore::new(40, 4096).unwrap();
+        let depot = sim.add_node_with(
+            "depot",
+            DepotNode::new(keys, Vec::new(), store, None),
+            NodeOpts::default(),
+        );
+        let jstore = Rc::new(RefCell::new(JStore::default()));
+        let records = Rc::new(RefCell::new(BTreeMap::new()));
+        let rng = Rc::new(RefCell::new(SimRng::derive(seed, 0x101)));
+        let radio_node = RadioNode::unbooted(jstore.clone(), records.clone(), rng, rtc_unix);
+        let radio = sim.add_node_with("radio", radio_node, NodeOpts::default());
+        sim.link_both(radio, depot, LinkCfg::perfect());
         Self {
             sim,
             radio,
@@ -1022,7 +1123,7 @@ fn s13_1_join_send_end_then_reconnect_replays_sent_and_stored() {
 }
 
 #[test]
-fn s13_2_rebuild_after_flood_before_announcement_continues_sequences_and_attempts() {
+fn s13_2_rebuild_after_seeking_resend_continues_sequences_and_attempts() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut rig = Rig::new(0x5130_0000_0000_0002, 1_800_000_000);
     let ha = hash_of(7);
@@ -1034,8 +1135,8 @@ fn s13_2_rebuild_after_flood_before_announcement_continues_sequences_and_attempt
     let old_events = rig.journal_events();
     let old_id = hello.id;
 
-    // Run until the depot holds the flood, before the depot's HOLD
-    // announcement at 20 s after storing.
+    // Run until the depot holds the flood, then lose the link before its
+    // HOLD announcement so the radio never hears it.
     loop {
         if rig.depot_held() == 1 {
             break;
@@ -1043,21 +1144,51 @@ fn s13_2_rebuild_after_flood_before_announcement_continues_sequences_and_attempt
         assert!(rig.now() < 30_000, "depot stored the flood");
         rig.run_for(100);
     }
+    rig.link_loss(1.0);
     assert!(journal_has_state(&rig, id, OutboxState::Sent));
     assert_eq!(
         first_announcement_time(&rig, 0),
         None,
         "no announcement heard yet"
     );
-    let before_flood_tx = radio_on_air(&rig);
-    assert_eq!(before_flood_tx.len(), 1, "one flood before the rebuild");
-    assert!(before_flood_tx[0].at <= rig.now());
 
-    // Rebuild from the records map and the journal.
+    // Run until at least one seeking resend has gone out, still before any
+    // announcement is heard, then rebuild the radio.
+    let first_seek_at = loop {
+        rig.run_for(100);
+        if let Some(p) = radio_on_air(&rig)
+            .into_iter()
+            .find(|p| p.text == "first" && p.attempt > 0)
+        {
+            break p.at;
+        }
+        assert!(rig.now() < 400_000, "a seeking resend before the rebuild");
+    };
+    assert!(first_seek_at >= 180_000, "CHECK0 before seeking");
+    assert_eq!(
+        first_announcement_time(&rig, 0),
+        None,
+        "still no announcement heard"
+    );
+    let pre_attempts: Vec<u8> = radio_on_air(&rig)
+        .into_iter()
+        .filter(|p| p.text == "first")
+        .map(|p| p.attempt)
+        .collect();
+    assert_eq!(pre_attempts, vec![0, 1], "flood then one seeking resend");
+    let max_before = *pre_attempts.iter().max().unwrap();
+
+    // Rebuild from the records map and the journal after the seeking resend.
+    let before_reboot_events = rig.journal_events();
     let now = rig.now();
+    let reboot_at = now;
     rig.with_radio(|r, now| r.boot(now));
     assert_eq!(rig.now(), now);
     let after_reboot_events = rig.journal_events();
+    assert_eq!(
+        &after_reboot_events[..before_reboot_events.len()],
+        &before_reboot_events[..]
+    );
     assert_eq!(&after_reboot_events[..old_events.len()], &old_events[..]);
     assert_eq!(
         rig.journal_events()
@@ -1075,22 +1206,30 @@ fn s13_2_rebuild_after_flood_before_announcement_continues_sequences_and_attempt
     assert_eq!(hello2.next, rig.journal_events().len() as u32);
     assert_eq!(rig.radio().status().outbox_messages, 1);
 
-    // Lose the link until the first seeking resend after the rebuild, then
-    // make it lossy for the next ones.
-    rig.link_loss(1.0);
-    let mut first_seek_at = None;
-    while rig.now() < 400_000 {
-        rig.run_for(1_000);
-        let seek = radio_on_air(&rig)
+    // The link is still lost. The first resend after the rebuild must use an
+    // attempt value above every one sent before the rebuild.
+    let after_seek = loop {
+        rig.run_for(100);
+        if let Some(p) = radio_on_air(&rig)
             .into_iter()
-            .find(|p| p.text == "first" && p.attempt > 0);
-        if let Some(p) = seek {
-            first_seek_at = Some(p.at);
-            break;
+            .find(|p| p.text == "first" && p.at >= reboot_at && p.attempt > 0)
+        {
+            break p;
         }
-    }
-    let first_seek_at = first_seek_at.expect("a seeking resend after the rebuild");
-    assert!(first_seek_at >= 180_000, "CHECK0 before seeking");
+        assert!(
+            rig.now() < reboot_at + 400_000,
+            "a seeking resend after the rebuild"
+        );
+    };
+    assert!(
+        after_seek.attempt > max_before,
+        "next attempt {} is above every attempt sent before the rebuild ({max_before})",
+        after_seek.attempt
+    );
+    assert_eq!(after_seek.route, Route::Direct);
+    assert_eq!(after_seek.hops, 0);
+    assert_eq!(after_seek.sequence, id.sequence);
+    assert_eq!(after_seek.sender_epoch, id.sender_epoch);
     rig.link_loss(0.2);
 
     // Announcement and confirmation get through on the lossy link.
@@ -1123,16 +1262,11 @@ fn s13_2_rebuild_after_flood_before_announcement_continues_sequences_and_attempt
         assert_eq!(p.route, Route::Direct, "seeking resends are zero-hop");
         assert_eq!(p.hops, 0, "zero-hop");
         assert!(p.attempt > 0);
-        assert!(
-            !seen_attempts.contains(&p.attempt),
-            "no attempt value sent twice as new: {seen_attempts:?} then {}",
-            p.attempt
-        );
         seen_attempts.push(p.attempt);
     }
     assert!(
-        !seen_attempts.is_empty(),
-        "a seeking resend after the rebuild"
+        seen_attempts.len() >= 2,
+        "seeking resends before and after the rebuild"
     );
     assert_eq!(
         seen_attempts,
@@ -1166,7 +1300,7 @@ fn s13_3_rebuild_before_message_record_accepts_one_resend() {
     let cmd = send_ref_cmd(ha, reference, "once");
 
     // Hold the message record persist and cut power before it is durable.
-    rig.with_radio(|r, _now| r.hold_persist_class = Some(meshkeep_core::member::CLASS_MESSAGE));
+    rig.with_radio(|r, _now| r.hold_persist_class = Some(CLASS_MESSAGE));
     let frames = rig.send_frame(&chunk_frames(0x05, 0x12, &cmd)[0]);
     assert!(
         frames
@@ -1184,7 +1318,11 @@ fn s13_3_rebuild_before_message_record_accepts_one_resend() {
         "message record was in flight"
     );
     assert_eq!(
-        rig.records.borrow().keys().filter(|k| k[0] == 2).count(),
+        rig.records
+            .borrow()
+            .keys()
+            .filter(|k| k[0] == CLASS_MESSAGE)
+            .count(),
         0,
         "no message record in the map"
     );
@@ -1196,7 +1334,11 @@ fn s13_3_rebuild_before_message_record_accepts_one_resend() {
         "no message after rebuild"
     );
     assert_eq!(
-        rig.records.borrow().keys().filter(|k| k[0] == 9).count(),
+        rig.records
+            .borrow()
+            .keys()
+            .filter(|k| k[0] == MK_CLASS_REFS)
+            .count(),
         0,
         "no references record after rebuild"
     );
@@ -1220,12 +1362,20 @@ fn s13_3_rebuild_before_message_record_accepts_one_resend() {
         .collect();
     assert_eq!(ids.len(), 1, "one Queued after the rebuild");
     assert_eq!(
-        rig.records.borrow().keys().filter(|k| k[0] == 2).count(),
+        rig.records
+            .borrow()
+            .keys()
+            .filter(|k| k[0] == CLASS_MESSAGE)
+            .count(),
         1,
         "one message record"
     );
     assert_eq!(
-        rig.records.borrow().keys().filter(|k| k[0] == 9).count(),
+        rig.records
+            .borrow()
+            .keys()
+            .filter(|k| k[0] == MK_CLASS_REFS)
+            .count(),
         1,
         "one references record"
     );
@@ -1346,10 +1496,31 @@ fn s13_5_never_heard_a_depot_seeks_zero_hop_at_seek0_doubling_then_stored() {
 #[test]
 fn s13_6_journal_failing_from_start_blocks_all_transmits_until_recovery() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rig = Rig::new(0x5130_0000_0000_0006, 1_800_000_000);
+    let mut rig = Rig::unbooted(0x5130_0000_0000_0006, 1_800_000_000);
     let ha = hash_of(7);
-    let _hello = app_hello(&mut rig, 0x10);
+
+    // The journal store fails before the radio boots.
     rig.jstore.borrow_mut().fail_append = true;
+    let boot = rig.with_radio(|r, now| r.try_boot(now));
+    assert_eq!(
+        boot, MK_ERR_STORAGE,
+        "mk_init refuses an unwritable journal"
+    );
+    assert!(rig.radio().core.is_null(), "the core stayed off");
+    rig.run_for(80_000);
+    assert_eq!(rig.radio_tx_count(), 0, "nothing transmits with no core");
+    assert!(rig.radio().core.is_null());
+
+    // The store recovers; startup now succeeds.
+    rig.jstore.borrow_mut().fail_append = false;
+    let boot = rig.with_radio(|r, now| r.try_boot(now));
+    assert_eq!(boot, MK_OK, "mk_init after the store recovers");
+    assert!(!rig.radio().core.is_null());
+
+    // Fail again from before the join: runtime writes block transmits until
+    // the store recovers.
+    rig.jstore.borrow_mut().fail_append = true;
+    let _hello = app_hello(&mut rig, 0x10);
 
     let invite = invite_text(0, u32::MAX);
     let mut data = vec![MK_CFG_INVITE];
