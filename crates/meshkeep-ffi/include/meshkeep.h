@@ -567,6 +567,9 @@ typedef struct {
    takes a member op; companion images pass 2. More than 4 is
    `MK_ERR_ARG`. A join past the limit, or whose channel hash clashes
    with a held channel's and has a different secret, is `MK_ERR_FULL`.
+   With a `heap_budget`, each channel needs the worst case of this
+   build's member profile (`MEMBER_WORST_HEAP`: about 30 KB on 32-bit
+   ARM, 85 KB elsewhere), else `mk_init` is `MK_ERR_ARG` (spec #343).
    */
   uint32_t max_member_channels;
   /*

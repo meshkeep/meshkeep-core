@@ -672,6 +672,13 @@ impl Outbox {
             .reserve_exact(self.capacity.saturating_sub(self.messages.len()));
     }
 
+    /// Drops every message and the room kept for them. For a scratch outbox
+    /// whose messages were restored into another.
+    pub fn release_messages(&mut self) {
+        self.messages = Vec::new();
+        self.checks = Vec::new();
+    }
+
     /// Most messages held.
     pub fn capacity(&self) -> usize {
         self.capacity

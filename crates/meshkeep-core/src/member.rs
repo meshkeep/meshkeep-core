@@ -775,13 +775,7 @@ impl Member {
         self.restored_epochs = Vec::new();
         // Drop the scratch copies before restoring, so the two are never
         // held at once.
-        self.outbox = Outbox::new(
-            self.keys.clone(),
-            self.own,
-            stream,
-            self.terms.as_terms(),
-            self.outbox_timers,
-        );
+        self.outbox.release_messages();
         for (_, v) in core::mem::take(&mut self.restored_messages) {
             // Each was checked by the scratch outbox, within its capacity.
             let _ = outbox.restore(&v);
