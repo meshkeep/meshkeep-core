@@ -186,6 +186,14 @@ typedef struct mk_core mk_core;
 #define MK_CLASS_INVITE 8
 
 /*
+ Record class of a member channel's client reference list: the id is zeros
+ with the channel hash in byte 15; the value is version 1, count, then
+ `ref, id` per entry, oldest first, at most 32. Restored before `mk_start`
+ and deleted with the channel.
+ */
+#define MK_CLASS_REFS 9
+
+/*
  `mk_proto_rx` transport: USB or hardware serial.
  */
 #define MK_TRANSPORT_SERIAL 0

@@ -1214,13 +1214,49 @@ unsafe extern "C" fn c_log_lines(_: *mut c_void, _: u8, msg: *const core::ffi::c
 }
 
 fn send_cmd(channel: Option<u8>, format: u8, text: &str) -> Vec<u8> {
+    send_ref_cmd(channel, format, [0; 12], text)
+}
+
+fn send_ref_cmd(channel: Option<u8>, format: u8, reference: [u8; 12], text: &str) -> Vec<u8> {
     ApiCommand::Send {
         channel,
-        reference: [0; 12],
+        reference,
         text,
     }
     .encode(format)
     .unwrap()
+}
+
+fn client_ref(install: u64, counter: u32) -> [u8; 12] {
+    let mut r = [0u8; 12];
+    r[..8].copy_from_slice(&install.to_be_bytes());
+    r[8..].copy_from_slice(&counter.to_le_bytes());
+    r
+}
+
+fn report_cmd(all: bool, channel: Option<u8>) -> Vec<u8> {
+    ApiCommand::ReportState { all, channel }
+        .encode(FORMAT_2)
+        .unwrap()
+}
+
+fn remember_state(
+    states: &mut Vec<(meshkeep_core::MessageId, OutboxState)>,
+    id: meshkeep_core::MessageId,
+    state: OutboxState,
+) {
+    if let Some(e) = states.iter_mut().find(|(i, _)| *i == id) {
+        e.1 = state;
+    } else {
+        states.push((id, state));
+    }
+}
+
+fn state_of(
+    states: &[(meshkeep_core::MessageId, OutboxState)],
+    id: meshkeep_core::MessageId,
+) -> Option<OutboxState> {
+    states.iter().find(|(i, _)| *i == id).map(|(_, s)| *s)
 }
 
 fn transmitted_cmd(handle: u32, format: u8) -> Vec<u8> {
@@ -4613,6 +4649,715 @@ fn failed_member_delete_holds_the_invite_delete_and_reboot_is_not_stranded() {
         );
         recs.drain(c, 4_000);
         assert!(recs.keys_for(ha).is_empty());
+    }
+}
+
+// ---- client references and ReportState (S06) ----
+
+#[test]
+fn repeated_reference_queues_one_message_and_emits_queued_twice() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0001);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let reference = client_ref(0x0102_0304_0506_0708, 7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+
+        let cmd = send_ref_cmd(Some(ha), FORMAT_2, reference, "same");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let items = recs.drain_items(c, 1_000);
+        let mut queued = 0;
+        let mut id = None;
+        for it in &items {
+            if let Item::Event(e) = it
+                && let ApiEvent::Queued {
+                    channel,
+                    id: got,
+                    reference: got_ref,
+                    text,
+                    ..
+                } = decode_event(e)
+                && channel == Some(ha)
+            {
+                queued += 1;
+                id = Some(got);
+                assert_eq!(got_ref, reference);
+                assert_eq!(text, "same");
+            }
+        }
+        assert_eq!(queued, 1);
+        let id = id.expect("queued id");
+        let refs = items
+            .iter()
+            .find_map(|it| match it {
+                Item::Persist(k, v) if k[0] == MK_CLASS_REFS && k[16] == ha => {
+                    assert!(k[1..16].iter().all(|&b| b == 0));
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+            .expect("class 9 record");
+        assert_eq!(refs.len(), 2 + 30);
+        assert_eq!((refs[0], refs[1]), (1, 1));
+        assert_eq!(&refs[2..14], &reference);
+        let msg_record_at = items
+            .iter()
+            .position(|it| matches!(it, Item::Persist(k, _) if k[0] == 2 && k[16] == ha))
+            .expect("message record");
+        let refs_at = items
+            .iter()
+            .position(|it| matches!(it, Item::Persist(k, _) if k[0] == MK_CLASS_REFS))
+            .expect("refs record");
+        assert!(msg_record_at < refs_at);
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+        let (_, class, _) = next_member_tx(c, 1_000).expect("first flood");
+        assert_eq!(class, MK_TX_MEMBER);
+
+        // The same reference again queues nothing and emits Queued again.
+        let again = send_ref_cmd(Some(ha), FORMAT_2, reference, "ignored text");
+        assert_eq!(mk_command(c, ms(2_000), again.as_ptr(), again.len()), MK_OK);
+        let items = recs.drain_items(c, 2_000);
+        let queued: Vec<ApiEvent> = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Event(e) => Some(decode_event(e)),
+                _ => None,
+            })
+            .filter_map(|e| match e {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id: got,
+                    reference: got_ref,
+                    text,
+                    ..
+                } if ch == ha => Some(ApiEvent::Queued {
+                    channel: Some(ch),
+                    id: got,
+                    reference: got_ref,
+                    sender_ts: 0,
+                    text,
+                }),
+                _ => None,
+            })
+            .collect();
+        // Keep only the shape: one Queued event, same id, reference and text.
+        assert_eq!(queued.len(), 1);
+        assert!(items.iter().all(|it| !matches!(it, Item::Persist(_, _))));
+        match &queued[0] {
+            ApiEvent::Queued {
+                id: got,
+                reference: got_ref,
+                text,
+                ..
+            } => {
+                assert_eq!(*got, id);
+                assert_eq!(*got_ref, reference);
+                assert_eq!(text, "same");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+        assert!(next_member_tx(c, 2_000).is_none());
+
+        // Leaving deletes the class 9 record with the channel.
+        assert_eq!(
+            mk_configure(c, ms(3_000), MK_CFG_REMOVE_CHANNEL, &ha, 1),
+            MK_OK
+        );
+        let items = recs.drain_items(c, 3_000);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            Item::Persist(k, v) if k[0] == MK_CLASS_REFS && k[16] == ha && v.is_empty()
+        )));
+        assert!(recs.keys_for(ha).is_empty());
+    }
+}
+
+#[test]
+fn repeated_reference_after_rebuild_queues_one_message() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0002);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let reference = client_ref(0x1111_2222_3333_4444, 1);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd = send_ref_cmd(Some(ha), FORMAT_2, reference, "kept");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let items = recs.drain_items(c, 1_000);
+        let id = items
+            .iter()
+            .find_map(|it| match it {
+                Item::Event(e) => match decode_event(e) {
+                    ApiEvent::Queued {
+                        channel: Some(ch),
+                        id,
+                        ..
+                    } if ch == ha => Some(id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("queued");
+        let stored = recs.0.clone();
+        assert!(
+            stored
+                .iter()
+                .any(|(k, v)| k[0] == MK_CLASS_REFS && k[16] == ha && v.len() == 32)
+        );
+
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &stored {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        recs.0 = stored;
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+
+        let again = send_ref_cmd(Some(ha), FORMAT_2, reference, "other");
+        assert_eq!(mk_command(c, ms(2_000), again.as_ptr(), again.len()), MK_OK);
+        let items = recs.drain_items(c, 2_000);
+        let queued: Vec<ApiEvent> = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Event(e) => Some(decode_event(e)),
+                _ => None,
+            })
+            .filter_map(|e| match e {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id: got,
+                    reference: got_ref,
+                    text,
+                    ..
+                } if ch == ha => Some(ApiEvent::Queued {
+                    channel: Some(ch),
+                    id: got,
+                    reference: got_ref,
+                    sender_ts: 0,
+                    text,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queued.len(), 1);
+        match &queued[0] {
+            ApiEvent::Queued {
+                id: got,
+                reference: got_ref,
+                text,
+                ..
+            } => {
+                assert_eq!(*got, id);
+                assert_eq!(*got_ref, reference);
+                assert_eq!(text, "kept");
+            }
+            _ => unreachable!(),
+        }
+        assert!(items.iter().all(|it| !matches!(it, Item::Persist(_, _))));
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+    }
+}
+
+#[test]
+fn rebuild_before_message_record_is_durable_accepts_the_resend() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0003);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let reference = client_ref(0x2222_3333_4444_5555, 9);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd = send_ref_cmd(Some(ha), FORMAT_2, reference, "fresh");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        // Persist the stream record, then cut power when the message record
+        // is offered and before it is answered. Neither class 2 nor class 9
+        // reached the store.
+        let mut saw_message = false;
+        while let Some((kind, key, value)) = poll_one(c) {
+            if kind == MK_OUT_EVENT {
+                continue;
+            }
+            assert_eq!(kind, MK_OUT_PERSIST);
+            if key[0] == 1 && !value.is_empty() {
+                recs.0.retain(|(k, _)| *k != key);
+                recs.0.push((key, value));
+                assert_eq!(mk_persist_done(c, ms(1_000), true), MK_OK);
+                continue;
+            }
+            assert_eq!(key[0], 2);
+            saw_message = true;
+            break;
+        }
+        assert!(saw_message, "cut at the message record");
+        let stored = recs.0.clone();
+        assert!(
+            stored
+                .iter()
+                .all(|(k, _)| k[0] != 2 && k[0] != MK_CLASS_REFS)
+        );
+
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &stored {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        recs.0 = stored;
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 0);
+
+        let resend = send_ref_cmd(Some(ha), FORMAT_2, reference, "fresh");
+        assert_eq!(
+            mk_command(c, ms(2_000), resend.as_ptr(), resend.len()),
+            MK_OK
+        );
+        let items = recs.drain_items(c, 2_000);
+        assert!(items.iter().any(|it| match it {
+            Item::Event(e) => matches!(
+                decode_event(e),
+                ApiEvent::Queued { channel: Some(ch), reference: r, .. } if ch == ha && r == reference
+            ),
+            _ => false,
+        }));
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+    }
+}
+
+#[test]
+fn two_install_ids_never_match_each_other() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0004);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let r1 = client_ref(0x0101_0101_0101_0101, 5);
+    let r2 = client_ref(0x0202_0202_0202_0202, 5);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        for (i, r) in [r1, r2].into_iter().enumerate() {
+            let cmd = send_ref_cmd(Some(ha), FORMAT_2, r, "both");
+            assert_eq!(
+                mk_command(c, ms(1_000 + i as u64), cmd.as_ptr(), cmd.len()),
+                MK_OK
+            );
+            recs.drain(c, 1_000 + i as u64);
+        }
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 2);
+        // Repeating the first reference still matches only its own message.
+        let again = send_ref_cmd(Some(ha), FORMAT_2, r1, "both");
+        assert_eq!(mk_command(c, ms(2_000), again.as_ptr(), again.len()), MK_OK);
+        let items = recs.drain_items(c, 2_000);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|it| match it {
+                    Item::Event(e) => matches!(
+                        decode_event(e),
+                        ApiEvent::Queued { channel: Some(ch), reference, .. }
+                            if ch == ha && reference == r1
+                    ),
+                    _ => false,
+                })
+                .count(),
+            1
+        );
+        assert!(items.iter().all(|it| !matches!(it, Item::Persist(_, _))));
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 2);
+    }
+}
+
+#[test]
+fn thirty_third_reference_drops_the_oldest() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0005);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let install = 0x0102_0304_0506_0708;
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let mut t = 1_000u64;
+        for i in 0..33u32 {
+            let r = client_ref(install, i);
+            let cmd = send_ref_cmd(Some(ha), FORMAT_2, r, "msg");
+            assert_eq!(mk_command(c, ms(t), cmd.as_ptr(), cmd.len()), MK_OK);
+            let items = recs.drain_items(c, t);
+            let id = items
+                .iter()
+                .find_map(|it| match it {
+                    Item::Event(e) => match decode_event(e) {
+                        ApiEvent::Queued {
+                            channel: Some(ch),
+                            id,
+                            ..
+                        } if ch == ha => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("queued");
+            t += 10;
+            let disc = ApiCommand::Discard {
+                channel: Some(ha),
+                id,
+            }
+            .encode(FORMAT_2)
+            .unwrap();
+            assert_eq!(mk_command(c, ms(t), disc.as_ptr(), disc.len()), MK_OK);
+            recs.drain_items(c, t);
+            t += 10;
+        }
+        let val = recs
+            .0
+            .iter()
+            .find_map(|(k, v)| (k[0] == MK_CLASS_REFS && k[16] == ha).then_some(v))
+            .expect("class 9 record");
+        assert_eq!((val[0], val[1]), (1, 32));
+        assert_eq!(val.len(), 2 + 32 * 30);
+        for i in 0..32u32 {
+            let at = 2 + i as usize * 30;
+            assert_eq!(&val[at..at + 12], &client_ref(install, i + 1));
+        }
+
+        // A reference that was dropped is new again and queues a message.
+        let dropped = client_ref(install, 0);
+        let cmd = send_ref_cmd(Some(ha), FORMAT_2, dropped, "again");
+        assert_eq!(mk_command(c, ms(t), cmd.as_ptr(), cmd.len()), MK_OK);
+        let items = recs.drain_items(c, t);
+        assert!(items.iter().any(|it| match it {
+            Item::Event(e) => matches!(
+                decode_event(e),
+                ApiEvent::Queued { channel: Some(ch), reference, .. }
+                    if ch == ha && reference == dropped
+            ),
+            _ => false,
+        }));
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+    }
+}
+
+#[test]
+fn report_state_after_rebuild_reproduces_states() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0006);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let r1 = client_ref(0xaaaa_bbbb_cccc_dddd, 1);
+    let r2 = client_ref(0xaaaa_bbbb_cccc_dddd, 2);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let mut before: Vec<(meshkeep_core::MessageId, OutboxState)> = Vec::new();
+
+        let cmd1 = send_ref_cmd(Some(ha), FORMAT_2, r1, "alpha");
+        assert_eq!(mk_command(c, ms(1_000), cmd1.as_ptr(), cmd1.len()), MK_OK);
+        let items = recs.drain_items(c, 1_000);
+        let id1 = items
+            .iter()
+            .find_map(|it| match it {
+                Item::Event(e) => match decode_event(e) {
+                    ApiEvent::Queued {
+                        channel: Some(ch),
+                        id,
+                        ..
+                    } if ch == ha => Some(id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("id1");
+        for it in &items {
+            if let Item::Event(e) = it
+                && let ApiEvent::State {
+                    channel: Some(ch),
+                    id,
+                    state,
+                } = decode_event(e)
+                && ch == ha
+            {
+                remember_state(&mut before, id, state);
+            }
+        }
+        let (_, _, handle) = next_member_tx(c, 1_000).expect("alpha flood");
+        let handle = handle.expect("handle");
+        let trans = transmitted_cmd(handle, FORMAT_2);
+        assert_eq!(mk_command(c, ms(1_100), trans.as_ptr(), trans.len()), MK_OK);
+        let items = recs.drain_items(c, 1_100);
+        for it in &items {
+            if let Item::Event(e) = it
+                && let ApiEvent::State {
+                    channel: Some(ch),
+                    id,
+                    state,
+                } = decode_event(e)
+                && ch == ha
+            {
+                remember_state(&mut before, id, state);
+            }
+        }
+
+        let cmd2 = send_ref_cmd(Some(ha), FORMAT_2, r2, "beta");
+        assert_eq!(mk_command(c, ms(2_000), cmd2.as_ptr(), cmd2.len()), MK_OK);
+        let items = recs.drain_items(c, 2_000);
+        let id2 = items
+            .iter()
+            .find_map(|it| match it {
+                Item::Event(e) => match decode_event(e) {
+                    ApiEvent::Queued {
+                        channel: Some(ch),
+                        id,
+                        ..
+                    } if ch == ha => Some(id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("id2");
+        for it in &items {
+            if let Item::Event(e) = it
+                && let ApiEvent::State {
+                    channel: Some(ch),
+                    id,
+                    state,
+                } = decode_event(e)
+                && ch == ha
+            {
+                remember_state(&mut before, id, state);
+            }
+        }
+        assert_eq!(state_of(&before, id1), Some(OutboxState::Sent));
+        assert_eq!(state_of(&before, id2), Some(OutboxState::Queued));
+
+        // Rebuild from records alone, then ask for the state report.
+        let stored = recs.0.clone();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &stored {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        recs.0 = stored;
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let rep = report_cmd(false, Some(ha));
+        assert_eq!(mk_command(c, ms(3_000), rep.as_ptr(), rep.len()), MK_OK);
+        let items = recs.drain_items(c, 3_000);
+        let events: Vec<ApiEvent> = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Event(e) => Some(decode_event(e)),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            events.first(),
+            Some(ApiEvent::Channel {
+                channel: Some(ch),
+                invite_version: 1,
+                valid_from: 0,
+                valid_until: u32::MAX,
+                depots,
+                name,
+            }) if *ch == ha && depots == &alloc::vec![DEPOT] && name == "Test"
+        ));
+        let mut reported_states: Vec<(meshkeep_core::MessageId, OutboxState)> = Vec::new();
+        let mut queued_ids = Vec::new();
+        let mut i = 1;
+        while let Some(ApiEvent::Queued {
+            channel: Some(ch),
+            id,
+            reference,
+            sender_ts: _,
+            text,
+        }) = events.get(i)
+        {
+            assert_eq!(*ch, ha);
+            queued_ids.push((*id, *reference, text.clone()));
+            let Some(ApiEvent::State {
+                channel: Some(ch),
+                id: state_id,
+                state,
+            }) = events.get(i + 1)
+            else {
+                panic!("Queued must be followed by State: {:?}", events);
+            };
+            assert_eq!((*ch, *state_id), (ha, *id));
+            remember_state(&mut reported_states, *id, *state);
+            i += 2;
+        }
+        assert_eq!(queued_ids.len(), 2);
+        assert!(queued_ids.contains(&(id1, r1, "alpha".into())));
+        assert!(queued_ids.contains(&(id2, r2, "beta".into())));
+        assert_eq!(reported_states, before);
+        let refs_at = events
+            .iter()
+            .position(|e| matches!(e, ApiEvent::References { .. }))
+            .expect("References");
+        assert!(matches!(
+            &events[refs_at],
+            ApiEvent::References { channel: Some(ch), references }
+                if *ch == ha && references == &alloc::vec![(r1, id1), (r2, id2)]
+        ));
+        assert!(i <= refs_at);
+        assert!(matches!(
+            events.last(),
+            Some(ApiEvent::ReportDone {
+                all: false,
+                channel: Some(ch),
+            }) if *ch == ha
+        ));
+        assert!(!events.iter().any(|e| matches!(e, ApiEvent::StorageFault)));
+
+        // ReportState all carries the same per-channel report and closes with
+        // all = 1.
+        let rep_all = report_cmd(true, None);
+        assert_eq!(
+            mk_command(c, ms(4_000), rep_all.as_ptr(), rep_all.len()),
+            MK_OK
+        );
+        let items = recs.drain_items(c, 4_000);
+        let events: Vec<ApiEvent> = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Event(e) => Some(decode_event(e)),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            events.last(),
+            Some(ApiEvent::ReportDone {
+                all: true,
+                channel: Some(0),
+            })
+        ));
+    }
+}
+
+#[test]
+fn refused_send_carries_the_reference() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0007);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let reference = client_ref(0x3333_4444_5555_6666, 12);
+    let text = "x".repeat(200);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd = send_ref_cmd(Some(ha), FORMAT_2, reference, &text);
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let items = recs.drain_items(c, 1_000);
+        assert!(items.iter().any(|it| match it {
+            Item::Event(e) => matches!(
+                decode_event(e),
+                ApiEvent::Refused { channel: Some(ch), reference: r, .. }
+                    if ch == ha && r == reference
+            ),
+            _ => false,
+        }));
+        assert!(items.iter().all(|it| !matches!(it, Item::Persist(_, _))));
     }
 }
 
