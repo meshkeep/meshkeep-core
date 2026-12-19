@@ -38,8 +38,8 @@ use crate::rt::PlatformRng;
 use crate::store::{CCeilings, CStorage, Log, Shared};
 use crate::{
     CLASS_DEPOT, MK_CFG_DEPOT_CHANNEL, MK_CFG_DEPOT_REMOVE, MK_CFG_INVITE, MK_CFG_REMOVE_CHANNEL,
-    MK_ERR_ARG, MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT, MK_ERR_STATE, MK_ERR_STORAGE,
-    MK_ERR_VERSION, MK_OUT_EVENT, MK_OUT_PERSIST, MK_TX_MEMBER as TX_MEMBER,
+    MK_CLASS_INVITE, MK_ERR_ARG, MK_ERR_BUFFER, MK_ERR_FULL, MK_ERR_INPUT, MK_ERR_STATE,
+    MK_ERR_STORAGE, MK_ERR_VERSION, MK_OUT_EVENT, MK_OUT_PERSIST, MK_TX_MEMBER as TX_MEMBER,
 };
 
 /// Map a core error to the ABI code. Variants a newer core adds are input
@@ -100,7 +100,7 @@ struct Chan {
 
 struct MemberSlot {
     hash: u8,
-    secret: ChannelSecret,
+    invite: Invite,
     member: Box<Member>,
 }
 
@@ -137,6 +137,16 @@ pub struct Node<R: RngCore> {
     /// Member records: with the member role the keys keep the channel hash
     /// in id byte 15 until they are given to a member.
     member_records: Vec<(RecordKey, Vec<u8>)>,
+    /// Restored class 8 invite records, kept until `start` builds members.
+    invite_records: Vec<(u8, Invite)>,
+    /// A restored invite record of a newer version was refused: `start`
+    /// refuses the whole node as it does for newer member records.
+    invite_newer: bool,
+    /// Keys of stored records of the member channels (classes 1 to 3, 8 and
+    /// 9), for the deletes a leave queues.
+    record_keys: Vec<[u8; 17]>,
+    /// Latest time any call reported, for `poll_output` (which takes none).
+    last_now: Now,
     /// Member channels in slot order (`max_member_channels` 1 to 4).
     members: Vec<MemberSlot>,
     /// Next member channel to ask for a transmit, for round-robin.
@@ -173,6 +183,10 @@ impl<R: RngCore> Node<R> {
             member_secret: None,
             member_hash: None,
             member_records: Vec::new(),
+            invite_records: Vec::new(),
+            invite_newer: false,
+            record_keys: Vec::new(),
+            last_now: Now::new(0, None),
             members: Vec::new(),
             member_tx_next: 0,
             depot_records: Vec::new(),
@@ -221,6 +235,7 @@ impl<R: RngCore> Node<R> {
                     // member sees the key without it.
                     self.member_records.retain(|(k, _)| k != key);
                     self.member_records.push((*key, value.to_vec()));
+                    self.note_record_key(key_bytes(key.class, &key.id), true);
                     let hash = key.id[15];
                     let mut clean = *key;
                     clean.id[15] = 0;
@@ -247,6 +262,40 @@ impl<R: RngCore> Node<R> {
                 }
                 Ok(())
             }
+            MK_CLASS_INVITE => {
+                if !self.member_role() {
+                    return Err(self.fail(MK_ERR_INPUT));
+                }
+                let Some((&version, body)) = value.split_first() else {
+                    return Err(self.fail(MK_ERR_INPUT));
+                };
+                if version > 1 {
+                    // Keep it (the host holds the record) and report a newer
+                    // version, as for the member records.
+                    self.invite_newer = true;
+                    self.note_record_key(key_bytes(key.class, &key.id), true);
+                    return Err(self.fail(MK_ERR_VERSION));
+                }
+                if version == 0 {
+                    return Err(self.fail(MK_ERR_INPUT));
+                }
+                let text = match core::str::from_utf8(body) {
+                    Ok(t) => t,
+                    Err(_) => return Err(self.fail(MK_ERR_INPUT)),
+                };
+                let invite = match Invite::from_text(text) {
+                    Ok(i) => i,
+                    Err(e) => return Err(self.fail(code(&e))),
+                };
+                let hash = key.id[15];
+                if meshkeep_core::channel_hash(&invite.secret) != hash {
+                    return Err(self.fail(MK_ERR_INPUT));
+                }
+                self.invite_records.retain(|(h, _)| *h != hash);
+                self.invite_records.push((hash, invite));
+                self.note_record_key(key_bytes(key.class, &key.id), true);
+                Ok(())
+            }
             CLASS_DEPOT => {
                 let p = DepotPersist::from_bytes(value).map_err(|e| self.fail(code(&e)))?;
                 let id = DepotId([key.id[0], key.id[1], key.id[2], key.id[3]]);
@@ -260,10 +309,45 @@ impl<R: RngCore> Node<R> {
 
     /// Arms the machines. Depots read the clock on their first call.
     pub fn start(&mut self, now: Now) -> Result<(), i32> {
+        self.last_now = now;
         if self.started.is_some() {
             return Err(self.fail(MK_ERR_STATE));
         }
         if self.member_role() {
+            if self.invite_newer {
+                let c = MK_ERR_VERSION;
+                self.counters.last_error = c;
+                return Err(c);
+            }
+            // Each restored invite builds its member before its records are
+            // given to it. An invite configured before start still works and
+            // persists nothing.
+            let invites = core::mem::take(&mut self.invite_records);
+            for (hash, invite) in invites {
+                let terms = invite_terms(&invite);
+                if let Some(i) = self.members.iter().position(|s| s.hash == hash) {
+                    if self.members[i].invite.secret.0 != invite.secret.0 {
+                        let c = MK_ERR_FULL;
+                        self.counters.last_error = c;
+                        return Err(c);
+                    }
+                    let m = self.build_member_for(hash, &invite, terms);
+                    self.members[i].invite = invite;
+                    self.members[i].member = m;
+                } else {
+                    if self.members.len() >= self.max_member_channels {
+                        let c = MK_ERR_FULL;
+                        self.counters.last_error = c;
+                        return Err(c);
+                    }
+                    let m = self.build_member_for(hash, &invite, terms);
+                    self.members.push(MemberSlot {
+                        hash,
+                        invite,
+                        member: m,
+                    });
+                }
+            }
             for i in 0..self.members.len() {
                 if let Err(e) = self.members[i].member.start(now, &mut self.rng) {
                     let c = code(&e);
@@ -296,11 +380,12 @@ impl<R: RngCore> Node<R> {
     /// Each kind has its own frame: inlined together they once made a frame
     /// of about 7 KB, which overflowed the 8 KB ESP32 loop task (issue 296).
     pub fn configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        self.last_now = now;
         let r = match kind {
             MK_CFG_INVITE => self.set_invite(now, bytes),
-            // The member's leave, which this node does not do yet. It never
-            // touches depot channels: those go by kind 4 only.
-            MK_CFG_REMOVE_CHANNEL => Err(MK_ERR_INPUT),
+            // The member's leave. It never touches depot channels: those go
+            // by kind 4 only.
+            MK_CFG_REMOVE_CHANNEL => self.remove_member(bytes),
             _ => return self.configure_depot(now, kind, bytes),
         };
         r.map_err(|c| self.fail(c))
@@ -340,18 +425,21 @@ impl<R: RngCore> Node<R> {
         if self.member_role() {
             let hash = meshkeep_core::channel_hash(&invite.secret);
             if let Some(i) = self.members.iter().position(|s| s.hash == hash) {
-                if self.members[i].secret.0 != invite.secret.0 {
+                if self.members[i].invite.secret.0 != invite.secret.0 {
                     return Err(MK_ERR_FULL);
                 }
                 if self.started.is_none() {
                     let m = self.build_member_for(hash, &invite, terms);
                     self.members[i].member = m;
+                    self.members[i].invite = invite;
                     return Ok(());
                 }
                 self.members[i]
                     .member
                     .invite_changed(now, terms, &mut self.rng)
                     .map_err(|e| code(&e))?;
+                self.members[i].invite = invite.clone();
+                self.queue_invite_outputs(hash, &invite);
                 return Ok(());
             }
             if self.members.len() >= self.max_member_channels {
@@ -364,9 +452,12 @@ impl<R: RngCore> Node<R> {
             }
             self.members.push(MemberSlot {
                 hash,
-                secret: invite.secret,
+                invite: invite.clone(),
                 member: m,
             });
+            if self.started.is_some() {
+                self.queue_invite_outputs(hash, &invite);
+            }
             return Ok(());
         }
         if let Some(secret) = &self.member_secret {
@@ -391,6 +482,156 @@ impl<R: RngCore> Node<R> {
         self.member_secret = Some(invite.secret);
         self.member = Some(m);
         Ok(())
+    }
+
+    /// Queues the invite record then the `Channel` event for it.
+    fn queue_invite_outputs(&mut self, hash: u8, invite: &Invite) {
+        let key = invite_record_key(hash);
+        let value = invite_record_value(invite);
+        self.note_record_key(key, true);
+        self.out.push_back(Held {
+            out: Output {
+                kind: MK_OUT_PERSIST,
+                key,
+                value,
+            },
+            src: Src::None,
+        });
+        let value = ApiEvent::Channel {
+            channel: Some(hash),
+            invite_version: invite.version,
+            valid_from: invite.valid_from,
+            valid_until: invite.valid_until,
+            depots: invite.depots.to_vec(),
+            name: alloc::string::String::from(invite.event_name.as_str()),
+        }
+        .encode();
+        self.out.push_back(Held {
+            out: Output {
+                kind: MK_OUT_EVENT,
+                key: [0; 17],
+                value,
+            },
+            src: Src::None,
+        });
+    }
+
+    fn note_record_key(&mut self, key: [u8; 17], present: bool) {
+        if present {
+            if !self.record_keys.contains(&key) {
+                self.record_keys.push(key);
+            }
+        } else {
+            self.record_keys.retain(|k| *k != key);
+        }
+    }
+
+    /// Drops a member channel and queues a delete (empty value) for every
+    /// class 1 to 3, 8 and 9 record it had, then `ChannelRemoved`. An unknown
+    /// hash is `Ok` with nothing queued.
+    #[inline(never)]
+    fn remove_member(&mut self, bytes: &[u8]) -> Result<(), i32> {
+        if !self.member_role() {
+            return Err(MK_ERR_INPUT);
+        }
+        let [hash] = bytes else {
+            return Err(MK_ERR_INPUT);
+        };
+        let hash = *hash;
+        let Some(idx) = self.members.iter().position(|s| s.hash == hash) else {
+            return Ok(());
+        };
+        self.members.remove(idx);
+        if self.member_tx_next >= self.members.len() {
+            self.member_tx_next = 0;
+        }
+        match self.inflight {
+            Some(Src::Slot(i)) if usize::from(i) == idx => self.inflight = Some(Src::None),
+            Some(Src::Slot(i)) if usize::from(i) > idx => {
+                self.inflight = Some(Src::Slot(i - 1));
+            }
+            _ => {}
+        }
+        let held_slot = match self.held_out.as_ref() {
+            Some(Held {
+                src: Src::Slot(i), ..
+            }) => Some(usize::from(*i)),
+            _ => None,
+        };
+        if let Some(i) = held_slot {
+            if i == idx {
+                self.held_out = None;
+            } else if i > idx
+                && let Some(Held { src, .. }) = self.held_out.as_mut()
+            {
+                *src = Src::Slot((i - 1) as u8);
+            }
+        }
+        self.member_records.retain(|(k, _)| k.id[15] != hash);
+        self.invite_records.retain(|(h, _)| *h != hash);
+        let mut deletes = Vec::new();
+        self.record_keys.retain(|k| {
+            let member_class = matches!(k[0], 1..=3 | 8 | 9);
+            if member_class && k[16] == hash {
+                deletes.push(*k);
+                false
+            } else {
+                true
+            }
+        });
+        for key in deletes {
+            self.out.push_back(Held {
+                out: Output {
+                    kind: MK_OUT_PERSIST,
+                    key,
+                    value: Vec::new(),
+                },
+                src: Src::None,
+            });
+        }
+        let value = ApiEvent::ChannelRemoved {
+            channel: Some(hash),
+        }
+        .encode();
+        self.out.push_back(Held {
+            out: Output {
+                kind: MK_OUT_EVENT,
+                key: [0; 17],
+                value,
+            },
+            src: Src::None,
+        });
+        Ok(())
+    }
+
+    /// Applies an invite update heard on air: rewrites the class 8 record
+    /// with the new version and emits `Channel` again. Updates that are not
+    /// newer than the held invite are ignored.
+    fn accept_invite_update(&mut self, idx: usize, u: &meshkeep_core::record::InviteUpdate) {
+        let Some(slot) = self.members.get_mut(idx) else {
+            return;
+        };
+        let update = meshkeep_core::InviteUpdate {
+            version: u.invite_version,
+            valid_until: u.valid_until,
+            depots: u.depots.clone(),
+        };
+        let mut updated = slot.invite.clone();
+        if !updated.apply_update(&update) {
+            return;
+        }
+        let terms = invite_terms(&updated);
+        if slot
+            .member
+            .invite_changed(self.last_now, terms, &mut self.rng)
+            .is_err()
+        {
+            return;
+        }
+        slot.invite = updated;
+        let invite = slot.invite.clone();
+        let hash = slot.hash;
+        self.queue_invite_outputs(hash, &invite);
     }
 
     #[inline(never)]
@@ -603,6 +844,7 @@ impl<R: RngCore> Node<R> {
     }
 
     pub fn command(&mut self, now: Now, cmd: &[u8]) -> Result<(), i32> {
+        self.last_now = now;
         if self.started.is_none() {
             return Err(self.fail(MK_ERR_STATE));
         }
@@ -678,6 +920,7 @@ impl<R: RngCore> Node<R> {
 
     /// Every raw packet the radio decoded. True if a role took it.
     pub fn on_rx(&mut self, now: Now, raw: &[u8], snr_x4: i8, rssi: i16) -> Result<bool, i32> {
+        self.last_now = now;
         if self.started.is_none() {
             return Err(self.fail(MK_ERR_STATE));
         }
@@ -730,6 +973,7 @@ impl<R: RngCore> Node<R> {
     }
 
     pub fn tick(&mut self, now: Now) -> Result<(), i32> {
+        self.last_now = now;
         if self.started.is_none() {
             return Err(self.fail(MK_ERR_STATE));
         }
@@ -868,6 +1112,7 @@ impl<R: RngCore> Node<R> {
                                 let src = match slot {
                                     Some(i) => {
                                         kb[16] = self.members[usize::from(i)].hash;
+                                        self.note_record_key(kb, !value.is_empty());
                                         Src::Slot(i)
                                     }
                                     None => Src::Member,
@@ -882,6 +1127,11 @@ impl<R: RngCore> Node<R> {
                                 })
                             }
                             MemberOutput::Event(e) => {
+                                if let (Some(i), meshkeep_core::MemberEvent::InviteUpdate(u)) =
+                                    (slot, &e)
+                                {
+                                    self.accept_invite_update(usize::from(i), u);
+                                }
                                 let value = match slot {
                                     Some(i) => encode_member_event(
                                         &e,
@@ -923,6 +1173,7 @@ impl<R: RngCore> Node<R> {
     }
 
     pub fn persist_done(&mut self, now: Now, ok: bool) -> Result<(), i32> {
+        self.last_now = now;
         let Some(src) = self.inflight.take() else {
             return Ok(());
         };
@@ -953,6 +1204,7 @@ impl<R: RngCore> Node<R> {
     /// The next packet for the radio, in transmit order. Nothing while an
     /// output waits or a persist is unanswered.
     pub fn poll_transmit(&mut self, now: Now, cap: usize) -> Result<Option<Tx>, i32> {
+        self.last_now = now;
         if self.started.is_none() {
             return Err(self.fail(MK_ERR_STATE));
         }
@@ -1154,6 +1406,38 @@ pub struct ChannelInfo {
     pub oldest_s: u32,
     pub path_count: u8,
     pub digest: [u8; 4],
+}
+
+/// The terms a member runs under from an invite.
+fn invite_terms(invite: &Invite) -> MemberTerms {
+    let region = if invite.region.is_empty() {
+        None
+    } else {
+        meshkeep_core::region_key(&invite.region).ok()
+    };
+    MemberTerms {
+        depots: invite.depots.to_vec(),
+        valid_from: invite.valid_from,
+        valid_until: invite.valid_until,
+        region,
+    }
+}
+
+/// The class 8 record key: zeros with the channel hash in id byte 15.
+fn invite_record_key(hash: u8) -> [u8; 17] {
+    let mut k = [0u8; 17];
+    k[0] = MK_CLASS_INVITE;
+    k[16] = hash;
+    k
+}
+
+/// The class 8 record value: version 1 then the invite text.
+fn invite_record_value(invite: &Invite) -> Vec<u8> {
+    let text = invite.to_text();
+    let mut v = Vec::with_capacity(1 + text.len());
+    v.push(1);
+    v.extend_from_slice(text.as_bytes());
+    v
 }
 
 /// A depot channel's record key: the class and the depot ID, then zeros.

@@ -992,6 +992,12 @@ fn ms(t: u64) -> mk_now {
 #[derive(Default)]
 struct Records(Vec<([u8; MK_KEY_LEN], Vec<u8>)>);
 
+#[derive(Debug)]
+enum Item {
+    Persist([u8; MK_KEY_LEN], Vec<u8>),
+    Event(Vec<u8>),
+}
+
 impl Records {
     /// Answers every persist `ok`, keeping or deleting the record.
     unsafe fn drain(&mut self, c: *mut mk_core, t: u64) -> usize {
@@ -1039,6 +1045,52 @@ impl Records {
     fn get(&self, class: u8) -> Option<&Vec<u8>> {
         self.0.iter().find(|(k, _)| k[0] == class).map(|(_, v)| v)
     }
+
+    /// Like [`Self::drain`], keeping the order and every item.
+    unsafe fn drain_items(&mut self, c: *mut mk_core, t: u64) -> Vec<Item> {
+        let mut items = Vec::new();
+        let (mut kind, mut key, mut len) = (0u8, [0u8; MK_KEY_LEN], 0usize);
+        let mut buf = [0u8; MK_RECORD_MAX];
+        loop {
+            // SAFETY: the buffers are valid for their lengths.
+            let r = unsafe {
+                mk_poll_output(
+                    c,
+                    &mut kind,
+                    key.as_mut_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut len,
+                )
+            };
+            assert!(r >= 0);
+            if r == 0 {
+                return items;
+            }
+            if kind == MK_OUT_EVENT {
+                items.push(Item::Event(buf[..len].to_vec()));
+                continue;
+            }
+            assert_eq!(kind, MK_OUT_PERSIST);
+            let value = buf[..len].to_vec();
+            self.0.retain(|(k, _)| *k != key);
+            if !value.is_empty() {
+                self.0.push((key, value.clone()));
+            }
+            items.push(Item::Persist(key, value));
+            // SAFETY: `c` is the node.
+            assert_eq!(unsafe { mk_persist_done(c, ms(t), true) }, MK_OK);
+        }
+    }
+
+    /// Stored keys of the member classes for a channel hash, in store order.
+    fn keys_for(&self, hash: u8) -> Vec<[u8; MK_KEY_LEN]> {
+        self.0
+            .iter()
+            .filter(|(k, _)| matches!(k[0], 1..=3 | 8 | 9) && k[16] == hash)
+            .map(|(k, _)| *k)
+            .collect()
+    }
 }
 
 fn role_platform(seed: &mut Xorshift, max_member_channels: u32) -> mk_platform {
@@ -1079,8 +1131,86 @@ fn invite_window_for(secret: [u8; 16], valid_from: u32, valid_until: u32) -> all
     .to_text()
 }
 
+fn invite_text_with(
+    secret: [u8; 16],
+    version: u16,
+    valid_from: u32,
+    valid_until: u32,
+    depots: &[DepotId],
+) -> alloc::string::String {
+    let mut ds = heapless::Vec::new();
+    for d in depots {
+        ds.push(*d).unwrap();
+    }
+    Invite {
+        version,
+        secret: ChannelSecret(secret),
+        valid_from,
+        valid_until,
+        depots: ds,
+        region: heapless::String::new(),
+        event_name: heapless::String::try_from("Test").unwrap(),
+        espnow_channel: None,
+    }
+    .to_text()
+}
+
+fn invite_update_packet(
+    secret: [u8; 16],
+    version: u16,
+    valid_until: u32,
+    depots: &[DepotId],
+    sequence: u32,
+) -> Vec<u8> {
+    let keys = MemberKeys::derive(&ChannelSecret(secret));
+    let mut ds = heapless::Vec::new();
+    for d in depots {
+        ds.push(*d).unwrap();
+    }
+    let hdr = meshkeep_core::RecordHeader {
+        version: 1,
+        kind: 3,
+        attempt: 0,
+        sender_prefix: [0x91, 0x92, 0x93, 0x94],
+        sender_epoch: 7,
+        sequence,
+        timestamp: 1_800_000_000,
+    };
+    let rec = meshkeep_core::record::build(
+        &keys,
+        &hdr,
+        &meshkeep_core::Content::InviteUpdate(meshkeep_core::record::InviteUpdate {
+            invite_version: version,
+            valid_until,
+            depots: ds,
+        }),
+    )
+    .unwrap();
+    let payload = channel::seal(&keys, &rec).unwrap();
+    RawPacket {
+        route: Route::Flood,
+        payload_type: PT_GRP_DATA,
+        path: Path::from_wire(1, &[0xAA]).unwrap(),
+        payload,
+    }
+    .encode()
+    .unwrap()
+    .to_vec()
+}
+
 fn hash_of(secret: u8) -> u8 {
     meshkeep_core::channel_hash(&ChannelSecret([secret; 16]))
+}
+
+static LOG_LINES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "C" fn c_log_lines(_: *mut c_void, _: u8, msg: *const core::ffi::c_char, len: usize) {
+    // SAFETY: the library passes `len` readable bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(msg.cast::<u8>(), len) }.to_vec();
+    LOG_LINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(bytes);
 }
 
 fn send_cmd(channel: Option<u8>, format: u8, text: &str) -> Vec<u8> {
@@ -3143,6 +3273,473 @@ fn hello_clock_reads_0_1_2_and_ops_work_on_every_transport() {
         assert_eq!(hello_clock(&r), 2);
         let r = ask_now(c, &mut recs, rtc, 1, MK_TRANSPORT_SERIAL, &hello);
         assert_eq!(hello_clock(&r), 2);
+    }
+}
+
+#[test]
+fn invite_record_lets_a_channel_and_outbox_survive_a_rebuild() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0312_0000_0001);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        let items = recs.drain_items(c, 0);
+        let pi = items
+            .iter()
+            .position(|it| {
+                matches!(it, Item::Persist(k, v)
+                    if k[0] == MK_CLASS_INVITE && k[16] == ha && v.first() == Some(&1))
+            })
+            .expect("the invite record");
+        let ci = items
+            .iter()
+            .position(|it| {
+                matches!(it, Item::Event(e)
+                    if matches!(decode_event(e), ApiEvent::Channel { channel: Some(ch), invite_version: 1, .. } if ch == ha))
+            })
+            .expect("the Channel event");
+        assert!(pi < ci, "the invite record is queued before Channel");
+        match &items[pi] {
+            Item::Persist(key, value) => {
+                assert_eq!(key[0], MK_CLASS_INVITE);
+                assert!(key[1..16].iter().all(|&b| b == 0));
+                assert_eq!(key[16], ha);
+                assert_eq!(value[0], 1);
+                assert_eq!(&value[1..], invite.as_bytes());
+            }
+            _ => unreachable!(),
+        }
+        match &items[ci] {
+            Item::Event(e) => match decode_event(e) {
+                ApiEvent::Channel {
+                    channel,
+                    invite_version,
+                    valid_from,
+                    valid_until,
+                    depots,
+                    name,
+                } => {
+                    assert_eq!(channel, Some(ha));
+                    assert_eq!((invite_version, valid_from, valid_until), (1, 0, u32::MAX));
+                    assert_eq!(depots, alloc::vec![DEPOT]);
+                    assert_eq!(name, "Test");
+                }
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+
+        let cmd = send_cmd(Some(ha), FORMAT_2, "kept");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_000, &mut events);
+        let id1 = events
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued");
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+
+        // Rebuild from the persisted records alone, no configure call.
+        let stored = recs.0.clone();
+        assert!(stored.iter().any(|(k, _)| k[0] == 8 && k[16] == ha));
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &stored {
+            assert_eq!(
+                mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()),
+                MK_OK,
+                "restore key {k:02x?}"
+            );
+        }
+        recs.0 = stored;
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        let mut ev2 = Vec::new();
+        recs.drain_into(c, 0, &mut ev2);
+        let mut st2 = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st2), MK_OK);
+        assert_eq!(st2.outbox_messages, 1);
+        assert!(ev2.iter().any(|e| matches!(
+            decode_event(e),
+            ApiEvent::State { channel: Some(ch), id, state: OutboxState::Queued } if ch == ha && id == id1
+        )));
+
+        // The channel is there and its stream continues.
+        let cmd2 = send_cmd(Some(ha), FORMAT_2, "next");
+        assert_eq!(mk_command(c, ms(5_000), cmd2.as_ptr(), cmd2.len()), MK_OK);
+        let mut ev3 = Vec::new();
+        recs.drain_into(c, 5_000, &mut ev3);
+        let id2 = ev3
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued after rebuild");
+        assert_eq!(id2.sender_epoch, id1.sender_epoch);
+        assert_eq!(id2.sequence, id1.sequence + 1);
+    }
+}
+
+#[test]
+fn on_air_invite_update_rewrites_record_and_survives_rebuild() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0312_0000_0002);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let ha = hash_of(7);
+    let extra = DepotId([5, 6, 7, 8]);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let upd = invite_update_packet([7; 16], 2, 1_900_000_000, &[DEPOT, extra], 1);
+        assert_eq!(
+            mk_rx(c, ms(100), upd.as_ptr(), upd.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        let items = recs.drain_items(c, 100);
+        let pi = items
+            .iter()
+            .position(
+                |it| matches!(it, Item::Persist(k, _) if k[0] == MK_CLASS_INVITE && k[16] == ha),
+            )
+            .expect("rewritten invite record");
+        match &items[pi] {
+            Item::Persist(_, value) => {
+                assert_eq!(value[0], 1);
+                let text = core::str::from_utf8(&value[1..]).unwrap();
+                let inv = Invite::from_text(text).unwrap();
+                assert_eq!(inv.version, 2);
+                assert_eq!(inv.valid_until, 1_900_000_000);
+                assert_eq!(inv.depots.as_slice(), &[DEPOT, extra]);
+            }
+            _ => unreachable!(),
+        }
+        let ci = items
+            .iter()
+            .position(|it| {
+                matches!(it, Item::Event(e)
+                    if matches!(decode_event(e), ApiEvent::Channel { channel: Some(ch), invite_version: 2, .. } if ch == ha))
+            })
+            .expect("Channel after update");
+        assert!(pi < ci);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            Item::Event(e) if matches!(decode_event(e), ApiEvent::InviteUpdate { version: 2, .. })
+        )));
+
+        // Rebuild from the records alone: the new version is held.
+        let stored = recs.0.clone();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &stored {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        recs.0 = stored;
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+
+        // The version already held on air changes nothing.
+        let same = invite_update_packet([7; 16], 2, 1_900_000_000, &[DEPOT, extra], 2);
+        assert_eq!(
+            mk_rx(c, ms(200), same.as_ptr(), same.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        let items2 = recs.drain_items(c, 200);
+        assert!(
+            !items2
+                .iter()
+                .any(|it| matches!(it, Item::Persist(k, _) if k[0] == MK_CLASS_INVITE))
+        );
+        assert!(!items2.iter().any(|it| matches!(
+            it,
+            Item::Event(e) if matches!(decode_event(e), ApiEvent::Channel { .. })
+        )));
+
+        // A newer one is accepted and recorded.
+        let next = invite_update_packet([7; 16], 3, 1_950_000_000, &[DEPOT], 3);
+        assert_eq!(
+            mk_rx(c, ms(300), next.as_ptr(), next.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        let items3 = recs.drain_items(c, 300);
+        assert!(items3.iter().any(|it| match it {
+            Item::Persist(k, v) if k[0] == MK_CLASS_INVITE => {
+                Invite::from_text(core::str::from_utf8(&v[1..]).unwrap())
+                    .unwrap()
+                    .version
+                    == 3
+            }
+            _ => false,
+        }));
+        assert!(items3.iter().any(|it| matches!(
+            it,
+            Item::Event(e) if matches!(decode_event(e), ApiEvent::Channel { invite_version: 3, .. })
+        )));
+    }
+}
+
+#[test]
+fn leave_deletes_every_record_of_that_channel_and_none_of_other() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0312_0000_0003);
+    let platform = role_platform(&mut seed, 2);
+    let invite_a = invite_for([7; 16]);
+    let invite_b = invite_for([8; 16]);
+    let ha = hash_of(7);
+    let hb = hash_of(8);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        for (inv, t) in [(&invite_a, 0u64), (&invite_b, 0u64)] {
+            assert_eq!(
+                mk_configure(c, ms(t), MK_CFG_INVITE, inv.as_ptr(), inv.len()),
+                MK_OK
+            );
+        }
+        recs.drain(c, 0);
+        for (ch, text, t) in [(ha, "alpha", 1_000u64), (hb, "beta", 1_001)] {
+            let cmd = send_cmd(Some(ch), FORMAT_2, text);
+            assert_eq!(mk_command(c, ms(t), cmd.as_ptr(), cmd.len()), MK_OK);
+            recs.drain(c, t);
+        }
+        let stored_a = recs.keys_for(ha);
+        let stored_b: Vec<([u8; MK_KEY_LEN], Vec<u8>)> = recs
+            .0
+            .iter()
+            .filter(|(k, _)| matches!(k[0], 1..=3 | 8 | 9) && k[16] == hb)
+            .cloned()
+            .collect();
+        assert!(stored_a.iter().any(|k| k[0] == 1));
+        assert!(stored_a.iter().any(|k| k[0] == 2));
+        assert!(stored_a.iter().any(|k| k[0] == 8));
+        assert!(stored_b.iter().any(|(k, _)| k[0] == 8));
+
+        assert_eq!(
+            mk_configure(c, ms(2_000), MK_CFG_REMOVE_CHANNEL, &ha, 1),
+            MK_OK
+        );
+        let items = recs.drain_items(c, 2_000);
+        let mut deletes = Vec::new();
+        let mut removed_at = None;
+        for (i, it) in items.iter().enumerate() {
+            match it {
+                Item::Persist(k, v) if v.is_empty() => deletes.push(*k),
+                Item::Event(e) => {
+                    if let ApiEvent::ChannelRemoved { channel: Some(ch) } = decode_event(e)
+                        && ch == ha
+                    {
+                        removed_at = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut sorted_a = stored_a.clone();
+        sorted_a.sort();
+        let mut sorted_d = deletes.clone();
+        sorted_d.sort();
+        assert_eq!(sorted_d, sorted_a);
+        assert!(deletes.iter().all(|k| k[16] == ha));
+        let removed_at = removed_at.expect("ChannelRemoved");
+        let last_delete = items
+            .iter()
+            .rposition(|it| matches!(it, Item::Persist(_, v) if v.is_empty()))
+            .expect("deletes");
+        assert!(last_delete < removed_at, "ChannelRemoved after the deletes");
+        assert!(recs.keys_for(ha).is_empty());
+        let after_b: Vec<([u8; MK_KEY_LEN], Vec<u8>)> = recs
+            .0
+            .iter()
+            .filter(|(k, _)| matches!(k[0], 1..=3 | 8 | 9) && k[16] == hb)
+            .cloned()
+            .collect();
+        assert_eq!(after_b, stored_b);
+
+        let unknown = [0xEEu8];
+        assert_eq!(
+            mk_configure(c, ms(3_000), MK_CFG_REMOVE_CHANNEL, unknown.as_ptr(), 1),
+            MK_OK
+        );
+        assert!(recs.drain_items(c, 3_000).is_empty());
+        assert_eq!(
+            mk_configure(c, ms(3_000), MK_CFG_REMOVE_CHANNEL, core::ptr::null(), 0),
+            MK_ERR_INPUT
+        );
+        let long = [ha, 0u8];
+        assert_eq!(
+            mk_configure(c, ms(3_000), MK_CFG_REMOVE_CHANNEL, long.as_ptr(), 2),
+            MK_ERR_INPUT
+        );
+
+        let left = send_cmd(Some(ha), FORMAT_2, "gone");
+        assert_eq!(
+            mk_command(c, ms(4_000), left.as_ptr(), left.len()),
+            MK_ERR_INPUT
+        );
+        let right = send_cmd(Some(hb), FORMAT_2, "still");
+        assert_eq!(mk_command(c, ms(4_000), right.as_ptr(), right.len()), MK_OK);
+        let mut ev = Vec::new();
+        recs.drain_into(c, 4_000, &mut ev);
+        assert!(ev.iter().any(|e| matches!(
+            decode_event(e),
+            ApiEvent::Queued { channel: Some(ch), .. } if ch == hb
+        )));
+    }
+}
+
+#[test]
+fn configure_before_start_persists_nothing_in_member_role() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0312_0000_0004);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert!(recs.drain_items(c, 0).is_empty());
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        let items = recs.drain_items(c, 0);
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it, Item::Persist(k, _) if k[0] == MK_CLASS_INVITE))
+        );
+        assert!(!items.iter().any(|it| matches!(
+            it,
+            Item::Event(e) if matches!(decode_event(e), ApiEvent::Channel { .. })
+        )));
+    }
+}
+
+#[test]
+fn newer_invite_record_is_refused_and_start_reports_it() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0312_0000_0005);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let stored = recs.0.clone();
+        let (k8, v8) = stored
+            .iter()
+            .find(|(k, _)| k[0] == MK_CLASS_INVITE)
+            .expect("invite record")
+            .clone();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        let mut newer = v8.clone();
+        newer[0] = 2;
+        assert_eq!(
+            mk_restore(c, k8.as_ptr(), newer.as_ptr(), newer.len()),
+            MK_ERR_VERSION
+        );
+        for (k, v) in &stored {
+            if *k != k8 {
+                assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+            }
+        }
+        assert_eq!(mk_start(c, ms(0)), MK_ERR_VERSION);
+    }
+}
+
+#[test]
+fn log_hook_never_receives_the_invite_text() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    LOG_LINES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut seed = Xorshift(0x5eed_0312_0000_0006);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.log = Some(c_log_lines);
+    let invite = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let upd = invite_update_packet([7; 16], 2, 1_900_000_000, &[DEPOT], 1);
+        assert_eq!(
+            mk_rx(c, ms(100), upd.as_ptr(), upd.len(), 20, -90),
+            MK_RX_TAKEN
+        );
+        recs.drain(c, 100);
+        assert_eq!(
+            mk_configure(c, ms(200), MK_CFG_REMOVE_CHANNEL, &ha, 1),
+            MK_OK
+        );
+        recs.drain(c, 200);
+        // An error path logs a line too, still without any invite bytes.
+        assert_eq!(
+            mk_configure(c, ms(300), MK_CFG_INVITE, b"nope".as_ptr(), 4),
+            MK_ERR_INPUT
+        );
+    }
+    let lines = LOG_LINES.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!lines.is_empty(), "the error path reached the log hook");
+    let text = invite.as_bytes();
+    let body = &text[9..];
+    for line in lines.iter() {
+        assert!(!line.windows(9).any(|w| w == b"MESHKEEP:"), "{line:?}");
+        assert!(!line.windows(24).any(|w| w == &body[..24]), "{line:?}");
+        assert!(!line.windows(text.len()).any(|w| w == text), "{line:?}");
     }
 }
 
