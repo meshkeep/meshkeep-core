@@ -7,8 +7,10 @@
 //! random source, and [`Outbox::next_deadline`] says when to call again. The
 //! [`PathBook`] is shared with member sync, so it is passed in on every call.
 //!
-//! A message is flooded once. Every later send goes along a path to a pinned
-//! depot, or zero-hop. Custody is tracked per piece as (depot, epoch,
+//! A message is flooded once, counting only a flood confirmed transmitted:
+//! one restored without that confirmation floods again with the same bytes,
+//! at most once, marked in its record before it goes.
+//! Every later send goes along a path to a pinned depot, or zero-hop. Custody is tracked per piece as (depot, epoch,
 //! attempt) records; the message is Stored only when every piece is held by
 //! at least one pinned depot or marked evicted, and its copy is dropped only
 //! once every recorded depot has answered a release check, in the recorded
@@ -81,7 +83,9 @@ const MAX_TEXT: usize = crate::fec::coded::MAX_LONG_TEXT;
 const MAX_TEXT: usize = MAX_SINGLE_TEXT;
 /// Floods and zero-hop sends carry 2-byte path hashes (ADR 0009).
 const HASH_SIZE: u8 = 2;
-const RECORD_VERSION: u8 = 2;
+/// Version 3 adds flags bit 3 (flooded again after a restart). A record
+/// without that bit is still written as version 2, so older code reads it.
+const RECORD_VERSION: u8 = 3;
 /// Oldest held age is in 10-minute units.
 const AGE_UNIT_S: u64 = 600;
 /// Inner record version and kinds (wire format section 3).
@@ -380,6 +384,12 @@ struct Message {
     armed: bool,
     pending: heapless::Vec<Resend, MAX_PENDING>,
     retired: bool,
+    /// Restored flooded but never confirmed transmitted: flood attempt 0
+    /// once more, as if new.
+    reflood: bool,
+    /// That second flood has been handed out. Persisted, so a message floods
+    /// at most twice however often it restarts.
+    reflooded: bool,
 }
 
 impl Message {
@@ -876,6 +886,8 @@ impl Outbox {
             armed: true,
             pending: heapless::Vec::new(),
             retired: false,
+            reflood: false,
+            reflooded: false,
         };
         emit_state(&mut m, out);
         out.push(OutboxOutput::PersistStream {
@@ -1181,6 +1193,10 @@ impl Outbox {
             }
             if m.phase == Phase::Queued && m.flooded {
                 m.phase = Phase::Sent;
+                m.reflood = false;
+                if m.timer.is_none() {
+                    m.timer = Some(now.saturating_add(self.timers.check0));
+                }
                 emit_state(m, out);
             }
             if m.phase == Phase::Stored {
@@ -1572,7 +1588,7 @@ impl Outbox {
             let waiting = self
                 .messages
                 .iter()
-                .any(|m| m.phase == Phase::Queued && !m.flooded);
+                .any(|m| m.phase == Phase::Queued && (!m.flooded || m.reflood));
             if waiting {
                 let s = u64::from(self.valid_from - wall);
                 self.window_at = Some(now.saturating_add(s * 1000));
@@ -1713,7 +1729,7 @@ impl Outbox {
         let due = m.timer.is_some_and(|t| t <= now);
         match m.phase {
             Phase::Queued => {
-                if !m.flooded {
+                if !m.flooded || m.reflood {
                     if self.in_window(wall) {
                         self.flood(i, now, out);
                         return true;
@@ -1809,6 +1825,10 @@ impl Outbox {
         {
             let m = &mut self.messages[i];
             m.flooded = true;
+            if m.reflood {
+                m.reflooded = true;
+            }
+            m.reflood = false;
             for (j, p) in m.pieces.iter_mut().enumerate() {
                 if let Ok((payload, hash)) = attempt(&self.keys, &p.record, 0) {
                     if p.hashes.is_empty() {
@@ -2415,8 +2435,10 @@ impl Outbox {
     }
 
     /// Arms the timers of restored messages from `now` and reports their
-    /// states. A restored message that was flooded is never flooded again:
-    /// it waits `CHECK0` and checks.
+    /// states. A restored message whose flood was confirmed transmitted is
+    /// never flooded again: it waits `CHECK0` and checks. One flooded but
+    /// never confirmed floods attempt 0 once more, inside the window, and
+    /// the record marks it first, so that happens at most once.
     ///
     /// `epochs` are the epochs member sync has confirmed, per depot, oldest
     /// first. The outbox does not persist them: the host keeps them with
@@ -2496,6 +2518,7 @@ fn echo_check(
     }
     if m.phase == Phase::Queued {
         m.phase = Phase::Sent;
+        m.reflood = false;
         m.timer = Some(now.saturating_add(check0));
     }
     emit_state(m, out);
@@ -2525,7 +2548,7 @@ fn persist(m: &Message, out: &mut Vec<OutboxOutput>) {
 // ---- codec ----
 //
 // Record: version (1) || flags (1: bit 0 flooded, bit 1 stored, bit 2
-// transmitted) ||
+// transmitted, bit 3 flooded again after a restart, version 3 only) ||
 // message ID (18) || timestamp (4) || text length (2) || text ||
 // pieces (1) || per piece: attempts sent (1) || evicted (1) || custody
 // count (1) || per record: depot (4) || epoch (2) || attempt (1) ||
@@ -2600,10 +2623,11 @@ fn get_id(r: &mut Reader) -> Result<MessageId, Error> {
 
 fn encode_record(m: &Message) -> Vec<u8> {
     let mut w = Vec::new();
-    w.push(RECORD_VERSION);
+    w.push(if m.reflooded { RECORD_VERSION } else { 2 });
     let flags = u8::from(m.flooded)
         | (u8::from(m.phase == Phase::Stored) << 1)
-        | (u8::from(m.transmitted()) << 2);
+        | (u8::from(m.transmitted()) << 2)
+        | (u8::from(m.reflooded) << 3);
     w.push(flags);
     put_id(&mut w, &m.id);
     put_u32(&mut w, m.timestamp);
@@ -2639,7 +2663,8 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         return Err(Error::UnknownVersion);
     }
     let flags = r.u8()?;
-    if flags & !7 != 0 || (flags & 4 != 0 && flags & 1 == 0) {
+    let known = if version >= 3 { 15 } else { 7 };
+    if flags & !known != 0 || (flags & 12 != 0 && flags & 1 == 0) {
         return Err(Error::Invalid("record flags"));
     }
     let id = get_id(r)?;
@@ -2714,6 +2739,7 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
     let flooded = flags & 1 != 0;
     let stored = flags & 2 != 0;
     let transmitted = flags & 4 != 0;
+    let reflooded = flags & 8 != 0;
     let mut m = Message {
         id,
         timestamp,
@@ -2734,6 +2760,8 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         armed: false,
         pending: heapless::Vec::new(),
         retired: false,
+        reflood: false,
+        reflooded,
     };
     if flooded {
         for p in &mut m.pieces {
@@ -2746,8 +2774,16 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         }
         m.phase = if stored && m.all_held() {
             Phase::Stored
-        } else {
+        } else if m.transmitted() || m.reflooded {
+            // Confirmed, or already flooded again once: it waits `CHECK0`
+            // and checks, as any flooded message.
             Phase::Sent
+        } else {
+            // The flood may never have left the radio: only a confirmed
+            // flood counts as the one flood. The same bytes go again, so a
+            // copy that did go out is dropped as a duplicate.
+            m.reflood = true;
+            Phase::Queued
         };
     }
     Ok(m)

@@ -138,6 +138,11 @@ pub struct MkRadio {
     rt: Option<MkRuntime>,
     booted: bool,
     rtc_unix: Option<u32>,
+    /// Packets wait this long in the radio's queue before going on air, and
+    /// a transmit is reported when one leaves; a reboot drops the queue.
+    air_delay_ms: u64,
+    /// Packets handed to the radio and not yet on air, with their handles.
+    deferred: Vec<(Vec<u8>, u32)>,
 }
 
 struct MkRuntime {
@@ -658,6 +663,8 @@ impl MkRadio {
             rt: None,
             booted: false,
             rtc_unix: None,
+            air_delay_ms: 0,
+            deferred: Vec::new(),
         }
     }
 
@@ -672,6 +679,7 @@ impl MkRadio {
 
     fn boot(&mut self, now_ms: u64, faults: FakeFaults) {
         self.rt = None;
+        self.deferred.clear();
         let mut jrng = TestRng(self.server_rng.0 ^ 0x517c_c1b7_2722_0a95);
         let journal = JournalHandle::open(
             Box::new(SharedJournalStore(self.storage.clone())),
@@ -894,7 +902,11 @@ impl MkRadio {
                 while let Some(tx) = m.poll_transmit(now) {
                     changed = true;
                     if let Some(handle) = tx.handle {
-                        m.transmitted(now, handle, &mut self.member_rng);
+                        if self.air_delay_ms > 0 {
+                            self.deferred.push((tx.raw.to_vec(), handle));
+                        } else {
+                            m.transmitted(now, handle, &mut self.member_rng);
+                        }
                     }
                     air.push(tx.raw.to_vec());
                 }
@@ -942,6 +954,18 @@ impl MkRadio {
         }
         self.pump(now_ms)
     }
+    /// A deferred packet left the radio's queue: report its transmit.
+    fn sent(&mut self, now_ms: u64, raw: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        if let Some(k) = self.deferred.iter().position(|(r, _)| r == raw) {
+            let (_, handle) = self.deferred.remove(k);
+            let now = self.now(now_ms);
+            if let Some(m) = self.rt.as_mut().and_then(|rt| rt.member.as_mut()) {
+                m.transmitted(now, handle, &mut self.member_rng);
+            }
+        }
+        self.pump(now_ms)
+    }
+
     fn reboot(&mut self, now_ms: u64, faults: FakeFaults) {
         self.boot(now_ms, faults);
     }
@@ -1068,6 +1092,8 @@ struct Radio {
     sent: Vec<Vec<u8>>,
     /// Every raw packet put on air.
     transmitted: Vec<Vec<u8>>,
+    /// Packets queued for air, with the time each goes out.
+    queued_air: Vec<(u64, Vec<u8>)>,
     /// Times the host opened this radio.
     opens: u32,
     /// Hears nothing on air.
@@ -1450,8 +1476,7 @@ impl State {
                 for f in app {
                     self.radios[i].deliver(f);
                 }
-                for raw in air {
-                    self.radios[i].transmitted.push(raw.clone());
+                for raw in self.mk_air(i, now, air) {
                     self.air.push_back((i, raw));
                 }
                 self.pump_air(now);
@@ -1460,6 +1485,7 @@ impl State {
         }
         let act = stock_handle(&mut self.radios[i], frame, faults, now);
         if act.reboot {
+            self.radios[i].queued_air.clear();
             if let Some(mk) = self.radios[i].mk.as_mut() {
                 mk.reboot(now, faults);
             }
@@ -1479,13 +1505,26 @@ impl State {
             for f in app {
                 self.radios[i].deliver(f);
             }
-            for raw in air {
-                self.radios[i].transmitted.push(raw.clone());
+            for raw in self.mk_air(i, now, air) {
                 self.air.push_back((i, raw));
             }
             // A stock contact sync on our companion must see no Meshkeep code.
         }
         self.pump_air(now);
+    }
+
+    /// A Meshkeep radio's packets: on air now, returned, or held in its
+    /// queue while it has an air delay.
+    fn mk_air(&mut self, i: usize, now: u64, air: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        let r = &mut self.radios[i];
+        let delay = r.mk.as_ref().map_or(0, |m| m.air_delay_ms);
+        if delay == 0 {
+            r.transmitted.extend(air.iter().cloned());
+            return air;
+        }
+        let at = now.saturating_add(delay);
+        r.queued_air.extend(air.into_iter().map(|raw| (at, raw)));
+        Vec::new()
     }
 
     fn is_announcement(raw: &[u8]) -> bool {
@@ -1543,8 +1582,7 @@ impl State {
                     for f in app {
                         self.radios[j].deliver(f);
                     }
-                    for o in air {
-                        self.radios[j].transmitted.push(o.clone());
+                    for o in self.mk_air(j, now, air) {
                         new_air.push((j, o));
                     }
                 } else {
@@ -1561,6 +1599,22 @@ impl State {
         let mut air: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut app: Vec<(usize, Vec<u8>)> = Vec::new();
         for i in 0..self.radios.len() {
+            let queued = core::mem::take(&mut self.radios[i].queued_air);
+            for (at, raw) in queued {
+                if at > now {
+                    self.radios[i].queued_air.push((at, raw));
+                    continue;
+                }
+                self.radios[i].transmitted.push(raw.clone());
+                let (more, more_app) = self.radios[i].mk.as_mut().unwrap().sent(now, &raw);
+                air.push((i, raw));
+                for f in more_app {
+                    app.push((i, f));
+                }
+                for o in self.mk_air(i, now, more) {
+                    air.push((i, o));
+                }
+            }
             if let Some(cli) = self.radios[i].cli.as_mut()
                 && let Some(dep) = cli.depot.as_mut()
             {
@@ -1575,8 +1629,7 @@ impl State {
             }
             if self.radios[i].mk.is_some() && self.radios[i].settings.is_some() {
                 let (ma, ma_app) = self.radios[i].mk.as_mut().unwrap().tick(now);
-                for raw in ma {
-                    self.radios[i].transmitted.push(raw.clone());
+                for raw in self.mk_air(i, now, ma) {
                     air.push((i, raw));
                 }
                 for f in ma_app {
@@ -1896,6 +1949,19 @@ impl FakeAir {
     /// Leaks a Meshkeep code frame into a stock contact sync.
     pub fn leak_meshkeep(&self) {
         self.state.lock().unwrap().faults.leak_meshkeep = true;
+    }
+
+    /// Holds the Meshkeep radio `name`'s packets `ms` in its transmit queue,
+    /// reporting each transmit when it leaves, so a reboot soon after a send
+    /// loses them. Other radios are not delayed.
+    pub fn delay_mk_air(&self, name: &str, ms: u64) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("radio");
+        st.radios[i]
+            .mk
+            .as_mut()
+            .expect("a Meshkeep radio")
+            .air_delay_ms = ms;
     }
 
     /// Adds a repeater build on its CLI: a stock repeater, or with `depot` a Meshkeep depot that

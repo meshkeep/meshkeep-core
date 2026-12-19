@@ -471,7 +471,7 @@ fn transmits_that_depend_on_no_unsaved_record_carry_on() {
 }
 
 #[test]
-fn restart_from_records_keeps_the_message_and_never_refloods() {
+fn restart_from_records_floods_an_unconfirmed_message_once_more() {
     let mut h = H::new(&[D1]);
     let id = h.send("hello");
     h.drain_ok();
@@ -483,12 +483,15 @@ fn restart_from_records_keeps_the_message_and_never_refloods() {
         message: id,
         state: OutboxState::Queued,
     }));
+    assert_eq!(
+        h.floods().len(),
+        1,
+        "never confirmed transmitted, so flooded once more"
+    );
+    h.sent.clear();
     h.advance(60 * S);
     h.drain_ok();
-    assert!(
-        h.floods().is_empty(),
-        "a restored message is not flooded again"
-    );
+    assert!(h.floods().is_empty(), "and only once");
     // The stream continues past the restored message.
     let id2 = h.send("again");
     assert_eq!(id2.sender_epoch, id.sender_epoch);
@@ -513,6 +516,48 @@ fn a_new_stream_avoids_the_epochs_of_restored_messages() {
     next.drain_ok();
     let id2 = next.send("again");
     assert_ne!(id2.sender_epoch, id.sender_epoch);
+}
+
+#[test]
+fn restart_from_records_keeps_a_confirmed_message_and_never_refloods() {
+    let mut h = H::new(&[D1]);
+    let id = h.send("hello");
+    h.drain_ok();
+    let flood = h.floods().remove(0);
+    // A repeater passes the flood on: confirmed transmitted, and written.
+    h.rx(&RawPacket {
+        route: Route::Flood,
+        payload_type: flood.payload_type,
+        path: crate::types::Path::from_wire(0x41, &[0x12, 0x34]).unwrap(),
+        payload: flood.payload.clone(),
+    });
+    h.drain_ok();
+    assert_eq!(h.m.outbox_state(&id), Some(OutboxState::Sent));
+    h.restart(&[D1]);
+    h.drain_ok();
+    assert_eq!(h.m.outbox_state(&id), Some(OutboxState::Sent));
+    h.advance(60 * S);
+    h.drain_ok();
+    assert!(
+        h.floods().is_empty(),
+        "a confirmed flood is not flooded again"
+    );
+}
+
+#[test]
+fn restarts_flood_an_unconfirmed_message_at_most_once_more() {
+    let mut h = H::new(&[D1]);
+    let _ = h.send("hello");
+    h.drain_ok();
+    let mut total = h.floods().len();
+    for _ in 0..3 {
+        h.restart(&[D1]);
+        h.drain_ok();
+        h.advance(60 * S);
+        h.drain_ok();
+        total += h.floods().len();
+    }
+    assert_eq!(total, 2, "the flood and one more");
 }
 
 #[test]
