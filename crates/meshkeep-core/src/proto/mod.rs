@@ -21,6 +21,7 @@
 //! write is answered `ok`.
 
 pub mod client;
+pub mod client_events;
 pub mod journal;
 pub mod pbkdf2;
 mod writer;

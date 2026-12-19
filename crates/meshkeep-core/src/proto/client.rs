@@ -9,21 +9,28 @@
 //! answer. Frames here exclude the serial `<` or `>` and length: use
 //! [`serial_frame`] to add them and [`Deframer`] to take them off.
 //!
-//! Every depot write is idempotent, so a resend after a lost reply changes
-//! nothing. A chunked op whose later part is resent after a reply was lost
-//! is answered `BAD_SEQUENCE`; the exchange then starts again from part 0
-//! under a new tag.
+//! Idempotent ops are resent after a lost reply; a chunked op whose part was
+//! resent after its reply was lost is answered `BAD_SEQUENCE`, and the
+//! exchange then starts again from part 0 under a new tag. Member
+//! `CONFIGURE` kinds 2 and 3 and `COMMAND` are not idempotent: only a
+//! `COMMAND` `Send` with a non-zero client reference is resent, because the
+//! core deduplicates it. Their last frame is never resent automatically; a
+//! timeout after it returns [`Failure::LostReply`] so the caller can check
+//! events or state instead of running the command twice.
 
 use alloc::vec::Vec;
 
 use super::{
-    CFG_DEPOT_CHANNEL, CFG_DEPOT_REMOVE, CMD_APP_START, CMD_DEVICE_QUERY, CMD_MESHKEEP, CONTINUE,
-    ChannelRead, F_MAX, F_MIN, OP_CONFIGURE, OP_DEPOT_ANNOUNCEMENTS, OP_DEPOT_CHANNEL,
-    OP_DEPOT_INFO, OP_DEPOT_RESET, OP_DEPOT_SETTINGS, OP_HELLO, OP_SET_PASSWORD, OP_UNLOCK,
+    CFG_DEPOT_CHANNEL, CFG_DEPOT_REMOVE, CFG_INVITE, CFG_REMOVE_CHANNEL, CMD_APP_START,
+    CMD_DEVICE_QUERY, CMD_MESHKEEP, CONTINUE, ChannelRead, F_MAX, F_MIN, OP_COMMAND, OP_CONFIGURE,
+    OP_DEPOT_ANNOUNCEMENTS, OP_DEPOT_CHANNEL, OP_DEPOT_INFO, OP_DEPOT_RESET, OP_DEPOT_SETTINGS,
+    OP_HELLO, OP_READ_EVENTS, OP_SET_CLOCK, OP_SET_PASSWORD, OP_STATUS, OP_UNLOCK,
     PUSH_CODE_MESHKEEP, RESP_CODE_MESHKEEP, WIPE,
 };
 use crate::time::Millis;
 use crate::types::DepotId;
+
+pub use super::client_events::EventReader;
 
 /// How long the client waits for a reply before it resends.
 pub const REPLY_TIMEOUT_MS: Millis = 2_000;
@@ -299,6 +306,9 @@ pub enum Step {
 pub enum Failure {
     /// No reply to the same frame after [`MAX_SENDS`] sends.
     NoReply,
+    /// The last frame of a non-idempotent op got no reply; the radio may
+    /// have taken it. Do not resend blindly.
+    LostReply,
     /// `BAD_SEQUENCE` after [`MAX_RESTARTS`] fresh starts.
     Sequence,
 }
@@ -312,6 +322,8 @@ pub struct Exchange {
     /// the body of a single frame.
     data: Vec<u8>,
     chunked: bool,
+    /// Whether a lost reply to the last frame may be retried automatically.
+    idempotent: bool,
     frames: Vec<Vec<u8>>,
     /// Index of the frame awaiting its reply.
     at: usize,
@@ -419,8 +431,11 @@ impl Exchange {
     }
 
     /// [`REPLY_TIMEOUT_MS`] passed with no reply to the last frame sent:
-    /// resend it.
+    /// resend it, or surface a lost reply for a non-idempotent last frame.
     pub fn on_timeout(&mut self) -> Step {
+        if self.at + 1 == self.frames.len() && !self.idempotent {
+            return Step::Failed(Failure::LostReply);
+        }
         if self.sends >= MAX_SENDS {
             return Step::Failed(Failure::NoReply);
         }
@@ -483,6 +498,73 @@ impl HelloReply {
     /// The radio has the depot role.
     pub fn depot(&self) -> bool {
         self.roles & 2 != 0
+    }
+
+    /// The radio writes events at a version above what the app reads.
+    pub fn needs_app_update(&self, app_event_version: u8) -> bool {
+        self.event_version > app_event_version
+    }
+}
+
+/// `STATUS`'s reply body: the matching `mk_status` fields in wire order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusReply {
+    pub store_state: u8,
+    pub store_epoch: u16,
+    pub held_packets: u32,
+    pub oldest_held_s: u32,
+    pub outbox_messages: u32,
+    pub rx_taken: u32,
+    pub rx_ignored: u32,
+    pub heap_budget: u32,
+    pub heap_used: u32,
+    pub heap_peak: u32,
+    pub last_error: i32,
+    pub faults: u8,
+}
+
+impl StatusReply {
+    pub const LEN: usize = 40;
+
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::LEN {
+            return None;
+        }
+        Some(Self {
+            store_state: b[0],
+            store_epoch: u16le(&b[1..3]),
+            held_packets: u32le(&b[3..7]),
+            oldest_held_s: u32le(&b[7..11]),
+            outbox_messages: u32le(&b[11..15]),
+            rx_taken: u32le(&b[15..19]),
+            rx_ignored: u32le(&b[19..23]),
+            heap_budget: u32le(&b[23..27]),
+            heap_used: u32le(&b[27..31]),
+            heap_peak: u32le(&b[31..35]),
+            last_error: i32::from_le_bytes([b[35], b[36], b[37], b[38]]),
+            faults: b[39],
+        })
+    }
+}
+
+/// `READ_EVENTS`'s reply body: the journal's first and next sequences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadEventsReply {
+    pub first_sequence: u32,
+    pub next_sequence: u32,
+}
+
+impl ReadEventsReply {
+    pub const LEN: usize = 8;
+
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::LEN {
+            return None;
+        }
+        Some(Self {
+            first_sequence: u32le(&b[0..4]),
+            next_sequence: u32le(&b[4..8]),
+        })
     }
 }
 
@@ -584,6 +666,10 @@ impl Client {
     }
 
     fn next(&mut self, op: u8, chunked: bool, data: &[u8]) -> Exchange {
+        self.next_with(op, chunked, data, true)
+    }
+
+    fn next_with(&mut self, op: u8, chunked: bool, data: &[u8], idempotent: bool) -> Exchange {
         let tag = self.tag;
         self.tag = self.tag.wrapping_add(MAX_RESTARTS + 1);
         let mut e = Exchange {
@@ -592,6 +678,7 @@ impl Client {
             f: self.f,
             data: data.to_vec(),
             chunked,
+            idempotent,
             frames: Vec::new(),
             at: 0,
             sends: 0,
@@ -659,6 +746,67 @@ impl Client {
         data.extend_from_slice(&d.0);
         self.next(OP_CONFIGURE, true, &data)
     }
+
+    /// `STATUS`: counters and faults.
+    pub fn status(&mut self) -> Exchange {
+        self.next(OP_STATUS, false, &[])
+    }
+
+    /// `SET_CLOCK`: Unix seconds, non-zero.
+    pub fn set_clock(&mut self, unix: u32) -> Exchange {
+        self.next(OP_SET_CLOCK, false, &unix.to_le_bytes())
+    }
+
+    /// `CONFIGURE` kind 2: join from an invite or apply an invite update.
+    /// Not idempotent: the last frame is not resent after a lost reply.
+    pub fn configure_invite(&mut self, text: &[u8]) -> Exchange {
+        let mut d = Vec::with_capacity(1 + text.len());
+        d.push(CFG_INVITE);
+        d.extend_from_slice(text);
+        let e = self.next_with(OP_CONFIGURE, true, &d, false);
+        wipe(&mut d);
+        e
+    }
+
+    /// `CONFIGURE` kind 3: leave the channel with hash `ch`. Not idempotent:
+    /// the last frame is not resent after a lost reply.
+    pub fn configure_remove(&mut self, ch: u8) -> Exchange {
+        self.next_with(OP_CONFIGURE, true, &[CFG_REMOVE_CHANNEL, ch], false)
+    }
+
+    /// `COMMAND`: one core command encoding, chunked. A `Send` with a
+    /// non-zero client reference is idempotent (the core deduplicates it) and
+    /// its last frame is resent after a lost reply; any other command is not
+    /// resent.
+    pub fn command(&mut self, bytes: &[u8]) -> Exchange {
+        let idempotent = matches!(
+            crate::api::Command::decode(bytes),
+            Ok(crate::api::Command::Send { reference, .. }) if reference != [0; 12]
+        );
+        self.next_with(OP_COMMAND, true, bytes, idempotent)
+    }
+
+    /// `READ_EVENTS`: the journal ID and cursor the app holds, or 0 and 0 if
+    /// it holds none.
+    pub fn read_events(&mut self, journal_id: u32, cursor: u32) -> Exchange {
+        let mut body = [0u8; 8];
+        body[..4].copy_from_slice(&journal_id.to_le_bytes());
+        body[4..].copy_from_slice(&cursor.to_le_bytes());
+        self.next(OP_READ_EVENTS, false, &body)
+    }
+}
+
+/// Whether a `Send` that got no `OK` may be resent with the same reference:
+/// only to the radio it was first sent to (by public key), once
+/// `READ_EVENTS` has caught up to that radio's next sequence and shown no
+/// `Queued` event for the reference.
+pub fn may_resend(
+    sent_to: &[u8; 32],
+    connected: &[u8; 32],
+    caught_up: bool,
+    queued_seen: bool,
+) -> bool {
+    sent_to == connected && caught_up && !queued_seen
 }
 
 /// After `DEPOT_RESET` (wire format section 8): how long a client keeps
