@@ -706,7 +706,13 @@ impl Member {
                     self.restored_epochs.push(id.sender_epoch);
                 }
                 if let Some(gone) = dropped {
-                    self.restored_messages.retain(|(id, _)| *id != gone);
+                    if let Some(i) = self
+                        .restored_messages
+                        .iter()
+                        .position(|(id, _)| *id == gone)
+                    {
+                        self.restored_messages.swap_remove(i);
+                    }
                     self.restored_epochs.push(gone.sender_epoch);
                     let k = RecordKey::message(&gone);
                     if !self.stale.contains(&k) {

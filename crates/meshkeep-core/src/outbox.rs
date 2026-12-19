@@ -870,7 +870,7 @@ impl Outbox {
                 Some(i) => {
                     self.retire(i, false, out);
                     // Drop it now, so the new message takes its room.
-                    self.messages.retain(|m| !m.retired);
+                    self.messages.remove(i);
                 }
                 None => {
                     out.push(OutboxOutput::Refused {
@@ -2449,9 +2449,18 @@ impl Outbox {
     /// Errors: `UnknownVersion` for a newer format, `Truncated` or `Invalid`
     /// for a damaged record, `Invalid` when the outbox is full.
     pub fn restore(&mut self, value: &[u8]) -> Result<MessageId, Error> {
+        let m = self.decode(value)?;
+        self.push_restored(m)
+    }
+
+    fn decode(&self, value: &[u8]) -> Result<Message, Error> {
         let mut r = Reader::new(value);
         let m = decode_record(&self.keys, &mut r)?;
         r.end()?;
+        Ok(m)
+    }
+
+    fn push_restored(&mut self, m: Message) -> Result<MessageId, Error> {
         if self.index(&m.id).is_some() {
             return Err(Error::Invalid("message restored twice"));
         }
@@ -2478,11 +2487,9 @@ impl Outbox {
         &mut self,
         value: &[u8],
     ) -> Result<(Option<MessageId>, Option<MessageId>), Error> {
-        let mut r = Reader::new(value);
-        let m = decode_record(&self.keys, &mut r)?;
-        r.end()?;
+        let m = self.decode(value)?;
         if self.messages.len() < self.capacity || self.index(&m.id).is_some() {
-            return self.restore(value).map(|id| (Some(id), None));
+            return self.push_restored(m).map(|id| (Some(id), None));
         }
         if m.phase == Phase::Stored {
             return Ok((None, Some(m.id)));
@@ -2492,12 +2499,12 @@ impl Outbox {
             .iter()
             .enumerate()
             .filter(|(_, o)| o.phase == Phase::Stored)
-            .min_by_key(|(_, o)| (o.timestamp, o.id.sender_epoch, o.id.sequence))
+            .min_by_key(|(_, o)| o.timestamp)
             .map(|(i, _)| i);
         match oldest {
             Some(i) => {
-                let gone = self.messages.remove(i).id;
-                let id = self.restore(value)?;
+                let gone = self.messages.swap_remove(i).id;
+                let id = self.push_restored(m)?;
                 Ok((Some(id), Some(gone)))
             }
             None => Ok((None, Some(m.id))),
