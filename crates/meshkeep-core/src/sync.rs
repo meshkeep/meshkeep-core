@@ -223,10 +223,10 @@ impl Default for SyncTimers {
 /// (wire format, Request freshness).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct DepotTime {
-    value: Option<(u32, Millis)>,
-    /// A request was sent stamped with a held value over [`DEPOT_TIME_FRESH`]
-    /// old and nothing has been learned since: the next one is stamped 0.
-    tried_old: bool,
+    /// Value, whether a request was already stamped with it while over
+    /// [`DEPOT_TIME_FRESH`] old (the next one is stamped 0), and when it was
+    /// learned. Packed so the Option takes the bool's niche.
+    value: Option<(u32, bool, Millis)>,
 }
 
 impl DepotTime {
@@ -235,32 +235,27 @@ impl DepotTime {
     /// tag is current, a replayed announcement may not be.
     pub fn learn(&mut self, now: Millis, t: u32, refresh: bool) {
         match self.value {
-            Some((v, _)) if t < v || (t == v && !refresh) => {}
-            _ => {
-                self.value = Some((t, now));
-                self.tried_old = false;
-            }
+            Some((v, _, _)) if t < v || (t == v && !refresh) => {}
+            _ => self.value = Some((t, false, now)),
         }
     }
 
     /// Takes `t` whatever is held: a new epoch's log may restart lower.
     pub fn replace(&mut self, now: Millis, t: u32) {
-        self.value = Some((t, now));
-        self.tried_old = false;
+        self.value = Some((t, false, now));
     }
 
     /// Forgets the value.
     pub fn clear(&mut self) {
         self.value = None;
-        self.tried_old = false;
     }
 
     /// What the next request would be stamped with, without taking it.
     pub fn peek(&self, now: Millis) -> u32 {
         match self.value {
-            Some((v, at)) => {
+            Some((v, tried, at)) => {
                 let age = now.saturating_sub(at);
-                if age <= DEPOT_TIME_FRESH || (age <= DEPOT_TIME_TTL && !self.tried_old) {
+                if age <= DEPOT_TIME_FRESH || (age <= DEPOT_TIME_TTL && !tried) {
                     v
                 } else {
                     0
@@ -278,11 +273,11 @@ impl DepotTime {
     /// none or it was learned over 23 hours ago.
     pub fn stamp(&mut self, now: Millis) -> u32 {
         let v = self.peek(now);
-        if let Some((_, at)) = self.value
+        if let Some((_, tried, at)) = &mut self.value
             && v != 0
-            && now.saturating_sub(at) > DEPOT_TIME_FRESH
+            && now.saturating_sub(*at) > DEPOT_TIME_FRESH
         {
-            self.tried_old = true;
+            *tried = true;
         }
         v
     }
