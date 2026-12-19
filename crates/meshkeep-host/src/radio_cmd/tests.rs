@@ -16,8 +16,8 @@ use meshkeep_core::outbox::OutboxState;
 use meshkeep_core::proto::journal::JournalStore;
 use meshkeep_core::proto::{
     Backend, CFG_INVITE, CFG_REMOVE_CHANNEL, CMD_APP_START, CMD_DEVICE_QUERY, CMD_MESHKEEP, Config,
-    DepotInfo, HelloInfo, JournalHandle, OP_COMMAND, OP_SET_CLOCK, Rx, Server, StatusInfo,
-    Transport as CoreTransport,
+    DepotInfo, HelloInfo, JournalHandle, OP_COMMAND, OP_HELLO, OP_SET_CLOCK, PUSH_CODE_MESHKEEP,
+    PUSH_EVENT, Rx, Server, StatusInfo, Transport as CoreTransport,
 };
 use meshkeep_core::{ChannelSecret, DepotId, Invite};
 use rand_core::{CryptoRng, RngCore};
@@ -235,6 +235,9 @@ struct Shared {
     sent: Vec<Vec<u8>>,
     stock: bool,
     drop_command_replies: bool,
+    heard_during_hello: bool,
+    drop_push: Option<(u32, u8)>,
+    eof_when_empty: bool,
 }
 
 #[derive(Clone)]
@@ -242,9 +245,13 @@ struct FakeRadio(Arc<Mutex<Shared>>);
 
 impl FakeRadio {
     fn new(stock: bool) -> Self {
+        Self::new_with_journal_size(stock, 64 * 1024)
+    }
+
+    fn new_with_journal_size(stock: bool, journal_size: u32) -> Self {
         let mut jrng = Xorshift(SEED_JOURNAL);
         let journal =
-            JournalHandle::open(Box::new(MemJournal::default()), 64 * 1024, &mut jrng).unwrap();
+            JournalHandle::open(Box::new(MemJournal::default()), journal_size, &mut jrng).unwrap();
         let mut server = Server::new(Config {
             depot: false,
             espnow: false,
@@ -269,6 +276,9 @@ impl FakeRadio {
             sent: Vec::new(),
             stock,
             drop_command_replies: false,
+            heard_during_hello: false,
+            drop_push: None,
+            eof_when_empty: false,
         })))
     }
 
@@ -298,6 +308,18 @@ impl FakeRadio {
 
     fn drop_command_replies(&self, v: bool) {
         self.0.lock().unwrap().drop_command_replies = v;
+    }
+
+    fn inject_heard_during_hello(&self, v: bool) {
+        self.0.lock().unwrap().heard_during_hello = v;
+    }
+
+    fn drop_push_part(&self, seq: u32, part: u8) {
+        self.0.lock().unwrap().drop_push = Some((seq, part));
+    }
+
+    fn set_eof_when_empty(&self, v: bool) {
+        self.0.lock().unwrap().eof_when_empty = v;
     }
 
     fn member_calls(&self) -> Vec<(u8, Vec<u8>)> {
@@ -367,15 +389,31 @@ impl Transport for FakeRadio {
             while shared.server.poll_output().is_some() {
                 shared.server.persist_done(now, true);
             }
+            if shared.heard_during_hello
+                && frame.len() >= 2
+                && frame[0] == CMD_MESHKEEP
+                && frame[1] == OP_HELLO
+            {
+                shared.incoming.push_back(vec![0x88, 0x00, 0x00, 0xaa]);
+            }
             while let Some(r) = shared.server.poll() {
+                let rframe = r.frame;
                 if shared.drop_command_replies
-                    && r.frame.len() >= 2
-                    && r.frame[0] == RESP_CODE_MESHKEEP
-                    && r.frame[1] == OP_COMMAND
+                    && rframe.len() >= 2
+                    && rframe[0] == RESP_CODE_MESHKEEP
+                    && rframe[1] == OP_COMMAND
                 {
                     continue;
                 }
-                shared.incoming.push_back(r.frame);
+                if rframe.len() >= 8 && rframe[0] == PUSH_CODE_MESHKEEP && rframe[1] == PUSH_EVENT {
+                    let seq = u32::from_le_bytes([rframe[2], rframe[3], rframe[4], rframe[5]]);
+                    let part = rframe[6];
+                    if shared.drop_push == Some((seq, part)) {
+                        shared.drop_push = None;
+                        continue;
+                    }
+                }
+                shared.incoming.push_back(rframe);
             }
         }
         Ok(())
@@ -383,8 +421,18 @@ impl Transport for FakeRadio {
 
     async fn recv(&mut self) -> io::Result<Vec<u8>> {
         loop {
-            if let Some(f) = self.0.lock().unwrap().incoming.pop_front() {
+            let (frame, eof) = {
+                let mut s = self.0.lock().unwrap();
+                (s.incoming.pop_front(), s.eof_when_empty)
+            };
+            if let Some(f) = frame {
                 return Ok(f);
+            }
+            if eof {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "test link closed",
+                ));
             }
             std::future::pending::<()>().await;
         }
@@ -731,9 +779,10 @@ async fn watch_prints_events_and_resumes_from_printed_cursor_without_repeats() {
         )
         .unwrap();
     let info = journal.info();
+    let from_arg = format!("{:08x}:0", info.id);
     let clock = AutoClock::new();
     let (code, lines) = run(
-        &["watch", "--port", "test", "--for", "1"],
+        &["watch", "--port", "test", "--from", &from_arg, "--for", "1"],
         &radio,
         clock.clone(),
         SEED_SEND,
@@ -894,6 +943,228 @@ async fn send_without_ok_reports_not_confirmed_and_exits_nonzero() {
             .count()
             >= 4
     );
+}
+
+#[tokio::test]
+async fn heard_push_during_hello_is_ignored() {
+    let radio = FakeRadio::new_radio();
+    radio.inject_heard_during_hello(true);
+    let (code, lines) = run(
+        &["hello", "--port", "test"],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    assert_eq!(code.unwrap(), 0);
+    assert!(lines.contains(&"command version 0x82".to_string()));
+}
+
+#[tokio::test]
+async fn watch_without_from_starts_at_current_end() {
+    let radio = FakeRadio::new_radio();
+    radio
+        .journal()
+        .append(
+            &Event::ChannelRemoved {
+                channel: Some(0xa3),
+            }
+            .encode(),
+        )
+        .unwrap();
+    let info = radio.journal().info();
+    let (code, lines) = run(
+        &["watch", "--port", "test", "--for", "1"],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    assert_eq!(code.unwrap(), 0);
+    assert_eq!(lines, vec![format!("cursor {:08x}:{}", info.id, info.next)]);
+}
+
+#[tokio::test]
+async fn watch_resyncs_after_lost_push_part_without_repeats() {
+    let radio = FakeRadio::new_radio();
+    let journal = radio.journal();
+    let big = Event::Heard {
+        channel: Some(0xa3),
+        received: WALL0,
+        payload: vec![0x5a; 300],
+    };
+    assert!(big.encode().len() > 165);
+    journal.append(&big.encode()).unwrap();
+    journal
+        .append(
+            &Event::State {
+                channel: Some(0xa3),
+                id: sample_id(),
+                state: OutboxState::Stored(1),
+            }
+            .encode(),
+        )
+        .unwrap();
+    radio.drop_push_part(0, 1);
+    let info = journal.info();
+    let from_arg = format!("{:08x}:0", info.id);
+    let (code, lines) = run(
+        &["watch", "--port", "test", "--from", &from_arg, "--for", "1"],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    assert_eq!(code.unwrap(), 0);
+    assert_ascii(&lines);
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("seq 0 ")).count(),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("seq 1 ")).count(),
+        1,
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!("cursor {:08x}:{}", info.id, info.next)
+    );
+}
+
+#[tokio::test]
+async fn watch_gap_prints_where_it_restarts() {
+    let radio = FakeRadio::new_with_journal_size(false, 4096);
+    let journal = radio.journal();
+    for i in 0..400u32 {
+        journal
+            .append(
+                &Event::ChannelRemoved {
+                    channel: Some((i & 0xff) as u8),
+                }
+                .encode(),
+            )
+            .unwrap();
+    }
+    let info = journal.info();
+    assert!(info.first > 0, "journal did not rotate: {info:?}");
+    let (code, lines) = run(
+        &[
+            "watch",
+            "--port",
+            "test",
+            "--from",
+            "00000000:0",
+            "--for",
+            "1",
+        ],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    assert_eq!(code.unwrap(), 0);
+    assert_ascii(&lines);
+    assert_eq!(
+        lines[0],
+        format!("gap: journal {:08x} from {}", info.id, info.first)
+    );
+    assert!(
+        lines[1].starts_with(&format!("seq {} ", info.first)),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.len(),
+        (info.next - info.first) as usize + 2,
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!("cursor {:08x}:{}", info.id, info.next)
+    );
+}
+
+#[tokio::test]
+async fn watch_link_error_prints_cursor() {
+    let radio = FakeRadio::new_radio();
+    radio
+        .journal()
+        .append(
+            &Event::ChannelRemoved {
+                channel: Some(0xa3),
+            }
+            .encode(),
+        )
+        .unwrap();
+    let info = radio.journal().info();
+    radio.set_eof_when_empty(true);
+    let (result, lines) = run(
+        &["watch", "--port", "test"],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(lines, vec![format!("cursor {:08x}:{}", info.id, info.next)]);
+}
+
+#[tokio::test]
+async fn watch_prints_cursor_on_cancel() {
+    let radio = FakeRadio::new_radio();
+    radio
+        .journal()
+        .append(
+            &Event::ChannelRemoved {
+                channel: Some(0xa3),
+            }
+            .encode(),
+        )
+        .unwrap();
+    let info = radio.journal().info();
+    let clock = AutoClock::new();
+    let time = FakeTime(WALL0);
+    let mut r = match Radio::connect(radio.clone(), clock, false, &time).await {
+        Ok(r) => r,
+        Err(_) => panic!("connect failed"),
+    };
+    let mut buf = Vec::new();
+    let code = match r.op_watch_with_cancel(None, None, &mut buf, async {}).await {
+        Ok(c) => c,
+        Err(_) => panic!("watch failed"),
+    };
+    assert_eq!(code, 0);
+    let text = String::from_utf8(buf).unwrap();
+    let lines: Vec<String> = text.lines().map(String::from).collect();
+    assert_eq!(lines, vec![format!("cursor {:08x}:{}", info.id, info.next)]);
+}
+
+#[tokio::test]
+async fn report_times_out_without_report_done() {
+    let radio = FakeRadio::new_radio();
+    radio.set_emit_report(true);
+    radio.drop_push_part(4, 0);
+    radio
+        .journal()
+        .append(
+            &Event::ChannelRemoved {
+                channel: Some(0x01),
+            }
+            .encode(),
+        )
+        .unwrap();
+    let (result, lines) = run(
+        &["report", "--port", "test"],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    let e = result.unwrap_err().to_string();
+    assert!(e.contains("ReportDone"), "{e}");
+    assert!(lines.iter().any(|l| l.contains("state ")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("report done")));
 }
 
 #[test]

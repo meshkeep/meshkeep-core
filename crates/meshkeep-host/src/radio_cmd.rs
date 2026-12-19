@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::io::{self, Write};
 use std::pin::pin;
 
@@ -22,12 +23,15 @@ use meshkeep_core::proto::client::{
 use meshkeep_core::proto::{
     F_MAX, GAP, OK, OP_READ_EVENTS, PUSH_CODE_MESHKEEP, RESP_CODE_MESHKEEP,
 };
-use meshkeep_core::{Invite, channel_hash};
+use meshkeep_core::{Error as CoreError, Invite, Millis, channel_hash};
 use rand_core::RngCore;
 
 use crate::client_cmd::clean;
 use crate::clock::{MonotonicClock, Time};
 use crate::depot_cmd::{CmdError, Link, OsRng, hex, unhex};
+
+/// How long `report` waits between frames before giving up on `ReportDone`.
+const REPORT_TIMEOUT_MS: Millis = 5_000;
 
 /// `mkhost radio --help`.
 pub const HELP: &str = "\
@@ -46,6 +50,7 @@ ops:
   report
 
 Each op runs the stock handshake, HELLO and SET_CLOCK (unless --no-clock), then the op.
+watch prints its resume cursor on exit; without --from it starts at the current end.
 A stock radio prints `stock firmware: no Meshkeep ops` and exits 2.";
 
 enum Op {
@@ -497,6 +502,31 @@ fn failure_text(f: Failure) -> &'static str {
     }
 }
 
+fn core_error_text(e: &CoreError) -> String {
+    match e {
+        CoreError::Truncated => "truncated".into(),
+        CoreError::BadLength => "bad length".into(),
+        CoreError::BadMac => "bad mac".into(),
+        CoreError::BadTag => "bad tag".into(),
+        CoreError::BadTrailer => "bad trailer".into(),
+        CoreError::WrongChannel => "wrong channel".into(),
+        CoreError::UnknownVersion => "unknown version".into(),
+        CoreError::UnknownKind => "unknown kind".into(),
+        CoreError::TooLong => "too long".into(),
+        CoreError::Invalid(s) => format!("invalid ({s})"),
+        _ => "invalid".into(),
+    }
+}
+
+async fn ctrl_c() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn print_gap(out: &mut dyn Write, journal: u32, first: u32) -> Result<(), Fail> {
+    writeln!(out, "gap: journal {journal:08x} from {first}")?;
+    Ok(())
+}
+
 /// Why connecting or running failed.
 enum Fail {
     /// The radio answered the stock handshake but not as Meshkeep firmware.
@@ -562,22 +592,24 @@ impl<T: Transport, C: Clock> Radio<T, C> {
             },
         };
         let mut ex = radio.client.hello(FORMAT_2);
-        let mut step = ex.start();
+        let Step::Send(first) = ex.start() else {
+            return Err(Fail::Cmd(CmdError::Config(
+                "HELLO: could not build request".into(),
+            )));
+        };
+        radio.send_frame(&first).await?;
         let reply = loop {
-            match step {
-                Step::Send(f) => {
-                    radio.send_frame(&f).await?;
-                    step = radio.wait_hello(&mut ex).await?;
-                }
-                Step::Done(r) => break r,
-                Step::Failed(Failure::NoReply) => return Err(Fail::Stock),
-                Step::Failed(f) => {
+            match radio.wait_hello(&mut ex).await? {
+                None => return Err(Fail::Stock),
+                Some(Step::Done(r)) => break r,
+                Some(Step::Wait) => continue,
+                Some(Step::Send(f)) => radio.send_frame(&f).await?,
+                Some(Step::Failed(f)) => {
                     return Err(Fail::Cmd(CmdError::Config(format!(
                         "HELLO failed: {}",
                         failure_text(f)
                     ))));
                 }
-                Step::Wait => step = radio.wait_hello(&mut ex).await?,
             }
         };
         if reply.status != OK {
@@ -631,26 +663,33 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         }
     }
 
-    async fn wait_hello(&mut self, ex: &mut Exchange) -> Result<Step, Fail> {
+    /// Waits the spec's 2 s once for the `HELLO` reply. Push frames,
+    /// including stock companion pushes 0x80 to 0x90, are not an answer.
+    async fn wait_hello(&mut self, ex: &mut Exchange) -> Result<Option<Step>, Fail> {
         let mut sleep = pin!(self.clock.sleep_ms(REPLY_TIMEOUT_MS));
         loop {
             tokio::select! {
                 biased;
                 r = self.t.recv() => {
                     let frame = r?;
-                    if frame.first() == Some(&RESP_CODE_MESHKEEP) {
+                    let Some(&code) = frame.first() else {
+                        continue;
+                    };
+                    if code == RESP_CODE_MESHKEEP {
                         match ex.on_frame(&frame) {
                             Step::Wait => {}
-                            s => return Ok(s),
+                            s => return Ok(Some(s)),
                         }
-                    } else if frame.first() == Some(&PUSH_CODE_MESHKEEP) {
+                    } else if (0x80..=0x90).contains(&code) {
+                        // Stock companion push (for example PUSH_CODE_LOG_RX_DATA).
+                    } else if code == PUSH_CODE_MESHKEEP {
                         self.pushes.push_back(frame);
                     } else {
                         return Err(Fail::Stock);
                     }
                 }
                 () = sleep.as_mut() => {
-                    return Ok(ex.on_timeout());
+                    return Ok(None);
                 }
             }
         }
@@ -698,7 +737,7 @@ impl<T: Transport, C: Clock> Radio<T, C> {
     ) -> Result<(u8, ReadEventsReply), Fail> {
         let ex = self.client.read_events(journal, cursor);
         let op = ex.op();
-        match self.exchange(ex).await? {
+        let result = match self.exchange(ex).await? {
             Outcome::Done(r) if r.status == OK || r.status == GAP => {
                 let reply = ReadEventsReply::parse(&r.body).ok_or_else(|| {
                     Fail::Cmd(CmdError::Config(format!(
@@ -718,7 +757,13 @@ impl<T: Transport, C: Clock> Radio<T, C> {
                 op_name(op),
                 failure_text(f)
             )))),
+        };
+        // Any push read while waiting for the reply belongs to the stream
+        // being replaced; the new stream replays from the cursor.
+        if result.is_ok() {
+            self.pushes.clear();
         }
+        result
     }
 
     async fn op_watch(
@@ -727,8 +772,28 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         for_s: Option<u64>,
         out: &mut dyn Write,
     ) -> Result<i32, Fail> {
-        let (jid, cursor) = from.unwrap_or((0, 0));
-        let (status, reply) = self.read_events_status(jid, cursor).await?;
+        self.op_watch_with_cancel(from, for_s, out, ctrl_c()).await
+    }
+
+    async fn op_watch_with_cancel<F: Future<Output = ()>>(
+        &mut self,
+        from: Option<(u32, u32)>,
+        for_s: Option<u64>,
+        out: &mut dyn Write,
+        cancel: F,
+    ) -> Result<i32, Fail> {
+        let hello_id = self.hello.journal_id;
+        let (jid, cursor) = from.unwrap_or((hello_id, self.hello.next_sequence));
+        let (status, reply) = match self.read_events_status(jid, cursor).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(out, "cursor {hello_id:08x}:{cursor}");
+                return Err(e);
+            }
+        };
+        if status == GAP {
+            print_gap(out, self.hello.journal_id, reply.first_sequence)?;
+        }
         let mut reader = EventReader::new(if status == OK {
             cursor
         } else {
@@ -743,14 +808,23 @@ impl<T: Transport, C: Clock> Radio<T, C> {
                 None => std::future::pending::<()>().await,
             }
         });
+        let mut cancel = pin!(cancel);
+        let mut loop_error: Option<Fail> = None;
         loop {
             let frame = if let Some(f) = self.pushes.pop_front() {
                 Some(f)
             } else {
                 tokio::select! {
                     biased;
-                    r = self.t.recv() => Some(r?),
+                    r = self.t.recv() => match r {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            loop_error = Some(Fail::Cmd(CmdError::Io(e)));
+                            None
+                        }
+                    },
                     () = sleep.as_mut() => None,
+                    () = cancel.as_mut() => None,
                 }
             };
             let Some(frame) = frame else { break };
@@ -758,21 +832,42 @@ impl<T: Transport, C: Clock> Radio<T, C> {
                 continue;
             }
             if let Some((seq, data)) = reader.on_frame(&frame) {
-                let _ = print_event(seq, &data, out)?;
+                match print_event(seq, &data, out) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        loop_error = Some(e);
+                        break;
+                    }
+                }
             }
             if reader.needs_resync() {
-                let (st, re) = self
+                match self
                     .read_events_status(self.hello.journal_id, reader.next_sequence())
-                    .await?;
-                reader.restart(st, &re);
+                    .await
+                {
+                    Ok((st, re)) => {
+                        if st == GAP
+                            && let Err(e) = print_gap(out, self.hello.journal_id, re.first_sequence)
+                        {
+                            loop_error = Some(e);
+                            break;
+                        }
+                        reader.restart(st, &re);
+                    }
+                    Err(e) => {
+                        loop_error = Some(e);
+                        break;
+                    }
+                }
             }
         }
-        writeln!(
-            out,
-            "cursor {:08x}:{}",
-            self.hello.journal_id,
-            reader.next_sequence()
-        )?;
+        let cursor = reader.next_sequence();
+        let wrote = writeln!(out, "cursor {:08x}:{cursor}", self.hello.journal_id);
+        if let Some(e) = loop_error {
+            let _ = wrote;
+            return Err(e);
+        }
+        wrote?;
         Ok(0)
     }
 
@@ -781,6 +876,9 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         let (status, reply) = self
             .read_events_status(self.hello.journal_id, cursor)
             .await?;
+        if status == GAP {
+            print_gap(out, self.hello.journal_id, reply.first_sequence)?;
+        }
         let mut reader = EventReader::new(if status == OK {
             cursor
         } else {
@@ -794,15 +892,25 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         };
         let bytes = cmd
             .encode(self.hello.command_version)
-            .map_err(|e| CmdError::Config(format!("ReportState: {e:?}")))?;
+            .map_err(|e| CmdError::Config(format!("ReportState: {}", core_error_text(&e))))?;
         let ex = self.client.command(&bytes);
         self.require_ok(ex).await?;
 
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(REPORT_TIMEOUT_MS));
         loop {
             let frame = if let Some(f) = self.pushes.pop_front() {
                 f
             } else {
-                self.t.recv().await?
+                tokio::select! {
+                    biased;
+                    r = self.t.recv() => r?,
+                    () = sleep.as_mut() => {
+                        return Err(Fail::Cmd(CmdError::Config(
+                            "report: timed out waiting for ReportDone".into(),
+                        )));
+                    }
+                }
             };
             if frame.first() != Some(&PUSH_CODE_MESHKEEP) {
                 continue;
@@ -816,6 +924,9 @@ impl<T: Transport, C: Clock> Radio<T, C> {
                 let (st, re) = self
                     .read_events_status(self.hello.journal_id, reader.next_sequence())
                     .await?;
+                if st == GAP {
+                    print_gap(out, self.hello.journal_id, re.first_sequence)?;
+                }
                 reader.restart(st, &re);
             }
         }
@@ -865,7 +976,10 @@ fn print_event(seq: u32, data: &[u8], out: &mut dyn Write) -> Result<Option<Even
         Ok(Some(ev)) => ev,
         Ok(None) => return Ok(None),
         Err(e) => {
-            return Err(Fail::Cmd(CmdError::Config(format!("event {seq}: {e:?}"))));
+            return Err(Fail::Cmd(CmdError::Config(format!(
+                "event {seq}: {}",
+                core_error_text(&e)
+            ))));
         }
     };
     writeln!(out, "{}", event_line(seq, &ev))?;
@@ -873,8 +987,12 @@ fn print_event(seq: u32, data: &[u8], out: &mut dyn Write) -> Result<Option<Even
 }
 
 fn encode_command(cmd: &Command<'_>, version: u8) -> Result<Vec<u8>, CmdError> {
-    cmd.encode(version)
-        .map_err(|e| CmdError::Config(format!("command not supported by radio: {e:?}")))
+    cmd.encode(version).map_err(|e| {
+        CmdError::Config(format!(
+            "command not supported by radio: {}",
+            core_error_text(&e)
+        ))
+    })
 }
 
 async fn execute<T: Transport, C: Clock, R: RngCore>(
@@ -1029,9 +1147,12 @@ pub async fn cmd_radio(args: &[String]) -> Result<(), CmdError> {
     let time = clock;
     let mut rng = OsRng::new()?;
     let mut out = io::stdout().lock();
-    let code = execute(args, link, clock, &time, &mut rng, &mut out).await?;
-    out.flush()?;
+    let result = execute(args, link, clock, &time, &mut rng, &mut out).await;
+    // Flush before an error or nonzero exit: main calls process::exit.
+    let flushed = out.flush();
     drop(out);
+    let code = result?;
+    flushed?;
     if code != 0 {
         std::process::exit(code);
     }
