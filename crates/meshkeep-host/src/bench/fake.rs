@@ -77,9 +77,6 @@ pub struct FakeFaults {
     pub duplicate_messages: bool,
     /// Push a Meshkeep code frame during a stock contact sync.
     pub leak_meshkeep: bool,
-    /// Our companion's packets for a Meshkeep frame wait this long in the
-    /// radio's queue before going on air; a reboot drops them.
-    pub mk_air_delay_ms: u64,
 }
 
 /// The two journal files and the keyed record map shared across a fake reboot.
@@ -141,8 +138,9 @@ pub struct MkRadio {
     rt: Option<MkRuntime>,
     booted: bool,
     rtc_unix: Option<u32>,
-    /// The radio reports a transmit only when the packet leaves its queue.
-    defer: bool,
+    /// Packets wait this long in the radio's queue before going on air, and
+    /// a transmit is reported when one leaves; a reboot drops the queue.
+    air_delay_ms: u64,
     /// Packets handed to the radio and not yet on air, with their handles.
     deferred: Vec<(Vec<u8>, u32)>,
 }
@@ -665,7 +663,7 @@ impl MkRadio {
             rt: None,
             booted: false,
             rtc_unix: None,
-            defer: false,
+            air_delay_ms: 0,
             deferred: Vec::new(),
         }
     }
@@ -681,7 +679,6 @@ impl MkRadio {
 
     fn boot(&mut self, now_ms: u64, faults: FakeFaults) {
         self.rt = None;
-        self.defer = faults.mk_air_delay_ms > 0;
         self.deferred.clear();
         let mut jrng = TestRng(self.server_rng.0 ^ 0x517c_c1b7_2722_0a95);
         let journal = JournalHandle::open(
@@ -905,7 +902,7 @@ impl MkRadio {
                 while let Some(tx) = m.poll_transmit(now) {
                     changed = true;
                     if let Some(handle) = tx.handle {
-                        if self.defer {
+                        if self.air_delay_ms > 0 {
                             self.deferred.push((tx.raw.to_vec(), handle));
                         } else {
                             m.transmitted(now, handle, &mut self.member_rng);
@@ -1516,11 +1513,11 @@ impl State {
         self.pump_air(now);
     }
 
-    /// Our companion's packets: on air now, returned, or held in its queue
-    /// while `mk_air_delay_ms` is set.
+    /// A Meshkeep radio's packets: on air now, returned, or held in its
+    /// queue while it has an air delay.
     fn mk_air(&mut self, i: usize, now: u64, air: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-        let delay = self.faults.mk_air_delay_ms;
         let r = &mut self.radios[i];
+        let delay = r.mk.as_ref().map_or(0, |m| m.air_delay_ms);
         if delay == 0 {
             r.transmitted.extend(air.iter().cloned());
             return air;
@@ -1954,10 +1951,17 @@ impl FakeAir {
         self.state.lock().unwrap().faults.leak_meshkeep = true;
     }
 
-    /// Holds our companion's packets for a Meshkeep frame `ms` in its
-    /// transmit queue, so a reboot soon after the frame loses them.
-    pub fn delay_mk_air(&self, ms: u64) {
-        self.state.lock().unwrap().faults.mk_air_delay_ms = ms;
+    /// Holds the Meshkeep radio `name`'s packets `ms` in its transmit queue,
+    /// reporting each transmit when it leaves, so a reboot soon after a send
+    /// loses them. Other radios are not delayed.
+    pub fn delay_mk_air(&self, name: &str, ms: u64) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("radio");
+        st.radios[i]
+            .mk
+            .as_mut()
+            .expect("a Meshkeep radio")
+            .air_delay_ms = ms;
     }
 
     /// Adds a repeater build on its CLI: a stock repeater, or with `depot` a Meshkeep depot that

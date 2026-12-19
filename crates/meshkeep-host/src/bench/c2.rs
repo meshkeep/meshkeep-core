@@ -4,17 +4,9 @@
 //! Two runs on the same bench: first the radio is reset after the flood,
 //! then second the radio is reset before the Send is acknowledged and the
 //! Send is repeated with the same reference. Each run passes when exactly
-//! one message with its text is announced, and the journal shows Stored
-//! (n >= 1) for it: the first run after Sent, the second after Sent if Sent
-//! shows at all. The observer check is reported as not run when no observer
-//! companion is on the bench.
-//!
-//! In the second run the message's record can be durable while its flood is
-//! still in the radio's queue. Such a message is never flooded again: the
-//! restored outbox waits `CHECK0` from boot, finds no path, and seeks the
-//! depot with a zero-hop resend, which the depot's announcement lists. That
-//! listing is the first confirmation, so the journal may go from Queued
-//! straight to Stored, and the run waits [`RESTORED_WAIT_MS`].
+//! one message with its text is announced, and the journal shows Sent then
+//! Stored (n >= 1) for it. The observer check is reported as not run when no
+//! observer companion is on the bench.
 
 use meshkeep_core::api::{Command, Event as ApiEvent, FORMAT_2};
 use meshkeep_core::link::{self, LinkKind};
@@ -30,11 +22,6 @@ use super::{BenchError, Connector, Nodes, Planned, Scenario, Verdict};
 use crate::clock::HostClock;
 
 pub const NAME: &str = "c2";
-
-/// Wait after the resend in the second run: `CHECK0` (180 s) from the
-/// radio's boot, up to 30 s of boot, then the seeking resend, the depot's
-/// announcement and the epoch confirmation.
-pub const RESTORED_WAIT_MS: u64 = 360_000;
 
 const REBOOT_FRAME: [u8; 7] = [19, b'r', b'e', b'b', b'o', b'o', b't'];
 
@@ -231,12 +218,15 @@ impl C2 {
 
             // Close the port and let the radio finish on its own.
             nodes.disconnect(mk);
-            let wait = if run_no == 1 {
-                WAIT_MS
-            } else {
-                RESTORED_WAIT_MS
-            };
-            wait_and_pump(nodes, observer, host.as_mut(), clock, wait, &mut run_heard).await?;
+            wait_and_pump(
+                nodes,
+                observer,
+                host.as_mut(),
+                clock,
+                WAIT_MS,
+                &mut run_heard,
+            )
+            .await?;
 
             nodes.connect(mk).await?;
             let (hello2, status, events) = {
@@ -298,9 +288,6 @@ impl C2 {
                             "one message queued, Sent seq {sseq} then Stored ({stored_n}) seq {tseq}"
                         ))
                     }
-                    (None, Some((_, tseq))) if run_no == 2 && stored_n >= 1 => Ok(format!(
-                        "one message queued, Stored ({stored_n}) seq {tseq}, listed by the depot before any Sent"
-                    )),
                     (None, _) => Err("one message queued but no Sent state".into()),
                     (_, None) => Err("one message queued but no Stored state".into()),
                     _ => Err(format!("Stored n was {stored_n}, want at least 1")),
@@ -480,10 +467,9 @@ impl Scenario for C2 {
             Planned {
                 role: MKCOMPANION,
                 what: format!(
-                    "run 2: send {} with ref {}, reset before the reply, reconnect and resend the same reference, wait {} s",
+                    "run 2: send {} with ref {}, reset before the reply, reconnect and resend the same reference",
                     test_text(self.run, "c2 reset-before-ack"),
-                    crate::depot_cmd::hex(&test_reference(self.run, 102)),
-                    RESTORED_WAIT_MS / 1000
+                    crate::depot_cmd::hex(&test_reference(self.run, 102))
                 ),
                 raw: Vec::new(),
             },

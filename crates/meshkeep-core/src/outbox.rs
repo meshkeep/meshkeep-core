@@ -7,8 +7,9 @@
 //! random source, and [`Outbox::next_deadline`] says when to call again. The
 //! [`PathBook`] is shared with member sync, so it is passed in on every call.
 //!
-//! A message is flooded once. Every later send goes along a path to a pinned
-//! depot, or zero-hop. Custody is tracked per piece as (depot, epoch,
+//! A message is flooded once, counting only a flood confirmed transmitted:
+//! one restored without that confirmation floods again with the same bytes.
+//! Every later send goes along a path to a pinned depot, or zero-hop. Custody is tracked per piece as (depot, epoch,
 //! attempt) records; the message is Stored only when every piece is held by
 //! at least one pinned depot or marked evicted, and its copy is dropped only
 //! once every recorded depot has answered a release check, in the recorded
@@ -380,6 +381,9 @@ struct Message {
     armed: bool,
     pending: heapless::Vec<Resend, MAX_PENDING>,
     retired: bool,
+    /// Restored flooded but never confirmed transmitted: flood attempt 0
+    /// once more, as if new.
+    reflood: bool,
 }
 
 impl Message {
@@ -876,6 +880,7 @@ impl Outbox {
             armed: true,
             pending: heapless::Vec::new(),
             retired: false,
+            reflood: false,
         };
         emit_state(&mut m, out);
         out.push(OutboxOutput::PersistStream {
@@ -1181,6 +1186,10 @@ impl Outbox {
             }
             if m.phase == Phase::Queued && m.flooded {
                 m.phase = Phase::Sent;
+                m.reflood = false;
+                if m.timer.is_none() {
+                    m.timer = Some(now.saturating_add(self.timers.check0));
+                }
                 emit_state(m, out);
             }
             if m.phase == Phase::Stored {
@@ -1572,7 +1581,7 @@ impl Outbox {
             let waiting = self
                 .messages
                 .iter()
-                .any(|m| m.phase == Phase::Queued && !m.flooded);
+                .any(|m| m.phase == Phase::Queued && (!m.flooded || m.reflood));
             if waiting {
                 let s = u64::from(self.valid_from - wall);
                 self.window_at = Some(now.saturating_add(s * 1000));
@@ -1713,7 +1722,7 @@ impl Outbox {
         let due = m.timer.is_some_and(|t| t <= now);
         match m.phase {
             Phase::Queued => {
-                if !m.flooded {
+                if !m.flooded || m.reflood {
                     if self.in_window(wall) {
                         self.flood(i, now, out);
                         return true;
@@ -1809,6 +1818,7 @@ impl Outbox {
         {
             let m = &mut self.messages[i];
             m.flooded = true;
+            m.reflood = false;
             for (j, p) in m.pieces.iter_mut().enumerate() {
                 if let Ok((payload, hash)) = attempt(&self.keys, &p.record, 0) {
                     if p.hashes.is_empty() {
@@ -2415,8 +2425,9 @@ impl Outbox {
     }
 
     /// Arms the timers of restored messages from `now` and reports their
-    /// states. A restored message that was flooded is never flooded again:
-    /// it waits `CHECK0` and checks.
+    /// states. A restored message whose flood was confirmed transmitted is
+    /// never flooded again: it waits `CHECK0` and checks. One flooded but
+    /// never confirmed floods attempt 0 once more, inside the window.
     ///
     /// `epochs` are the epochs member sync has confirmed, per depot, oldest
     /// first. The outbox does not persist them: the host keeps them with
@@ -2496,6 +2507,7 @@ fn echo_check(
     }
     if m.phase == Phase::Queued {
         m.phase = Phase::Sent;
+        m.reflood = false;
         m.timer = Some(now.saturating_add(check0));
     }
     emit_state(m, out);
@@ -2734,6 +2746,7 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         armed: false,
         pending: heapless::Vec::new(),
         retired: false,
+        reflood: false,
     };
     if flooded {
         for p in &mut m.pieces {
@@ -2746,8 +2759,14 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
         }
         m.phase = if stored && m.all_held() {
             Phase::Stored
-        } else {
+        } else if m.transmitted() {
             Phase::Sent
+        } else {
+            // The flood may never have left the radio: only a confirmed
+            // flood counts as the one flood. The same bytes go again, so a
+            // copy that did go out is dropped as a duplicate.
+            m.reflood = true;
+            Phase::Queued
         };
     }
     Ok(m)

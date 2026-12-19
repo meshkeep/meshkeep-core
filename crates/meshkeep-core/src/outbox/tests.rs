@@ -238,6 +238,23 @@ impl H {
         for r in records {
             self.ob.restore(r).unwrap();
         }
+        // A restored flood never confirmed goes once more: it counts as the
+        // same one flood.
+        for m in &self.ob.messages {
+            if !m.reflood {
+                continue;
+            }
+            for p in &m.pieces {
+                if let Some(h0) = p.hashes.first()
+                    && let Some(n) = self.floods.get_mut(&h0.0)
+                {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            if let Some(e) = self.slots.get_mut(&(m.id.sender_epoch, m.id.sequence)) {
+                e.0 = e.0.saturating_sub(m.pieces.len());
+            }
+        }
         self.paths = PathBook::new();
         self.now += 5 * S;
         let wall = self.wall();
@@ -1750,26 +1767,49 @@ fn restart_keeps_stored_message() {
 }
 
 #[test]
-fn restart_after_flood_never_floods_again() {
+fn restart_before_flood_confirmed_floods_once_more() {
     let mut h = H::new(&[D1]);
     let mut d = Depot::new(D1, E1);
     let (id, out) = h.send("hello");
+    let first = floods(&out);
     let recs = persists(&out);
-    // Power lost before any echo: never confirmed, so shown Queued.
+    // Power lost before any echo: never confirmed, so the flood may not
+    // have left the radio. The same bytes go once more.
     let out = h.restart(&recs);
     assert_eq!(states(&out), vec![OutboxState::Queued]);
+    let again = floods(&out);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again, first, "the same attempt 0 bytes");
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+    // Heard repeated this time: Sent, then the normal path.
+    assert_eq!(states(&h.heard(&echo(&again[0]))), vec![OutboxState::Sent]);
+    h.confirm(D1, E1);
+    h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
+    let out = h.advance(h.timers.check0);
+    assert!(d.check_in(&out).is_some());
     assert!(floods(&out).is_empty());
-    // Timers re-armed from the restart; depot reachable again.
+    let (id2, _) = h.send("again");
+    assert_ne!(id2, id);
+}
+
+#[test]
+fn restart_after_flood_confirmed_never_floods_again() {
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    let (id, out) = h.send("hello");
+    let e = echo(&floods(&out)[0]);
+    let out = h.heard(&e);
+    let recs = persists(&out);
+    assert_eq!(recs.len(), 1, "the confirmation is written");
+    let out = h.restart(&recs);
+    assert_eq!(states(&out), vec![OutboxState::Sent]);
+    assert!(floods(&out).is_empty());
     h.confirm(D1, E1);
     h.heard(&d.announce_via(&two_hop(0x70), &empty_path(), &[]));
     let out = h.advance(h.timers.check0);
     assert!(d.check_in(&out).is_some());
     assert!(floods(&out).is_empty());
     assert_eq!(h.ob.phase_of(&id), Some(Phase::Checking));
-    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
-    // A new message after restart takes the next free sequence or stream.
-    let (id2, _) = h.send("again");
-    assert_ne!(id2, id);
 }
 
 #[test]
@@ -1989,9 +2029,10 @@ fn restart_with_confirmed_epochs_hears_announcements() {
     d.store(&out);
     let recs = persists(&out);
     h.restart(&recs);
+    // The listing is the first confirmation of the flood sent again.
     assert_eq!(
         states(&h.heard(&d.announce())),
-        vec![OutboxState::Stored(1)]
+        vec![OutboxState::Sent, OutboxState::Stored(1)]
     );
     assert_eq!(h.ob.state(&id), Some(OutboxState::Stored(1)));
 }

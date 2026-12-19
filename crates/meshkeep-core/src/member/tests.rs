@@ -471,7 +471,7 @@ fn transmits_that_depend_on_no_unsaved_record_carry_on() {
 }
 
 #[test]
-fn restart_from_records_keeps_the_message_and_never_refloods() {
+fn restart_from_records_floods_an_unconfirmed_message_once_more() {
     let mut h = H::new(&[D1]);
     let id = h.send("hello");
     h.drain_ok();
@@ -483,12 +483,15 @@ fn restart_from_records_keeps_the_message_and_never_refloods() {
         message: id,
         state: OutboxState::Queued,
     }));
+    assert_eq!(
+        h.floods().len(),
+        1,
+        "never confirmed transmitted, so flooded once more"
+    );
+    h.sent.clear();
     h.advance(60 * S);
     h.drain_ok();
-    assert!(
-        h.floods().is_empty(),
-        "a restored message is not flooded again"
-    );
+    assert!(h.floods().is_empty(), "and only once");
     // The stream continues past the restored message.
     let id2 = h.send("again");
     assert_eq!(id2.sender_epoch, id.sender_epoch);
