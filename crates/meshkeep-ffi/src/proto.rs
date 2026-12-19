@@ -24,9 +24,10 @@ pub fn capabilities(roles: u8) -> u64 {
 }
 
 impl<R: RngCore> Node<R> {
-    /// Bit 0: the member's storage fault.
+    /// Bit 0: a member or node record storage fault.
     pub fn faults(&self) -> u8 {
         u8::from(self.member_status().is_some_and(|m| m.storage_fault))
+            | u8::from(self.node_fault())
     }
 }
 

@@ -976,7 +976,7 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
             rx_ignored: node.counters.rx_ignored,
             capabilities: caps,
             command_version: node.format(),
-            faults: u8::from(m.storage_fault) | core.server.faults(),
+            faults: u8::from(m.storage_fault) | core.server.faults() | u8::from(node.node_fault()),
             heap_budget: budget as u32,
             heap_used: used as u32,
             heap_peak: peak as u32,

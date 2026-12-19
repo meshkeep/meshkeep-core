@@ -83,13 +83,21 @@ enum Src {
     /// A member channel in `members`, by slot.
     Slot(u8),
     Depot(DepotId),
-    /// A record delete: nothing to answer.
+    /// A node-level record write or delete that is retried on failure.
+    Node,
+    /// No answer to route: an event, or a persist of a dropped member.
     None,
 }
 
 struct Held {
     out: Output,
     src: Src,
+}
+
+/// A node-level record write waiting for its retry time.
+struct PendingWrite {
+    out: Output,
+    due: u64,
 }
 
 struct Chan {
@@ -147,6 +155,16 @@ pub struct Node<R: RngCore> {
     record_keys: Vec<[u8; 17]>,
     /// Latest time any call reported, for `poll_output` (which takes none).
     last_now: Now,
+    /// A failed node-level record waiting to be offered again.
+    node_retry: Option<PendingWrite>,
+    /// The node-level record handed out and not yet answered.
+    node_inflight: Option<Output>,
+    /// Failed attempts on the current node-level record.
+    node_fails: u8,
+    /// Node-level record writes are in a storage fault.
+    node_fault: bool,
+    /// StorageFault or StorageRecovered events waiting to be emitted.
+    node_fault_events: VecDeque<Vec<u8>>,
     /// Member channels in slot order (`max_member_channels` 1 to 4).
     members: Vec<MemberSlot>,
     /// Next member channel to ask for a transmit, for round-robin.
@@ -187,6 +205,11 @@ impl<R: RngCore> Node<R> {
             invite_newer: false,
             record_keys: Vec::new(),
             last_now: Now::new(0, None),
+            node_retry: None,
+            node_inflight: None,
+            node_fails: 0,
+            node_fault: false,
+            node_fault_events: VecDeque::new(),
             members: Vec::new(),
             member_tx_next: 0,
             depot_records: Vec::new(),
@@ -263,7 +286,7 @@ impl<R: RngCore> Node<R> {
                 Ok(())
             }
             MK_CLASS_INVITE => {
-                if !self.member_role() {
+                if !self.member_role() || key.id[..15].iter().any(|&b| b != 0) {
                     return Err(self.fail(MK_ERR_INPUT));
                 }
                 let Some((&version, body)) = value.split_first() else {
@@ -285,7 +308,14 @@ impl<R: RngCore> Node<R> {
                 };
                 let invite = match Invite::from_text(text) {
                     Ok(i) => i,
-                    Err(e) => return Err(self.fail(code(&e))),
+                    Err(e) => {
+                        let c = code(&e);
+                        if c == MK_ERR_VERSION {
+                            self.invite_newer = true;
+                            self.note_record_key(key_bytes(key.class, &key.id), true);
+                        }
+                        return Err(self.fail(c));
+                    }
                 };
                 let hash = key.id[15];
                 if meshkeep_core::channel_hash(&invite.secret) != hash {
@@ -319,27 +349,45 @@ impl<R: RngCore> Node<R> {
                 self.counters.last_error = c;
                 return Err(c);
             }
+            // Validate every restored invite before changing anything, so a
+            // failed start keeps them for a retry.
+            let mut new_hashes: Vec<u8> = Vec::new();
+            for (hash, invite) in &self.invite_records {
+                if let Some(slot) = self.members.iter().find(|s| s.hash == *hash) {
+                    if slot.invite.secret.0 != invite.secret.0 {
+                        let c = MK_ERR_FULL;
+                        self.counters.last_error = c;
+                        return Err(c);
+                    }
+                } else if !new_hashes.contains(hash) {
+                    new_hashes.push(*hash);
+                }
+            }
+            if self.members.len() + new_hashes.len() > self.max_member_channels {
+                let c = MK_ERR_FULL;
+                self.counters.last_error = c;
+                return Err(c);
+            }
             // Each restored invite builds its member before its records are
-            // given to it. An invite configured before start still works and
-            // persists nothing.
-            let invites = core::mem::take(&mut self.invite_records);
-            for (hash, invite) in invites {
-                let terms = invite_terms(&invite);
+            // given to it. A configured invite of a higher version wins over
+            // the restored one; on a tie the restored record wins. An invite
+            // configured before start still works and persists nothing.
+            let restored = self.invite_records.clone();
+            for (hash, invite) in restored {
                 if let Some(i) = self.members.iter().position(|s| s.hash == hash) {
-                    if self.members[i].invite.secret.0 != invite.secret.0 {
-                        let c = MK_ERR_FULL;
-                        self.counters.last_error = c;
-                        return Err(c);
+                    if self.members[i].invite.version > invite.version {
+                        let kept = self.members[i].invite.clone();
+                        let terms = invite_terms(&kept);
+                        let m = self.build_member_for(hash, &kept, terms);
+                        self.members[i].member = m;
+                    } else {
+                        let terms = invite_terms(&invite);
+                        let m = self.build_member_for(hash, &invite, terms);
+                        self.members[i].invite = invite;
+                        self.members[i].member = m;
                     }
-                    let m = self.build_member_for(hash, &invite, terms);
-                    self.members[i].invite = invite;
-                    self.members[i].member = m;
                 } else {
-                    if self.members.len() >= self.max_member_channels {
-                        let c = MK_ERR_FULL;
-                        self.counters.last_error = c;
-                        return Err(c);
-                    }
+                    let terms = invite_terms(&invite);
                     let m = self.build_member_for(hash, &invite, terms);
                     self.members.push(MemberSlot {
                         hash,
@@ -355,6 +403,7 @@ impl<R: RngCore> Node<R> {
                     return Err(c);
                 }
             }
+            self.invite_records.clear();
             // Boot is the connect: every started member gets the zero-hop
             // resend and the reconnect (G9).
             for i in 0..self.members.len() {
@@ -485,6 +534,7 @@ impl<R: RngCore> Node<R> {
     }
 
     /// Queues the invite record then the `Channel` event for it.
+    #[inline(never)]
     fn queue_invite_outputs(&mut self, hash: u8, invite: &Invite) {
         let key = invite_record_key(hash);
         let value = invite_record_value(invite);
@@ -495,7 +545,7 @@ impl<R: RngCore> Node<R> {
                 key,
                 value,
             },
-            src: Src::None,
+            src: Src::Node,
         });
         let value = ApiEvent::Channel {
             channel: Some(hash),
@@ -527,8 +577,11 @@ impl<R: RngCore> Node<R> {
     }
 
     /// Drops a member channel and queues a delete (empty value) for every
-    /// class 1 to 3, 8 and 9 record it had, then `ChannelRemoved`. An unknown
-    /// hash is `Ok` with nothing queued.
+    /// class 1 to 3, 8 and 9 record it had, then `ChannelRemoved`. The class
+    /// 8 invite record is deleted last, so a power cut leaves either a
+    /// channel that can be built and left again or no records at all. An
+    /// unknown hash still deletes stored records under that hash (`MK_OK`
+    /// and nothing queued when there are none).
     #[inline(never)]
     fn remove_member(&mut self, bytes: &[u8]) -> Result<(), i32> {
         if !self.member_role() {
@@ -538,47 +591,56 @@ impl<R: RngCore> Node<R> {
             return Err(MK_ERR_INPUT);
         };
         let hash = *hash;
-        let Some(idx) = self.members.iter().position(|s| s.hash == hash) else {
-            return Ok(());
-        };
-        self.members.remove(idx);
-        if self.member_tx_next >= self.members.len() {
-            self.member_tx_next = 0;
-        }
-        match self.inflight {
-            Some(Src::Slot(i)) if usize::from(i) == idx => self.inflight = Some(Src::None),
-            Some(Src::Slot(i)) if usize::from(i) > idx => {
-                self.inflight = Some(Src::Slot(i - 1));
+        let idx = self.members.iter().position(|s| s.hash == hash);
+        if let Some(idx) = idx {
+            self.members.remove(idx);
+            if self.member_tx_next >= self.members.len() {
+                self.member_tx_next = 0;
             }
-            _ => {}
-        }
-        let held_slot = match self.held_out.as_ref() {
-            Some(Held {
-                src: Src::Slot(i), ..
-            }) => Some(usize::from(*i)),
-            _ => None,
-        };
-        if let Some(i) = held_slot {
-            if i == idx {
-                self.held_out = None;
-            } else if i > idx
-                && let Some(Held { src, .. }) = self.held_out.as_mut()
-            {
-                *src = Src::Slot((i - 1) as u8);
+            match self.inflight {
+                Some(Src::Slot(i)) if usize::from(i) == idx => self.inflight = Some(Src::None),
+                Some(Src::Slot(i)) if usize::from(i) > idx => {
+                    self.inflight = Some(Src::Slot(i - 1));
+                }
+                _ => {}
+            }
+            let held_slot = match self.held_out.as_ref() {
+                Some(Held {
+                    src: Src::Slot(i), ..
+                }) => Some(usize::from(*i)),
+                _ => None,
+            };
+            if let Some(i) = held_slot {
+                if i == idx {
+                    self.held_out = None;
+                } else if i > idx
+                    && let Some(Held { src, .. }) = self.held_out.as_mut()
+                {
+                    *src = Src::Slot((i - 1) as u8);
+                }
             }
         }
         self.member_records.retain(|(k, _)| k.id[15] != hash);
         self.invite_records.retain(|(h, _)| *h != hash);
         let mut deletes = Vec::new();
+        let mut invite_delete = None;
         self.record_keys.retain(|k| {
             let member_class = matches!(k[0], 1..=3 | 8 | 9);
             if member_class && k[16] == hash {
-                deletes.push(*k);
+                if k[0] == MK_CLASS_INVITE {
+                    invite_delete = Some(*k);
+                } else {
+                    deletes.push(*k);
+                }
                 false
             } else {
                 true
             }
         });
+        if let Some(k) = invite_delete {
+            deletes.push(k);
+        }
+        let any_deleted = !deletes.is_empty();
         for key in deletes {
             self.out.push_back(Held {
                 out: Output {
@@ -586,27 +648,32 @@ impl<R: RngCore> Node<R> {
                     key,
                     value: Vec::new(),
                 },
+                src: Src::Node,
+            });
+        }
+        if idx.is_some() || any_deleted {
+            let value = ApiEvent::ChannelRemoved {
+                channel: Some(hash),
+            }
+            .encode();
+            self.out.push_back(Held {
+                out: Output {
+                    kind: MK_OUT_EVENT,
+                    key: [0; 17],
+                    value,
+                },
                 src: Src::None,
             });
         }
-        let value = ApiEvent::ChannelRemoved {
-            channel: Some(hash),
-        }
-        .encode();
-        self.out.push_back(Held {
-            out: Output {
-                kind: MK_OUT_EVENT,
-                key: [0; 17],
-                value,
-            },
-            src: Src::None,
-        });
         Ok(())
     }
 
     /// Applies an invite update heard on air: rewrites the class 8 record
     /// with the new version and emits `Channel` again. Updates that are not
-    /// newer than the held invite are ignored.
+    /// newer than the held invite are ignored. For a channel configured
+    /// before `start`, which writes no record then, the first accepted update
+    /// writes the record as a join after start does.
+    #[inline(never)]
     fn accept_invite_update(&mut self, idx: usize, u: &meshkeep_core::record::InviteUpdate) {
         let Some(slot) = self.members.get_mut(idx) else {
             return;
@@ -839,7 +906,7 @@ impl<R: RngCore> Node<R> {
                 key: depot_key(id),
                 value: Vec::new(),
             },
-            src: Src::None,
+            src: Src::Node,
         });
     }
 
@@ -1009,6 +1076,9 @@ impl<R: RngCore> Node<R> {
                 take(t);
             }
         }
+        if let Some(r) = &self.node_retry {
+            take(r.due);
+        }
         d
     }
 
@@ -1064,7 +1134,11 @@ impl<R: RngCore> Node<R> {
     }
 
     fn output_waiting(&self) -> bool {
-        if self.held_out.is_some() || !self.out.is_empty() {
+        if self.held_out.is_some()
+            || !self.out.is_empty()
+            || self.node_retry.is_some()
+            || !self.node_fault_events.is_empty()
+        {
             return true;
         }
         if self.member_role() {
@@ -1101,62 +1175,87 @@ impl<R: RngCore> Node<R> {
             return Ok(None);
         }
         if self.held_out.is_none() {
-            self.held_out = match self.out.pop_front() {
-                Some(h) => Some(h),
-                None => {
-                    let mut held = None;
-                    while let Some((slot, o)) = self.next_member_output() {
-                        held = match o {
-                            MemberOutput::Persist { key, value } => {
-                                let mut kb = key_bytes(key.class, &key.id);
-                                let src = match slot {
-                                    Some(i) => {
-                                        kb[16] = self.members[usize::from(i)].hash;
-                                        self.note_record_key(kb, !value.is_empty());
-                                        Src::Slot(i)
-                                    }
-                                    None => Src::Member,
-                                };
-                                Some(Held {
-                                    out: Output {
-                                        kind: MK_OUT_PERSIST,
-                                        key: kb,
-                                        value,
-                                    },
-                                    src,
-                                })
-                            }
-                            MemberOutput::Event(e) => {
-                                if let (Some(i), meshkeep_core::MemberEvent::InviteUpdate(u)) =
-                                    (slot, &e)
-                                {
-                                    self.accept_invite_update(usize::from(i), u);
-                                }
-                                let value = match slot {
-                                    Some(i) => encode_member_event(
-                                        &e,
-                                        Some(self.members[usize::from(i)].hash),
-                                        FORMAT_2,
-                                    ),
-                                    None => codec::member_event(&e),
-                                };
-                                value.map(|value| Held {
-                                    out: Output {
-                                        kind: MK_OUT_EVENT,
-                                        key: [0; 17],
-                                        value,
-                                    },
-                                    src: Src::None,
-                                })
-                            }
-                        };
-                        if held.is_some() {
-                            break;
-                        }
-                    }
-                    held
+            if let Some(value) = self.node_fault_events.pop_front() {
+                self.held_out = Some(Held {
+                    out: Output {
+                        kind: MK_OUT_EVENT,
+                        key: [0; 17],
+                        value,
+                    },
+                    src: Src::None,
+                });
+            } else if let Some(r) = &self.node_retry {
+                if self.last_now.mono < r.due {
+                    return Ok(None);
                 }
-            };
+                let r = self.node_retry.take().ok_or(MK_ERR_STATE)?;
+                self.held_out = Some(Held {
+                    out: r.out,
+                    src: Src::Node,
+                });
+            } else {
+                self.held_out = match self.out.pop_front() {
+                    Some(h) => {
+                        if h.src == Src::Node {
+                            self.node_fails = 0;
+                        }
+                        Some(h)
+                    }
+                    None => {
+                        let mut held = None;
+                        while let Some((slot, o)) = self.next_member_output() {
+                            held = match o {
+                                MemberOutput::Persist { key, value } => {
+                                    let mut kb = key_bytes(key.class, &key.id);
+                                    let src = match slot {
+                                        Some(i) => {
+                                            kb[16] = self.members[usize::from(i)].hash;
+                                            self.note_record_key(kb, !value.is_empty());
+                                            Src::Slot(i)
+                                        }
+                                        None => Src::Member,
+                                    };
+                                    Some(Held {
+                                        out: Output {
+                                            kind: MK_OUT_PERSIST,
+                                            key: kb,
+                                            value,
+                                        },
+                                        src,
+                                    })
+                                }
+                                MemberOutput::Event(e) => {
+                                    if let (Some(i), meshkeep_core::MemberEvent::InviteUpdate(u)) =
+                                        (slot, &e)
+                                    {
+                                        self.accept_invite_update(usize::from(i), u);
+                                    }
+                                    let value = match slot {
+                                        Some(i) => encode_member_event(
+                                            &e,
+                                            Some(self.members[usize::from(i)].hash),
+                                            FORMAT_2,
+                                        ),
+                                        None => codec::member_event(&e),
+                                    };
+                                    value.map(|value| Held {
+                                        out: Output {
+                                            kind: MK_OUT_EVENT,
+                                            key: [0; 17],
+                                            value,
+                                        },
+                                        src: Src::None,
+                                    })
+                                }
+                            };
+                            if held.is_some() {
+                                break;
+                            }
+                        }
+                        held
+                    }
+                };
+            }
         }
         let Some(h) = self.held_out.as_ref() else {
             return Ok(None);
@@ -1168,6 +1267,13 @@ impl<R: RngCore> Node<R> {
         let h = self.held_out.take().ok_or(MK_ERR_STATE)?;
         if h.out.kind == MK_OUT_PERSIST {
             self.inflight = Some(h.src);
+            if h.src == Src::Node {
+                self.node_inflight = Some(Output {
+                    kind: h.out.kind,
+                    key: h.out.key,
+                    value: h.out.value.clone(),
+                });
+            }
         }
         Ok(Some(h.out))
     }
@@ -1194,6 +1300,35 @@ impl<R: RngCore> Node<R> {
                         .depot
                         .persist_done(now.mono, ok, &mut self.rng);
                     self.absorb(h, outs);
+                }
+            }
+            Src::Node => {
+                let out = self.node_inflight.take();
+                if ok {
+                    self.node_fails = 0;
+                    if self.node_fault {
+                        self.node_fault = false;
+                        self.node_fault_events
+                            .push_back(ApiEvent::StorageRecovered.encode());
+                    }
+                } else if let Some(out) = out {
+                    self.node_fails = self.node_fails.saturating_add(1);
+                    let wait = match self.node_fails {
+                        1 => 1_000,
+                        2 => 10_000,
+                        3 => 60_000,
+                        _ => 600_000,
+                    };
+                    if self.node_fails >= 4 && !self.node_fault {
+                        self.node_fault = true;
+                        self.node_fault_events
+                            .push_back(ApiEvent::StorageFault.encode());
+                        crate::rt::log(1, format_args!("record write: storage fault"));
+                    }
+                    self.node_retry = Some(PendingWrite {
+                        out,
+                        due: now.mono.saturating_add(wait),
+                    });
                 }
             }
             Src::None => {}
@@ -1276,6 +1411,11 @@ impl<R: RngCore> Node<R> {
 
     pub fn started(&self) -> bool {
         self.started.is_some()
+    }
+
+    /// True while node-level record writes are in a storage fault.
+    pub fn node_fault(&self) -> bool {
+        self.node_fault
     }
 
     /// The size the last `MK_ERR_BUFFER` needed.
