@@ -388,8 +388,13 @@ impl<'a, K: Connector, C: HostClock> LinkSession<'a, K, C> {
     }
 
     pub async fn hello(&mut self) -> Result<meshkeep_core::proto::client::HelloReply, String> {
-        let r = self.radio();
-        r.hello_op().await.map_err(crate::radio_cmd::Fail::text)
+        let h = self
+            .radio()
+            .hello_op()
+            .await
+            .map_err(crate::radio_cmd::Fail::text)?;
+        self.nodes.nodes[self.idx].hello = Some(h);
+        Ok(h)
     }
 
     pub async fn set_clock(&mut self, unix: u32) -> Result<(), String> {

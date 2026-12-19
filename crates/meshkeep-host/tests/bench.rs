@@ -121,6 +121,95 @@ fn airtime_matches_the_spec() {
     assert_eq!(airtime_cs(airtime_us(250)), 225);
 }
 
+#[tokio::test]
+async fn sent_counter_counts_every_transmitting_command() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use meshkeep_companion::Transport;
+    use meshkeep_companion::codes::resp;
+    use meshkeep_host::bench::{
+        CMD_ADD_UPDATE_CONTACT, CMD_SEND_TXT_MSG, Log, NodeSpec, Recorder, Scope,
+    };
+
+    async fn exchange<T: Transport>(rec: &mut T, frame: &[u8]) -> Vec<u8> {
+        rec.send(frame).await.unwrap();
+        rec.recv().await.unwrap()
+    }
+
+    let air = FakeAir::new();
+    air.add("a", FakeSettings::bench());
+    let clock = FakeClock::new();
+    let spec = NodeSpec {
+        name: "a".into(),
+        port: "/dev/fake-a".into(),
+        role: "companion".into(),
+    };
+    let mut connector = air.clone();
+    let link = Connector::open(&mut connector, &spec).await.unwrap();
+    let log = Arc::new(Mutex::new(Log::default()));
+    let mut rec = Recorder::new(
+        link,
+        0,
+        log.clone(),
+        Arc::new(AtomicBool::new(true)),
+        Scope {
+            may_set_channel: true,
+            may_admin: true,
+            may_reboot: false,
+            may_meshkeep: false,
+        },
+        clock,
+    );
+
+    // A channel and a contact so every transmit command succeeds.
+    let mut set_channel = vec![0u8; 50];
+    set_channel[0] = cmd::SET_CHANNEL;
+    set_channel[2..6].copy_from_slice(b"test");
+    set_channel[34..].copy_from_slice(&[7u8; 16]);
+    assert_eq!(exchange(&mut rec, &set_channel).await[0], resp::OK);
+    let mut contact = vec![0u8; 136];
+    contact[0] = CMD_ADD_UPDATE_CONTACT;
+    contact[1..33].copy_from_slice(&[0xCD; 32]);
+    contact[35] = 0xff;
+    contact[100..103].copy_from_slice(b"obs");
+    assert_eq!(exchange(&mut rec, &contact).await[0], resp::OK);
+    assert_eq!(
+        exchange(&mut rec, &[cmd::DEVICE_QUERY, 3]).await[0],
+        resp::DEVICE_INFO
+    );
+
+    assert_eq!(
+        exchange(&mut rec, &[cmd::SEND_SELF_ADVERT, 1]).await[0],
+        resp::OK
+    );
+    let mut msg = vec![cmd::SEND_CHANNEL_TXT_MSG, 0, 0];
+    msg.extend_from_slice(&1_766_000_000u32.to_le_bytes());
+    msg.extend_from_slice(b"hello");
+    assert_eq!(exchange(&mut rec, &msg).await[0], resp::OK);
+    let mut dm = vec![CMD_SEND_TXT_MSG, 0, 0];
+    dm.extend_from_slice(&1_766_000_000u32.to_le_bytes());
+    dm.extend_from_slice(&[0xCD; 6]);
+    dm.extend_from_slice(b"hi");
+    assert_eq!(exchange(&mut rec, &dm).await[0], resp::SENT);
+    let mut trace = vec![cmd::SEND_TRACE_PATH];
+    trace.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    trace.extend_from_slice(&0x9abc_def0u32.to_le_bytes());
+    trace.push(0);
+    trace.push(0x21);
+    assert_eq!(exchange(&mut rec, &trace).await[0], resp::SENT);
+    let mut raw = vec![cmd::SEND_RAW_PACKET, 0];
+    raw.extend_from_slice(&RAW);
+    assert_eq!(exchange(&mut rec, &raw).await[0], resp::OK);
+
+    let airtime = log.lock().unwrap().airtime[0];
+    assert_eq!(airtime.sent, 5);
+    assert!(
+        airtime.sent_us >= airtime_us(RAW.len()) + airtime_us(trace.len() + 1),
+        "{airtime:?}"
+    );
+}
+
 #[test]
 fn guard_takes_only_the_exact_bench_frequency() {
     assert_eq!(BENCH.freq_khz, 869_462);

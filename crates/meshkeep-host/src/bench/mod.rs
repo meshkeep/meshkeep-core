@@ -392,8 +392,15 @@ pub struct FrameRec {
 /// Airtime one device used and heard, from the frames on its link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceAirtime {
-    /// Raw packets the radio accepted for sending (`CMD_SEND_RAW_PACKET` answered OK).
+    /// Packets the radio accepted for sending from a transmit command
+    /// (`CMD_SEND_RAW_PACKET`, `CMD_SEND_SELF_ADVERT`,
+    /// `CMD_SEND_CHANNEL_TXT_MSG`, `CMD_SEND_TRACE_PATH` or
+    /// `CMD_SEND_TXT_MSG`, answered OK or SENT).
     pub sent: u32,
+    /// Airtime of the sent packets whose raw length the harness can tell
+    /// from the command frame: raw packets and traces. The stock commands
+    /// that build a packet on the radio from its own state report no
+    /// length, so they count in `sent` only.
     pub sent_us: u64,
     /// Packets the radio reported hearing (`PUSH_CODE_LOG_RX_DATA`).
     pub heard: u32,
@@ -458,8 +465,35 @@ pub struct Recorder<T, C> {
     /// What this node's role may do once armed.
     scope: Scope,
     clock: C,
-    /// Length of a raw packet sent and not yet answered.
-    pending_tx: Option<usize>,
+    /// A transmitting command waiting for its answer.
+    pending_tx: Option<PendingTx>,
+}
+
+/// One transmitting command awaiting its reply. `bytes` is the raw packet
+/// length when the command frame says it.
+#[derive(Clone, Copy)]
+struct PendingTx {
+    bytes: Option<usize>,
+}
+
+/// The transmit a stock command frame asks for, if any, with its raw packet
+/// length when the frame carries enough to tell.
+fn pending_tx(frame: &[u8]) -> Option<PendingTx> {
+    let code = frame.first().copied()?;
+    match code {
+        cmd::SEND_RAW_PACKET => Some(PendingTx {
+            bytes: Some(frame.len().saturating_sub(2)),
+        }),
+        // Trace frame: code, tag, auth, flags and the path, which upstream
+        // appends to its nine-byte trace payload.
+        cmd::SEND_TRACE_PATH => Some(PendingTx {
+            bytes: Some(frame.len().saturating_add(1)),
+        }),
+        cmd::SEND_SELF_ADVERT | cmd::SEND_CHANNEL_TXT_MSG | CMD_SEND_TXT_MSG => {
+            Some(PendingTx { bytes: None })
+        }
+        _ => None,
+    }
 }
 
 impl<T: Transport, C: HostClock> Recorder<T, C> {
@@ -504,7 +538,7 @@ impl<T: Transport, C: HostClock> Transport for Recorder<T, C> {
             ));
         }
         self.record(Dir::Out, frame);
-        self.pending_tx = (code == cmd::SEND_RAW_PACKET).then(|| frame.len().saturating_sub(2));
+        self.pending_tx = pending_tx(frame);
         self.inner.send(frame).await
     }
 
@@ -521,11 +555,13 @@ impl<T: Transport, C: HostClock> Transport for Recorder<T, C> {
             a.heard += 1;
             a.heard_us += airtime_us(f.len() - 3);
         } else if code < 0x80
-            && let Some(len) = self.pending_tx.take()
-            && code == resp::OK
+            && let Some(tx) = self.pending_tx.take()
+            && matches!(code, resp::OK | resp::SENT)
         {
             a.sent += 1;
-            a.sent_us += airtime_us(len);
+            if let Some(len) = tx.bytes {
+                a.sent_us += airtime_us(len);
+            }
         }
         Ok(f)
     }
@@ -620,6 +656,8 @@ pub struct Node<K: Connector, C: HostClock> {
     pub comp: Option<BenchCompanion<K, C>>,
     /// Last report read from the radio.
     pub report: Option<RadioReport>,
+    /// Last Meshkeep `HELLO` reply read on this node, if any.
+    pub hello: Option<meshkeep_core::proto::client::HelloReply>,
     /// This node is a repeater build reached through its CLI, not a companion.
     pub is_cli: bool,
     /// Try companion first, then CLI.
@@ -693,6 +731,7 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
                     spec: spec.clone(),
                     comp: None,
                     report: None,
+                    hello: None,
                     is_cli: cli_roles.contains(&spec.role.as_str()),
                     probe: probe_roles.contains(&spec.role.as_str()),
                     cli: None,
@@ -1323,6 +1362,19 @@ pub fn write_evidence<K: Connector, C: HostClock>(
             None => {
                 let _ = writeln!(s, " not read");
             }
+        }
+        if let Some(h) = &n.hello {
+            let _ = writeln!(
+                s,
+                "hello {} protocol {} abi {} core {}.{}.{} roles 0x{:02x}",
+                n.spec.name,
+                h.protocol,
+                h.abi_version,
+                h.core_version[0],
+                h.core_version[1],
+                h.core_version[2],
+                h.roles
+            );
         }
         let a = log.airtime.get(i).copied().unwrap_or_default();
         let _ = writeln!(
