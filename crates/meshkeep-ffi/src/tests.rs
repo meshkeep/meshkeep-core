@@ -3,6 +3,7 @@
 //! same two flows through the linked library.
 
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ffi::c_void;
 
 use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_1, FORMAT_2};
@@ -342,6 +343,7 @@ fn platform_copy(p: &mk_platform) -> mk_platform {
         max_channels: p.max_channels,
         ceiling: p.ceiling,
         max_member_channels: p.max_member_channels,
+        journal: p.journal,
     }
 }
 
@@ -394,6 +396,7 @@ fn the_c_entry_points_drive_a_depot() {
         max_channels: 0,
         ceiling: core::ptr::null(),
         max_member_channels: 0,
+        journal: core::ptr::null(),
     };
     let mut c: *mut mk_core = core::ptr::null_mut();
     unsafe {
@@ -658,6 +661,7 @@ fn a_callback_that_calls_back_in_gets_an_error() {
         max_channels: 0,
         ceiling: core::ptr::null(),
         max_member_channels: 0,
+        journal: core::ptr::null(),
     };
     let t = mk_now {
         mono_ms: 0,
@@ -1110,6 +1114,7 @@ fn role_platform(seed: &mut Xorshift, max_member_channels: u32) -> mk_platform {
         max_channels: 0,
         ceiling: core::ptr::null(),
         max_member_channels,
+        journal: core::ptr::null(),
     }
 }
 
@@ -1369,6 +1374,7 @@ fn depot_platform(seed: &mut Xorshift, ops: &mk_storage_ops) -> mk_platform {
         max_channels: 0,
         ceiling: core::ptr::null(),
         max_member_channels: 0,
+        journal: core::ptr::null(),
     }
 }
 
@@ -6474,5 +6480,667 @@ fn command_referenced_send_twice_queues_once_and_writes_references() {
                 .count(),
             1
         );
+    }
+}
+
+// ---- event journal on the ABI, READ_EVENTS and EVENT pushes (S10) ----
+
+#[derive(Default)]
+struct JStore {
+    files: [Vec<u8>; 2],
+    fail_append: bool,
+    count_read: bool,
+    count_append: bool,
+    count_reset: bool,
+}
+
+unsafe extern "C" fn j_len(ctx: *mut c_void, file: u8) -> i32 {
+    // SAFETY: the test passes a valid RefCell<JStore> pointer.
+    let s = unsafe { &*(ctx as *const RefCell<JStore>) }.borrow();
+    let f = usize::from(file);
+    if f > 1 {
+        return -1;
+    }
+    s.files[f].len() as i32
+}
+
+unsafe extern "C" fn j_read(ctx: *mut c_void, file: u8, off: u32, buf: *mut u8, len: usize) -> i32 {
+    // SAFETY: the test passes a valid RefCell<JStore> pointer and buffers.
+    let cell = unsafe { &*(ctx as *const RefCell<JStore>) };
+    let s = cell.borrow();
+    let f = usize::from(file);
+    if f > 1 {
+        return -1;
+    }
+    let start = off as usize;
+    let Some(src) = s.files[f].get(start..start + len) else {
+        return -1;
+    };
+    // SAFETY: `buf` has `len` writable bytes.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), buf, len) };
+    if s.count_read { len as i32 } else { 0 }
+}
+
+unsafe extern "C" fn j_append(ctx: *mut c_void, file: u8, buf: *const u8, len: usize) -> i32 {
+    // SAFETY: the test passes a valid RefCell<JStore> pointer and buffers.
+    let cell = unsafe { &*(ctx as *const RefCell<JStore>) };
+    let mut s = cell.borrow_mut();
+    if s.fail_append {
+        return -1;
+    }
+    let f = usize::from(file);
+    if f > 1 {
+        return -1;
+    }
+    // SAFETY: `buf` has `len` readable bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(buf, len) };
+    if s.count_append {
+        let half = len / 2;
+        s.files[f].extend_from_slice(&bytes[..half]);
+        return (half.max(1)) as i32;
+    }
+    s.files[f].extend_from_slice(bytes);
+    0
+}
+
+unsafe extern "C" fn j_reset(ctx: *mut c_void, file: u8) -> i32 {
+    // SAFETY: the test passes a valid RefCell<JStore> pointer.
+    let cell = unsafe { &*(ctx as *const RefCell<JStore>) };
+    let mut s = cell.borrow_mut();
+    let f = usize::from(file);
+    if f > 1 {
+        return -1;
+    }
+    s.files[f].clear();
+    if s.count_reset { 1 } else { 0 }
+}
+
+fn j_ops(store: &RefCell<JStore>, size_bytes: u32) -> mk_journal_ops {
+    mk_journal_ops {
+        ctx: (store as *const RefCell<JStore> as *mut c_void),
+        size_bytes,
+        len: Some(j_len),
+        read: Some(j_read),
+        append: Some(j_append),
+        reset: Some(j_reset),
+    }
+}
+
+/// Records and events in the journal's on-flash format, ordered by sequence.
+fn journal_events(store: &RefCell<JStore>) -> Vec<(u32, Vec<u8>)> {
+    let store = store.borrow();
+    let mut out = Vec::new();
+    for file in &store.files {
+        if file.len() < 16 {
+            continue;
+        }
+        let mut off = 16usize;
+        while off + 6 <= file.len() {
+            let l = u16::from_le_bytes([file[off], file[off + 1]]) as usize;
+            if l < 10 || off + l > file.len() {
+                break;
+            }
+            let seq =
+                u32::from_le_bytes([file[off + 2], file[off + 3], file[off + 4], file[off + 5]]);
+            let ev = file[off + 6..off + l - 4].to_vec();
+            out.push((seq, ev));
+            off += l;
+        }
+    }
+    out.sort_by_key(|(seq, _)| *seq);
+    out
+}
+
+fn hello_journal(r: &[u8]) -> (u32, u32, u32) {
+    assert_eq!((r[0], r[1], r[3], r.len()), (0x50, 0x01, 0, 44));
+    (
+        u32::from_le_bytes([r[32], r[33], r[34], r[35]]),
+        u32::from_le_bytes([r[36], r[37], r[38], r[39]]),
+        u32::from_le_bytes([r[40], r[41], r[42], r[43]]),
+    )
+}
+
+unsafe fn proto_hello(f: u8) -> Vec<u8> {
+    alloc::vec![0xD0, 0x01, 0x20, b'M', b'K', 1, FORMAT_2, f]
+}
+
+unsafe fn proto_read_events(id: u32, cursor: u32) -> Vec<u8> {
+    let mut v = alloc::vec![0xD0, 0x06, 0x21];
+    v.extend_from_slice(&id.to_le_bytes());
+    v.extend_from_slice(&cursor.to_le_bytes());
+    v
+}
+
+unsafe fn proto_poll_one(c: *mut mk_core, n: mk_now) -> Option<(u8, u8, Vec<u8>)> {
+    let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+    let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+    // SAFETY: `c` is the node and the buffers are valid.
+    let r = unsafe {
+        mk_proto_poll(
+            c,
+            n,
+            &mut via,
+            &mut who,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+            &mut flags,
+        )
+    };
+    assert!(r >= 0);
+    if r == 0 {
+        return None;
+    }
+    assert_eq!(flags, 0);
+    Some((via, who, buf[..len].to_vec()))
+}
+
+fn push_parts_abi(frame: &[u8]) -> (u32, u8, u8, Vec<u8>) {
+    assert_eq!((frame[0], frame[1]), (0xD0, 0x01));
+    let seq = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
+    (seq, frame[6], frame[7], frame[8..].to_vec())
+}
+
+#[test]
+fn journal_events_before_later_records_and_order_matches() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0318_0000_0001);
+    let jstore = RefCell::new(JStore::default());
+    let ops = j_ops(&jstore, 64 * 1024);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal = &ops;
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let before = journal_events(&jstore);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "journaled");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+
+        let mut seen_events = Vec::new();
+        let mut saw_event_before_persist = false;
+        while let Some((kind, key, value)) = poll_one(c) {
+            if kind == MK_OUT_EVENT {
+                let evs = journal_events(&jstore);
+                assert_eq!(
+                    evs.last().map(|(_, e)| e),
+                    Some(&value),
+                    "the event is durable in the journal before it is returned"
+                );
+                seen_events.push(value);
+            } else {
+                assert_eq!(kind, MK_OUT_PERSIST);
+                let evs = journal_events(&jstore);
+                for e in &seen_events {
+                    assert!(
+                        evs.iter().any(|(_, x)| x == e),
+                        "every earlier event is in the journal before this record"
+                    );
+                }
+                saw_event_before_persist |= !seen_events.is_empty();
+                recs.0.retain(|(k, _)| *k != key);
+                if !value.is_empty() {
+                    recs.0.push((key, value));
+                }
+                assert_eq!(mk_persist_done(c, ms(1_000), true), MK_OK);
+            }
+        }
+        assert!(!seen_events.is_empty());
+        assert!(saw_event_before_persist);
+        let after = journal_events(&jstore);
+        assert_eq!(&after[..before.len()], &before[..]);
+        let appended: Vec<&Vec<u8>> = after[before.len()..].iter().map(|(_, e)| e).collect();
+        let seen: Vec<&Vec<u8>> = seen_events.iter().collect();
+        assert_eq!(appended, seen, "events are journaled in output order");
+        // A future event and record appear only after the journal has them.
+        let cmd = send_cmd(Some(ha), FORMAT_2, "second");
+        assert_eq!(mk_command(c, ms(2_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 2_000, &mut events);
+        let final_events = journal_events(&jstore);
+        assert!(final_events.len() > after.len());
+        for e in &events {
+            assert!(final_events.iter().any(|(_, x)| x == e));
+        }
+    }
+}
+
+#[test]
+fn journal_failure_blocks_output_and_transmits_then_fault_shows_and_clears() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0318_0000_0002);
+    let jstore = RefCell::new(JStore::default());
+    let ops = j_ops(&jstore, 64 * 1024);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal = &ops;
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        jstore.borrow_mut().fail_append = true;
+        let cmd = send_cmd(Some(ha), FORMAT_2, "blocked");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+
+        // First append fails: no event returned, nothing transmits.
+        assert!(poll_one(c).is_none());
+        assert!(next_member_tx(c, 1_000).is_none());
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.faults & 2, 0, "fault bit only after four failures");
+
+        // Retries at 1 s, 10 s, 60 s; the fourth failure sets bit 1.
+        for (t, want_fault) in [
+            (1_999u64, false),
+            (2_000, false),
+            (11_999, false),
+            (12_000, false),
+            (71_999, false),
+            (72_000, true),
+        ] {
+            assert_eq!(mk_tick(c, ms(t)), MK_OK);
+            assert!(poll_one(c).is_none());
+            assert!(next_member_tx(c, t).is_none(), "nothing transmits at {t}");
+            let mut st = mk_status {
+                size: core::mem::size_of::<mk_status>() as u32,
+                ..Default::default()
+            };
+            assert_eq!(mk_status_read(c, &mut st), MK_OK);
+            assert_eq!(st.faults & 2 != 0, want_fault, "fault bit at {t}");
+        }
+        // The fault bit shows in HELLO and STATUS.
+        let h = ask(
+            c,
+            &mut recs,
+            72_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        assert_ne!(h[30] & 2, 0, "HELLO journal fault bit");
+        let st_frame = ask(
+            c,
+            &mut recs,
+            72_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &[0xD0, 0x02, 0x22],
+        );
+        assert_ne!(st_frame[43] & 2, 0, "STATUS journal fault bit");
+        assert!(next_member_tx(c, 72_000).is_none());
+
+        // The store recovers; the next due retry succeeds and clears the bit.
+        jstore.borrow_mut().fail_append = false;
+        assert_eq!(mk_tick(c, ms(671_999)), MK_OK);
+        assert!(poll_one(c).is_none(), "not due before 10 minutes");
+        assert_eq!(mk_tick(c, ms(672_000)), MK_OK);
+        let first = poll_one(c).expect("the held event after recovery");
+        assert_eq!(first.0, MK_OUT_EVENT);
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.faults & 2, 0, "fault clears on success");
+        let h = ask(
+            c,
+            &mut recs,
+            672_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        assert_eq!(h[30] & 2, 0, "HELLO fault clears");
+        let st_frame = ask(
+            c,
+            &mut recs,
+            672_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &[0xD0, 0x02, 0x23],
+        );
+        assert_eq!(st_frame[43] & 2, 0, "STATUS fault clears");
+        recs.drain(c, 672_000);
+        assert!(
+            next_member_tx(c, 672_000).is_some(),
+            "transmit now released"
+        );
+    }
+}
+
+#[test]
+fn journal_rebuild_keeps_sequences_and_damage_changes_id_with_gap() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0318_0000_0003);
+    let jstore = RefCell::new(JStore::default());
+    let ops = j_ops(&jstore, 64 * 1024);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal = &ops;
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "before");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_000, &mut events);
+        let first = journal_events(&jstore);
+        let old_next = first.last().map_or(0, |(s, _)| s + 1);
+        let hello = ask(
+            c,
+            &mut recs,
+            1_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (old_id, old_first, hello_next) = hello_journal(&hello);
+        assert_eq!((old_first, hello_next), (0, old_next));
+
+        // Rebuild from the same journal and records: sequences carry on.
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &recs.0 {
+            assert_eq!(
+                mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()),
+                MK_OK,
+                "restore"
+            );
+        }
+        assert_eq!(mk_start(c, ms(2_000)), MK_OK);
+        let mut new_events = Vec::new();
+        recs.drain_into(c, 2_000, &mut new_events);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "after");
+        assert_eq!(mk_command(c, ms(2_100), cmd.as_ptr(), cmd.len()), MK_OK);
+        recs.drain_into(c, 2_100, &mut new_events);
+        assert!(!new_events.is_empty());
+        let second = journal_events(&jstore);
+        assert_eq!(&second[..first.len()], &first[..]);
+        for (i, (seq, _)) in second.iter().enumerate() {
+            assert_eq!(*seq, i as u32, "sequences stay consecutive across rebuild");
+        }
+        assert!(second.len() > first.len());
+        let hello = ask(
+            c,
+            &mut recs,
+            2_100,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (id2, first2, next2) = hello_journal(&hello);
+        assert_eq!(id2, old_id);
+        assert_eq!(first2, 0);
+        assert_eq!(next2, second.len() as u32);
+
+        // READ_EVENTS at ID 0 cursor 0 is GAP and replays from first; the
+        // right ID and cursor is OK and replays from the cursor.
+        let gap = ask(
+            c,
+            &mut recs,
+            2_100,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_read_events(0, 0),
+        );
+        assert_eq!(gap[3], 2, "GAP");
+        assert_eq!(&gap[4..8], &0u32.to_le_bytes());
+        assert_eq!(&gap[8..12], &(second.len() as u32).to_le_bytes());
+        // Client 2 has not asked for events: it gets no push.
+        let _h2 = ask(c, &mut recs, 2_100, 2, MK_TRANSPORT_BLE, &proto_hello(173));
+        let mut got = Vec::new();
+        while let Some((via, who, frame)) = proto_poll_one(c, ms(2_100)) {
+            assert_eq!(
+                (via, who),
+                (MK_TRANSPORT_SERIAL, 1),
+                "only client 1 streams"
+            );
+            got.push(frame);
+        }
+        let mut reassembled: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut idx = 0;
+        while idx < got.len() {
+            let (seq, _, parts, _) = push_parts_abi(&got[idx]);
+            let mut data = Vec::new();
+            for p in 0..parts {
+                let fr = &got[idx];
+                let (s, part, n, d) = push_parts_abi(fr);
+                assert_eq!((s, part, n), (seq, p, parts));
+                assert!(fr.len() <= 173);
+                data.extend_from_slice(&d);
+                idx += 1;
+            }
+            reassembled.push((seq, data));
+        }
+        let expected: Vec<(u32, Vec<u8>)> = (0..second.len() as u32)
+            .map(|i| (i, second[i as usize].1.clone()))
+            .collect();
+        assert_eq!(reassembled, expected);
+        assert!(proto_poll_one(c, ms(2_100)).is_none());
+
+        // Right ID and cursor replays from the cursor.
+        let ok = ask(
+            c,
+            &mut recs,
+            2_100,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_read_events(old_id, 1),
+        );
+        assert_eq!(ok[3], 0, "OK");
+        let (seq, _, _, _) = push_parts_abi(&proto_poll_one(c, ms(2_100)).unwrap().2);
+        assert_eq!(seq, 1);
+        // Drain the rest of the replay.
+        while proto_poll_one(c, ms(2_100)).is_some() {}
+
+        // A cursor above next is GAP.
+        let gap = ask(
+            c,
+            &mut recs,
+            2_100,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_read_events(old_id, next2 + 1),
+        );
+        assert_eq!(gap[3], 2, "GAP above next");
+        while proto_poll_one(c, ms(2_100)).is_some() {}
+
+        // Damage one event byte in a valid record: the next open starts a
+        // new journal with a different ID, and the old cursor gives GAP.
+        let mut damaged = false;
+        {
+            let mut s = jstore.borrow_mut();
+            for file in &mut s.files {
+                if file.len() > 22 {
+                    file[22] ^= 0x55;
+                    damaged = true;
+                    break;
+                }
+            }
+        }
+        assert!(damaged);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(3_000)), MK_OK);
+        let hello = ask(
+            c,
+            &mut recs,
+            3_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (new_id, new_first, new_next) = hello_journal(&hello);
+        assert_ne!(new_id, old_id, "a damaged journal gets a new ID");
+        assert_eq!((new_first, new_next), (0, 0));
+        let gap = ask(
+            c,
+            &mut recs,
+            3_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_read_events(old_id, next2),
+        );
+        assert_eq!(gap[3], 2, "old cursor gives GAP");
+        assert_eq!(&gap[4..8], &0u32.to_le_bytes());
+        assert_eq!(&gap[8..12], &0u32.to_le_bytes());
+    }
+}
+
+#[test]
+fn journal_adapter_treats_nonzero_callback_returns_as_failure() {
+    use crate::journal::CJournal;
+    use meshkeep_core::proto::journal::JournalStore;
+
+    let jstore = RefCell::new(JStore::default());
+    jstore.borrow_mut().files[0] = b"abcd".to_vec();
+    let mut cj = CJournal {
+        ctx: &jstore as *const RefCell<JStore> as *mut c_void,
+        len: j_len,
+        read: j_read,
+        append: j_append,
+        reset: j_reset,
+    };
+
+    jstore.borrow_mut().count_read = true;
+    let mut buf = [0u8; 4];
+    assert_eq!(JournalStore::read(&mut cj, 0, 0, &mut buf), Err(()));
+    jstore.borrow_mut().count_read = false;
+    assert_eq!(JournalStore::read(&mut cj, 0, 0, &mut buf), Ok(()));
+
+    // A short write that returns a byte count is a failure, not success.
+    jstore.borrow_mut().count_append = true;
+    assert_eq!(JournalStore::append(&mut cj, 0, b"wxyz"), Err(()));
+    jstore.borrow_mut().count_append = false;
+    assert_eq!(JournalStore::append(&mut cj, 0, b"wxyz"), Ok(()));
+
+    jstore.borrow_mut().count_reset = true;
+    assert_eq!(JournalStore::reset(&mut cj, 0), Err(()));
+    jstore.borrow_mut().count_reset = false;
+    assert_eq!(JournalStore::reset(&mut cj, 0), Ok(()));
+}
+
+#[test]
+fn journal_refused_without_member_role_or_with_bad_size() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0319_0000_0001);
+    let jstore = RefCell::new(JStore::default());
+    let ops = j_ops(&jstore, 64 * 1024);
+    let mut platform = role_platform(&mut seed, 0);
+    platform.journal = &ops;
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    // SAFETY: valid platform and pointer.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_ERR_ARG);
+    }
+    // Too small for two headers and one largest record is MK_ERR_ARG too.
+    let small = j_ops(&jstore, 16);
+    let mut platform2 = role_platform(&mut seed, 1);
+    platform2.journal = &small;
+    // SAFETY: valid platform and pointer.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform2, &mut c), MK_ERR_ARG);
+    }
+}
+
+#[test]
+fn server_persist_is_held_while_an_event_waits_on_the_journal() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0319_0000_0002);
+    let jstore = RefCell::new(JStore::default());
+    let ops = j_ops(&jstore, 64 * 1024);
+    let mut platform = depot_platform(&mut seed, &OPS);
+    platform.max_member_channels = 1;
+    platform.journal = &ops;
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let hello = proto_hello(173);
+        let reply = ask(c, &mut recs, 0, 1, MK_TRANSPORT_SERIAL, &hello);
+        assert_eq!((reply[0], reply[1], reply[3]), (0x50, 0x01, 0));
+
+        jstore.borrow_mut().fail_append = true;
+        let cmd = send_cmd(Some(ha), FORMAT_2, "held");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        assert!(poll_one(c).is_none(), "the event waits on the journal");
+
+        // SET_PASSWORD queues a server class 5 record and a reply that waits
+        // on it; the server persist must not overtake the held event.
+        let mut frame = alloc::vec![0xD0, 0x09, 0x31, 0, 1];
+        frame.extend_from_slice(PASSWORD);
+        assert_eq!(
+            mk_proto_rx(
+                c,
+                ms(1_000),
+                MK_TRANSPORT_SERIAL,
+                1,
+                frame.as_ptr(),
+                frame.len()
+            ),
+            1
+        );
+        assert!(
+            poll_one(c).is_none(),
+            "server persist held while the event waits on the journal"
+        );
+
+        // Recovery releases the event first, then the server persist.
+        jstore.borrow_mut().fail_append = false;
+        assert_eq!(mk_tick(c, ms(2_000)), MK_OK);
+        let first = poll_one(c).expect("the held event");
+        assert_eq!(first.0, MK_OUT_EVENT);
+        let mut saw_password_record = false;
+        while let Some((kind, key, value)) = poll_one(c) {
+            if kind == MK_OUT_EVENT {
+                continue;
+            }
+            assert_eq!(kind, MK_OUT_PERSIST);
+            if key[0] == MK_CLASS_PASSWORD {
+                saw_password_record = true;
+            }
+            recs.0.retain(|(k, _)| *k != key);
+            if !value.is_empty() {
+                recs.0.push((key, value));
+            }
+            assert_eq!(mk_persist_done(c, ms(2_000), true), MK_OK);
+        }
+        assert!(saw_password_record, "the server record is offered later");
     }
 }

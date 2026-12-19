@@ -15,6 +15,7 @@
 extern crate alloc;
 
 mod codec;
+mod journal;
 mod node;
 mod proto;
 mod refs;
@@ -25,8 +26,9 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use meshkeep_core::Now;
-use meshkeep_core::proto::{self as sp, Server, Transport};
+use meshkeep_core::proto::{self as sp, JournalHandle, Server, Transport};
 
+use journal::CJournal;
 use node::Node;
 use rt::{Hooks, PlatformRng, Racy, Slot};
 
@@ -302,6 +304,26 @@ pub struct mk_storage_ops {
     pub blank: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32>,
 }
 
+/// The event journal over two files on the platform's filesystem. Each file
+/// holds at most half of `size_bytes`, records are appended durably by one
+/// call per record, and `reset` removes a file durably. `len`, `read`,
+/// `append` and `reset` return 0 on success or a negative value on failure;
+/// `len` returns the file's byte count (0 if absent). Added in ABI 0.9.
+#[repr(C)]
+pub struct mk_journal_ops {
+    pub ctx: *mut c_void,
+    /// Whole journal size in bytes; each file holds at most half.
+    pub size_bytes: u32,
+    /// Bytes in file 0 or 1, 0 if absent, negative on failure.
+    pub len: Option<unsafe extern "C" fn(*mut c_void, u8) -> i32>,
+    /// Fill `len` bytes at `off`; 0 on success, negative on failure.
+    pub read: Option<unsafe extern "C" fn(*mut c_void, u8, u32, *mut u8, usize) -> i32>,
+    /// Append `len` bytes, durable on return; 0 on success, negative on failure.
+    pub append: Option<unsafe extern "C" fn(*mut c_void, u8, *const u8, usize) -> i32>,
+    /// Remove the file, durable on return; 0 on success, negative on failure.
+    pub reset: Option<unsafe extern "C" fn(*mut c_void, u8) -> i32>,
+}
+
 /// The keyed copies of the depot's ceilings, for a log on a microSD card
 /// (depot-store.md, Writing): a card may lose a run of trailing synced
 /// records, so each ceiling raise is first saved here, in a keyed record in
@@ -373,6 +395,15 @@ pub struct mk_platform {
     /// `MK_ERR_ARG`. A join past the limit, or whose channel hash clashes
     /// with a held channel's and has a different secret, is `MK_ERR_FULL`.
     pub max_member_channels: u32,
+    /// Optional, added in ABI 0.9. The event journal over two files; NULL
+    /// without one, and then `READ_EVENTS` answers `UNKNOWN_OP`. With it set
+    /// `mk_init` opens the journal, every event is appended durably before
+    /// `mk_poll_output` returns it and before any later record is offered,
+    /// and `HELLO` reports the journal. Requires `max_member_channels` 1 to
+    /// 4: with 0 it is `MK_ERR_ARG`, keeping exact ABI 0.8 behaviour. A
+    /// failure to open is `MK_ERR_ARG` for a bad struct or size, or
+    /// `MK_ERR_STORAGE` for a store failure.
+    pub journal: *const mk_journal_ops,
 }
 
 /// Counters and flags. Fields only ever append; `size` is set by the caller
@@ -400,7 +431,7 @@ pub struct mk_status {
     pub capabilities: u64,
     /// Highest command encoding it reads.
     pub command_version: u8,
-    /// Bit 0 storage fault.
+    /// Bit 0 storage fault, bit 1 journal fault.
     pub faults: u8,
     pub heap_budget: u32,
     pub heap_used: u32,
@@ -541,6 +572,59 @@ macro_rules! field {
     };
 }
 
+/// Validates the optional journal ops before the old node is dropped.
+#[inline(never)]
+unsafe fn check_journal(platform: *const mk_platform, size: usize) -> Result<(), i32> {
+    let ops = field!(platform, size, journal, *const mk_journal_ops).unwrap_or(core::ptr::null());
+    if ops.is_null() {
+        return Ok(());
+    }
+    // A journal needs the member role; max_member_channels 0 is exact ABI
+    // 0.8 behaviour.
+    let max_member_channels = field!(platform, size, max_member_channels, u32).unwrap_or(0);
+    if max_member_channels == 0 {
+        return Err(MK_ERR_ARG);
+    }
+    // SAFETY: non-null; the platform promises a valid struct.
+    let j = unsafe { &*ops };
+    let (Some(_), Some(_), Some(_), Some(_)) = (j.len, j.read, j.append, j.reset) else {
+        return Err(MK_ERR_ARG);
+    };
+    if j.size_bytes < meshkeep_core::proto::journal::MIN_SIZE {
+        return Err(MK_ERR_ARG);
+    }
+    Ok(())
+}
+
+/// Opens the journal from `mk_platform.journal`, if present.
+#[inline(never)]
+unsafe fn open_journal(
+    platform: *const mk_platform,
+    size: usize,
+) -> Result<Option<JournalHandle>, i32> {
+    let ops = field!(platform, size, journal, *const mk_journal_ops).unwrap_or(core::ptr::null());
+    if ops.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: non-null and validated by `check_journal`.
+    let j = unsafe { &*ops };
+    let (Some(len), Some(read), Some(append), Some(reset)) = (j.len, j.read, j.append, j.reset)
+    else {
+        return Err(MK_ERR_ARG);
+    };
+    let store = CJournal {
+        ctx: j.ctx,
+        len,
+        read,
+        append,
+        reset,
+    };
+    let mut rng = PlatformRng;
+    let journal = JournalHandle::open(alloc::boxed::Box::new(store), j.size_bytes, &mut rng)
+        .map_err(|()| MK_ERR_STORAGE)?;
+    Ok(Some(journal))
+}
+
 /// Creates the one node. Pass `MK_ABI_MAJOR` and `MK_ABI_MINOR` from the
 /// header; a different major, or minor while the major is 0, is `MK_ERR_ABI`.
 /// Calling it again replaces the node. `random`, `alloc`, `free` and `panic`
@@ -584,6 +668,10 @@ pub unsafe extern "C" fn mk_init(
     }
     if max_member_channels > 4 {
         return MK_ERR_ARG;
+    }
+    // SAFETY: the platform pointer and `size` were validated above.
+    if let Err(e) = unsafe { check_journal(platform, size) } {
+        return e;
     }
     let mut copies = None;
     if !ceiling.is_null() {
@@ -644,6 +732,16 @@ pub unsafe extern "C" fn mk_init(
         },
         budget,
     );
+    // Open the journal while only the hooks and platform are live.
+    // SAFETY: the platform pointer and `size` were validated above.
+    let journal = match unsafe { open_journal(platform, size) } {
+        Ok(j) => j,
+        Err(e) => {
+            // SAFETY: single-threaded contract, `Entered` held.
+            unsafe { (*CORE.get()).clear() };
+            return e;
+        }
+    };
     // A quarter of the budget bounds the RAM log; the rest is the machines'.
     let log_cap = (budget != 0).then_some(budget / 4);
     let mut node = Node::new(PlatformRng, own_prefix, geometry, log_cap);
@@ -659,11 +757,15 @@ pub unsafe extern "C" fn mk_init(
         unsafe { (*CORE.get()).clear() };
         return e;
     }
-    let server = Server::new(sp::Config {
+    let mut server = Server::new(sp::Config {
         depot: geometry.is_some(),
         espnow: features & MK_FEATURE_ESPNOW != 0,
         member: max_member_channels != 0,
     });
+    if let Some(journal) = journal {
+        node.set_journal(journal.clone());
+        server.set_journal(journal);
+    }
     // SAFETY: single-threaded contract, `Entered` held.
     let slot = unsafe { &mut *CORE.get() };
     let core = slot.insert(mk_core {
@@ -828,7 +930,8 @@ pub unsafe extern "C" fn mk_poll_output(
         if core.server_inflight {
             return Ok(0);
         }
-        if !core.node.persist_in_flight()
+        if !core.node.journal_blocked()
+            && !core.node.persist_in_flight()
             && let Some((k, v)) = core.server.peek_output()
         {
             // SAFETY: `len` is non-null.
@@ -984,7 +1087,10 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
             rx_ignored: node.counters.rx_ignored,
             capabilities: caps,
             command_version: node.format(),
-            faults: u8::from(m.storage_fault) | core.server.faults() | u8::from(node.node_fault()),
+            faults: u8::from(m.storage_fault)
+                | core.server.faults()
+                | u8::from(node.node_fault())
+                | (u8::from(node.journal_fault()) << 1),
             heap_budget: budget as u32,
             heap_used: used as u32,
             heap_peak: peak as u32,

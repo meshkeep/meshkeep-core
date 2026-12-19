@@ -460,6 +460,37 @@ typedef struct {
 } mk_ceiling_ops;
 
 /*
+ The event journal over two files on the platform's filesystem. Each file
+ holds at most half of `size_bytes`, records are appended durably by one
+ call per record, and `reset` removes a file durably. `len`, `read`,
+ `append` and `reset` return 0 on success or a negative value on failure;
+ `len` returns the file's byte count (0 if absent). Added in ABI 0.9.
+ */
+typedef struct {
+  void *ctx;
+  /*
+   Whole journal size in bytes; each file holds at most half.
+   */
+  uint32_t size_bytes;
+  /*
+   Bytes in file 0 or 1, 0 if absent, negative on failure.
+   */
+  int32_t (*len)(void*, uint8_t);
+  /*
+   Fill `len` bytes at `off`; 0 on success, negative on failure.
+   */
+  int32_t (*read)(void*, uint8_t, uint32_t, uint8_t*, size_t);
+  /*
+   Append `len` bytes, durable on return; 0 on success, negative on failure.
+   */
+  int32_t (*append)(void*, uint8_t, const uint8_t*, size_t);
+  /*
+   Remove the file, durable on return; 0 on success, negative on failure.
+   */
+  int32_t (*reset)(void*, uint8_t);
+} mk_journal_ops;
+
+/*
  What the platform gives the core. Fields only ever append; `size` tells
  the library which exist.
  */
@@ -538,6 +569,17 @@ typedef struct {
    with a held channel's and has a different secret, is `MK_ERR_FULL`.
    */
   uint32_t max_member_channels;
+  /*
+   Optional, added in ABI 0.9. The event journal over two files; NULL
+   without one, and then `READ_EVENTS` answers `UNKNOWN_OP`. With it set
+   `mk_init` opens the journal, every event is appended durably before
+   `mk_poll_output` returns it and before any later record is offered,
+   and `HELLO` reports the journal. Requires `max_member_channels` 1 to
+   4: with 0 it is `MK_ERR_ARG`, keeping exact ABI 0.8 behaviour. A
+   failure to open is `MK_ERR_ARG` for a bad struct or size, or
+   `MK_ERR_STORAGE` for a store failure.
+   */
+  const mk_journal_ops *journal;
 } mk_platform;
 
 /*
@@ -592,7 +634,7 @@ typedef struct {
    */
   uint8_t command_version;
   /*
-   Bit 0 storage fault.
+   Bit 0 storage fault, bit 1 journal fault.
    */
   uint8_t faults;
   uint32_t heap_budget;
