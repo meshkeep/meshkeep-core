@@ -3803,9 +3803,20 @@ fn failed_invite_write_retries_on_the_clock_then_faults_and_recovers() {
             (MK_OUT_PERSIST, MK_CLASS_INVITE, ha)
         );
         assert_eq!(mk_persist_done(c, ms(100), false), MK_OK);
+        // Other outputs are not held behind the failed record.
+        let other = recs.drain_items(c, 100);
+        assert!(other.iter().any(|it| matches!(
+            it,
+            Item::Event(e) if matches!(decode_event(e), ApiEvent::Channel { channel: Some(ch), .. } if ch == ha)
+        )));
+        assert!(
+            !other
+                .iter()
+                .any(|it| matches!(it, Item::Persist(k, _) if *k == key))
+        );
         assert!(
             poll_one(c).is_none(),
-            "nothing offered before the retry time"
+            "the retry is not offered before its time"
         );
         assert_eq!(mk_next_deadline(c), 1_100);
 
@@ -3849,11 +3860,7 @@ fn failed_invite_write_retries_on_the_clock_then_faults_and_recovers() {
         assert_eq!(decode_event(&rv), ApiEvent::StorageRecovered);
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!(st.faults & 1, 0);
-        let rest = recs.drain_items(c, 671_100);
-        assert!(rest.iter().any(|it| matches!(
-            it,
-            Item::Event(e) if matches!(decode_event(e), ApiEvent::Channel { channel: Some(ch), .. } if ch == ha)
-        )));
+        let _ = recs.drain_items(c, 671_100);
     }
 }
 
@@ -3884,6 +3891,16 @@ fn failed_leave_delete_is_retried_once() {
         assert_eq!(key[16], ha);
         assert_ne!(key[0], MK_CLASS_INVITE, "the invite record is deleted last");
         assert_eq!(mk_persist_done(c, ms(1_000), false), MK_OK);
+        let rest = recs.drain_items(c, 1_000);
+        assert!(rest.iter().any(|it| matches!(
+            it,
+            Item::Event(e) if matches!(decode_event(e), ApiEvent::ChannelRemoved { channel: Some(ch) } if ch == ha)
+        )));
+        assert!(
+            !rest
+                .iter()
+                .any(|it| matches!(it, Item::Persist(k, _) if *k == key))
+        );
         assert!(poll_one(c).is_none());
         assert_eq!(mk_next_deadline(c), 2_000);
         assert_eq!(mk_tick(c, ms(1_999)), MK_OK);
@@ -3893,11 +3910,6 @@ fn failed_leave_delete_is_retried_once() {
         assert_eq!((same.0, same.1, same.2), (MK_OUT_PERSIST, key, Vec::new()));
         recs.0.retain(|(k, _)| *k != key);
         assert_eq!(mk_persist_done(c, ms(2_000), true), MK_OK);
-        let items = recs.drain_items(c, 2_000);
-        assert!(items.iter().any(|it| matches!(
-            it,
-            Item::Event(e) if matches!(decode_event(e), ApiEvent::ChannelRemoved { channel: Some(ch) } if ch == ha)
-        )));
         assert!(recs.keys_for(ha).is_empty());
     }
 }
@@ -4337,6 +4349,189 @@ fn member_records_restored_before_the_invite_rebuild_the_channel() {
             .expect("queued after rebuild");
         assert_eq!(id2.sender_epoch, id1.sender_epoch);
         assert_eq!(id2.sequence, id1.sequence + 1);
+    }
+}
+
+#[test]
+fn retry_wait_does_not_block_other_channel_or_depot_transmits() {
+    let mut n = Node::new(
+        Xorshift(0x5eed_0313_0000_0009),
+        PREFIX,
+        Some((40, 4096)),
+        None,
+    );
+    n.max_member_channels = 2;
+    let invite_b = invite_text_with([8; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let invite_a = invite_text_with([9; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let hb = hash_of(8);
+    let ha = hash_of(9);
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+        .unwrap();
+    n.configure(at(0), MK_CFG_INVITE, invite_b.as_bytes())
+        .unwrap();
+    n.start(at(0)).unwrap();
+    drain(&mut n, at(0));
+    assert!(n.on_rx(at(1_000), &sealed_grp(), 20, -90).unwrap());
+
+    // The invite write on channel A fails once.
+    n.configure(at(1_000), MK_CFG_INVITE, invite_a.as_bytes())
+        .unwrap();
+    let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    assert_eq!(o.kind, MK_OUT_PERSIST);
+    assert_eq!((o.key[0], o.key[16]), (MK_CLASS_INVITE, ha));
+    let invite_key = o.key;
+    n.persist_done(at(1_000), false).unwrap();
+    drain(&mut n, at(1_000));
+
+    // Another channel's message transmits during the retry wait.
+    let cmd_b = send_cmd(Some(hb), FORMAT_2, "beta");
+    n.command(at(1_300), &cmd_b).unwrap();
+    drain(&mut n, at(1_300));
+    let tx_b = n
+        .poll_transmit(at(1_300), MK_TX_MAX)
+        .unwrap()
+        .expect("channel B transmits during the retry wait");
+    assert_eq!(tx_b.class, MK_TX_MEMBER);
+    let pkt_b = RawPacket::decode(&tx_b.raw).unwrap();
+    assert_eq!(pkt_b.payload[0], hb);
+
+    // Run to the depot's announcement at 20 s; the invite retry due at 2 s
+    // is offered and fails again, then the depot packet still goes out.
+    let mut now = 21_000;
+    n.tick(at(now)).unwrap();
+    loop {
+        match n.poll_output(MK_RECORD_MAX).unwrap() {
+            None => break,
+            Some(o) => {
+                if o.kind == MK_OUT_PERSIST {
+                    let ok = o.key != invite_key;
+                    n.persist_done(at(now), ok).unwrap();
+                }
+            }
+        }
+    }
+    let mut depot_tx = None;
+    while now < 30_000 {
+        if let Some(t) = n.poll_transmit(at(now), MK_TX_MAX).unwrap() {
+            depot_tx = Some(t);
+            break;
+        }
+        now += 1;
+        n.tick(at(now)).unwrap();
+        loop {
+            match n.poll_output(MK_RECORD_MAX).unwrap() {
+                None => break,
+                Some(o) => {
+                    if o.kind == MK_OUT_PERSIST {
+                        let ok = o.key != invite_key;
+                        n.persist_done(at(now), ok).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    let tx = depot_tx.expect("the depot transmits during the retry wait");
+    assert_eq!(tx.class, MK_TX_ANNOUNCE);
+    assert_eq!(
+        RawPacket::decode(&tx.raw).unwrap().payload_type,
+        PT_RAW_CUSTOM
+    );
+
+    // A send on the channel whose invite is still unsaved does not transmit.
+    let cmd_a = send_cmd(Some(ha), FORMAT_2, "alpha");
+    n.command(at(now), &cmd_a).unwrap();
+    drain(&mut n, at(now));
+    assert!(n.poll_transmit(at(now), MK_TX_MAX).unwrap().is_none());
+}
+
+#[test]
+fn depot_only_fault_events_stay_format_1() {
+    let mut n = node();
+    n.configure(at(0), MK_CFG_DEPOT_CHANNEL, &provisioning())
+        .unwrap();
+    n.start(at(0)).unwrap();
+    drain(&mut n, at(0));
+    n.configure(at(1_000), MK_CFG_DEPOT_REMOVE, &DEPOT.0)
+        .unwrap();
+    let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    assert_eq!(
+        (o.kind, o.key[0], o.value.len()),
+        (MK_OUT_PERSIST, CLASS_DEPOT, 0)
+    );
+    let key = o.key;
+    n.persist_done(at(1_000), false).unwrap();
+    for now in [2_000u64, 12_000, 72_000] {
+        assert!(n.poll_output(MK_RECORD_MAX).unwrap().is_none());
+        n.tick(at(now)).unwrap();
+        let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+        assert_eq!((o.kind, o.key, o.value.len()), (MK_OUT_PERSIST, key, 0));
+        n.persist_done(at(now), false).unwrap();
+    }
+    let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    assert_eq!(o.kind, MK_OUT_EVENT);
+    assert_eq!(o.value, alloc::vec![MK_FORMAT, MK_EV_STORAGE_FAULT]);
+    n.tick(at(672_000)).unwrap();
+    let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    assert_eq!((o.kind, o.key, o.value.len()), (MK_OUT_PERSIST, key, 0));
+    n.persist_done(at(672_000), true).unwrap();
+    let o = n.poll_output(MK_RECORD_MAX).unwrap().unwrap();
+    assert_eq!(o.kind, MK_OUT_EVENT);
+    assert_eq!(o.value, alloc::vec![MK_FORMAT, MK_EV_STORAGE_RECOVERED]);
+}
+
+#[test]
+fn leave_delete_does_not_overtake_a_failed_write_of_the_same_key() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0313_0000_0010);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(100), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        let (kind, key, value) = poll_one(c).expect("invite persist");
+        assert_eq!(
+            (kind, key[0], key[16]),
+            (MK_OUT_PERSIST, MK_CLASS_INVITE, ha)
+        );
+        assert_eq!(mk_persist_done(c, ms(100), false), MK_OK);
+        // Leave while the invite write is still pending.
+        assert_eq!(
+            mk_configure(c, ms(200), MK_CFG_REMOVE_CHANNEL, &ha, 1),
+            MK_OK
+        );
+        let during = recs.drain_items(c, 200);
+        assert!(
+            !during
+                .iter()
+                .any(|it| matches!(it, Item::Persist(k, v) if *k == key && v.is_empty())),
+            "the delete must not overtake the pending invite write"
+        );
+        assert_eq!(mk_tick(c, ms(1_100)), MK_OK);
+        let retried = poll_one(c).expect("invite retry");
+        assert_eq!((retried.0, retried.1, retried.2), (kind, key, value));
+        assert_eq!(mk_persist_done(c, ms(1_100), true), MK_OK);
+        let after = recs.drain_items(c, 1_100);
+        let deletes: Vec<[u8; MK_KEY_LEN]> = after
+            .iter()
+            .filter_map(|it| match it {
+                Item::Persist(k, v) if v.is_empty() => Some(*k),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            deletes.contains(&key),
+            "the invite delete follows its write"
+        );
+        assert!(recs.keys_for(ha).is_empty());
     }
 }
 
