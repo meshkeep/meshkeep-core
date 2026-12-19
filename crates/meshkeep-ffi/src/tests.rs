@@ -363,7 +363,7 @@ unsafe extern "C" fn c_free(_: *mut c_void, _: *mut c_void, _: usize, _: usize) 
 unsafe extern "C" fn c_panic(_: *mut c_void, _: *const core::ffi::c_char, _: usize) {}
 
 /// The C entry points share one node, so their tests take turns.
-static ONE_NODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ONE_NODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn the_c_entry_points_drive_a_depot() {
