@@ -8,10 +8,15 @@ use meshkeep_core::invite::Invite as CoreInvite;
 use meshkeep_core::keys::ChannelSecret;
 use meshkeep_core::proto::client as core;
 use meshkeep_core::proto::{
-    CMD_MESHKEEP, CONTINUE, LOCKED, OP_DEPOT_INFO, OP_UNLOCK, RESP_CODE_MESHKEEP,
+    CFG_INVITE, CFG_REMOVE_CHANNEL, CMD_MESHKEEP, CONTINUE, GAP, LOCKED, OP_COMMAND, OP_CONFIGURE,
+    OP_DEPOT_INFO, OP_READ_EVENTS, OP_SET_CLOCK, OP_STATUS, OP_UNLOCK, PUSH_CODE_MESHKEEP,
+    PUSH_EVENT, RESP_CODE_MESHKEEP,
 };
 use meshkeep_core::types::DepotId;
-use meshkeep_wasm::{Client, Exchange, Invite, Step};
+use meshkeep_wasm::{
+    Client, EventReader, Exchange, Invite, Step, may_resend, parse_hello, parse_read_events,
+    parse_status,
+};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const SECRET: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -152,4 +157,144 @@ fn a_done_step_carries_the_reply_and_timeouts_give_up() {
     let s = e.on_timeout();
     assert_eq!(s.kind(), "failed");
     assert_eq!(s.failure().unwrap(), "no-reply");
+}
+
+#[wasm_bindgen_test]
+fn new_client_ops_match_the_core_codec() {
+    let invite: Vec<u8> = (0..130u8).map(|i| b'a' + i % 26).collect();
+    let command = meshkeep_core::api::Command::ReportState {
+        all: true,
+        channel: Some(0x42),
+    }
+    .encode(meshkeep_core::api::FORMAT_2)
+    .unwrap();
+    for f in [64usize, 173] {
+        let mut c = Client::new(f, 0x20);
+        let mut k = core::Client::new(f, 0x20);
+        let a = ours(c.status(), OP_STATUS);
+        let b = theirs(k.status(), OP_STATUS);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 1);
+        assert_eq!(&a[0][..3], &[CMD_MESHKEEP, OP_STATUS, 0x20]);
+
+        let a = ours(c.set_clock(0x1234_5678), OP_SET_CLOCK);
+        let b = theirs(k.set_clock(0x1234_5678), OP_SET_CLOCK);
+        assert_eq!(a, b);
+        assert_eq!(&a[0][3..7], &0x1234_5678u32.to_le_bytes());
+
+        let a = ours(c.configure_invite(invite.clone()), OP_CONFIGURE);
+        let b = theirs(k.configure_invite(&invite), OP_CONFIGURE);
+        assert_eq!(a, b);
+        assert_eq!(&a[0][5..6], &[CFG_INVITE]);
+        for frame in &a {
+            assert!(frame.len() <= f);
+        }
+
+        let a = ours(c.configure_remove(0xA3), OP_CONFIGURE);
+        let b = theirs(k.configure_remove(0xA3), OP_CONFIGURE);
+        assert_eq!(a, b);
+        assert_eq!(&a[0][5..7], &[CFG_REMOVE_CHANNEL, 0xA3]);
+
+        let a = ours(c.command(command.clone()), OP_COMMAND);
+        let b = theirs(k.command(&command), OP_COMMAND);
+        assert_eq!(a, b);
+
+        let a = ours(c.read_events(0x0403_0201, 7), OP_READ_EVENTS);
+        let b = theirs(k.read_events(0x0403_0201, 7), OP_READ_EVENTS);
+        assert_eq!(a, b);
+        assert_eq!(&a[0][3..11], &[1, 2, 3, 4, 7, 0, 0, 0]);
+    }
+}
+
+#[wasm_bindgen_test]
+fn status_read_events_and_hello_parsers_work() {
+    let mut body = vec![0u8; 40];
+    body[0] = 0x12;
+    body[1..3].copy_from_slice(&0x3456u16.to_le_bytes());
+    body[3..7].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+    body[7..11].copy_from_slice(&0x0506_0708u32.to_le_bytes());
+    body[11..15].copy_from_slice(&0x090A_0B0Cu32.to_le_bytes());
+    body[15..19].copy_from_slice(&0x0D0E_0F10u32.to_le_bytes());
+    body[19..23].copy_from_slice(&0x1112_1314u32.to_le_bytes());
+    body[23..27].copy_from_slice(&0x1516_1718u32.to_le_bytes());
+    body[27..31].copy_from_slice(&0x191A_1B1Cu32.to_le_bytes());
+    body[31..35].copy_from_slice(&0x1D1E_1F20u32.to_le_bytes());
+    body[35..39].copy_from_slice(&(-5i32).to_le_bytes());
+    body[39] = 0x21;
+    let s = parse_status(&body).unwrap();
+    assert_eq!(s.store_state(), 0x12);
+    assert_eq!(s.store_epoch(), 0x3456);
+    assert_eq!(s.held_packets(), 0x0102_0304);
+    assert_eq!(s.oldest_held_s(), 0x0506_0708);
+    assert_eq!(s.outbox_messages(), 0x090A_0B0C);
+    assert_eq!(s.rx_taken(), 0x0D0E_0F10);
+    assert_eq!(s.rx_ignored(), 0x1112_1314);
+    assert_eq!(s.heap_budget(), 0x1516_1718);
+    assert_eq!(s.heap_used(), 0x191A_1B1C);
+    assert_eq!(s.heap_peak(), 0x1D1E_1F20);
+    assert_eq!(s.last_error(), -5);
+    assert_eq!(s.faults(), 0x21);
+    assert!(parse_status(&body[..39]).is_none());
+
+    let mut r = Vec::new();
+    r.extend_from_slice(&5u32.to_le_bytes());
+    r.extend_from_slice(&9u32.to_le_bytes());
+    let re = parse_read_events(&r).unwrap();
+    assert_eq!(re.first_sequence(), 5);
+    assert_eq!(re.next_sequence(), 9);
+    assert!(parse_read_events(&r[..7]).is_none());
+
+    let mut hb = vec![0u8; core::HelloReply::LEN];
+    hb[0..2].copy_from_slice(b"MK");
+    hb[22] = 0x82;
+    let h = parse_hello(&hb).unwrap();
+    assert!(h.needs_app_update(0x81));
+    assert!(!h.needs_app_update(0x82));
+}
+
+fn push_frame(seq: u32, part: u8, parts: u8, data: &[u8]) -> Vec<u8> {
+    let mut v = vec![PUSH_CODE_MESHKEEP, PUSH_EVENT];
+    v.extend_from_slice(&seq.to_le_bytes());
+    v.push(part);
+    v.push(parts);
+    v.extend_from_slice(data);
+    v
+}
+
+#[wasm_bindgen_test]
+fn event_reader_handles_parts_resync_and_gap() {
+    let mut r = EventReader::new(1);
+    assert!(r.on_frame(&push_frame(0, 0, 1, b"old")).is_none());
+    assert_eq!(r.next_sequence(), 1);
+    assert!(r.on_frame(&push_frame(1, 0, 2, b"ab")).is_none());
+    let ev = r.on_frame(&push_frame(1, 1, 2, b"cd")).unwrap();
+    assert_eq!(ev.sequence(), 1);
+    assert_eq!(ev.data(), b"abcd");
+    assert_eq!(r.next_sequence(), 2);
+    assert!(!r.needs_resync());
+
+    // A part out of order sets needsResync and blocks later events.
+    assert!(r.on_frame(&push_frame(2, 0, 3, b"a")).is_none());
+    assert!(r.on_frame(&push_frame(2, 2, 3, b"c")).is_none());
+    assert!(r.needs_resync());
+    assert_eq!(r.next_sequence(), 2);
+    assert!(r.on_frame(&push_frame(3, 0, 1, b"later")).is_none());
+    // OK keeps the cursor; GAP restarts at firstSequence.
+    r.restart_on_reply(0, 99);
+    assert_eq!(r.next_sequence(), 2);
+    assert!(!r.needs_resync());
+    r.restart_on_reply(GAP, 0);
+    assert_eq!(r.next_sequence(), 0);
+    assert!(r.on_frame(&push_frame(0, 0, 1, b"zero")).is_some());
+}
+
+#[wasm_bindgen_test]
+fn may_resend_export_checks_the_rule() {
+    let a = [0x11u8; 32];
+    let b = [0x22u8; 32];
+    assert!(may_resend(&a, &a, true, false).unwrap());
+    assert!(!may_resend(&a, &a, true, true).unwrap());
+    assert!(!may_resend(&a, &a, false, false).unwrap());
+    assert!(!may_resend(&a, &b, true, false).unwrap());
+    assert!(may_resend(&a, &a[..31], true, false).is_err());
 }

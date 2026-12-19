@@ -137,6 +137,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send, C: Clock> Port<S, C> {
                         op_name(ex.op())
                     )));
                 }
+                Step::Failed(Failure::LostReply) => {
+                    return Err(err(format!(
+                        "{}: reply lost after sending; the radio may have taken it",
+                        op_name(ex.op())
+                    )));
+                }
                 Step::Failed(Failure::Sequence) => {
                     return Err(err(format!("{}: transfer kept failing", op_name(ex.op()))));
                 }

@@ -236,6 +236,7 @@ impl Step {
     pub fn failure(&self) -> Option<String> {
         match self.0 {
             core::Step::Failed(core::Failure::NoReply) => Some("no-reply".into()),
+            core::Step::Failed(core::Failure::LostReply) => Some("lost-reply".into()),
             core::Step::Failed(core::Failure::Sequence) => Some("sequence".into()),
             _ => None,
         }
@@ -475,22 +476,41 @@ pub struct EventReader(core::EventReader);
 
 #[wasm_bindgen]
 impl EventReader {
-    /// `cursor` is the last sequence already consumed; sequences at or below
-    /// it are skipped. Pass no cursor to read from the first event.
+    /// `next` is the next sequence expected, matching the `READ_EVENTS`
+    /// cursor. Pass 0 to read from the start of the journal.
     #[wasm_bindgen(constructor)]
-    pub fn new(cursor: Option<u32>) -> EventReader {
-        EventReader(core::EventReader::new(cursor))
+    pub fn new(next: u32) -> EventReader {
+        EventReader(core::EventReader::new(next))
     }
 
-    /// The sequence after the last event consumed, if any.
+    /// The next sequence expected.
     #[wasm_bindgen(getter, js_name = nextSequence)]
-    pub fn next_sequence(&self) -> Option<u32> {
+    pub fn next_sequence(&self) -> u32 {
         self.0.next_sequence()
     }
 
-    /// Drops a partly received event: call when a new `READ_EVENTS` starts.
-    pub fn reset(&mut self) {
-        self.0.reset();
+    /// A part was lost or out of order: send `READ_EVENTS` from
+    /// `nextSequence` and call `restart` with its reply.
+    #[wasm_bindgen(getter, js_name = needsResync)]
+    pub fn needs_resync(&self) -> bool {
+        self.0.needs_resync()
+    }
+
+    /// Drops a partial event and clears the resync flag, choosing the next
+    /// sequence expected.
+    pub fn reset(&mut self, next: u32) {
+        self.0.reset(next);
+    }
+
+    /// Applies a `READ_EVENTS` reply: `OK` (0) keeps the cursor and `GAP` (2)
+    /// restarts at `firstSequence`.
+    #[wasm_bindgen(js_name = restartOnReply)]
+    pub fn restart_on_reply(&mut self, status: u8, first_sequence: u32) {
+        let reply = meshkeep_core::proto::client::ReadEventsReply {
+            first_sequence,
+            next_sequence: 0,
+        };
+        self.0.restart(status, &reply);
     }
 
     /// Feed one `PUSH_CODE_MESHKEEP` frame. Returns the whole event when its

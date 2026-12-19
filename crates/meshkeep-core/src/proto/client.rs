@@ -9,10 +9,14 @@
 //! answer. Frames here exclude the serial `<` or `>` and length: use
 //! [`serial_frame`] to add them and [`Deframer`] to take them off.
 //!
-//! Every depot write is idempotent, so a resend after a lost reply changes
-//! nothing. A chunked op whose later part is resent after a reply was lost
-//! is answered `BAD_SEQUENCE`; the exchange then starts again from part 0
-//! under a new tag.
+//! Idempotent ops are resent after a lost reply; a chunked op whose part was
+//! resent after its reply was lost is answered `BAD_SEQUENCE`, and the
+//! exchange then starts again from part 0 under a new tag. Member
+//! `CONFIGURE` kinds 2 and 3 and `COMMAND` are not idempotent: only a
+//! `COMMAND` `Send` with a non-zero client reference is resent, because the
+//! core deduplicates it. Their last frame is never resent automatically; a
+//! timeout after it returns [`Failure::LostReply`] so the caller can check
+//! events or state instead of running the command twice.
 
 use alloc::vec::Vec;
 
@@ -302,6 +306,9 @@ pub enum Step {
 pub enum Failure {
     /// No reply to the same frame after [`MAX_SENDS`] sends.
     NoReply,
+    /// The last frame of a non-idempotent op got no reply; the radio may
+    /// have taken it. Do not resend blindly.
+    LostReply,
     /// `BAD_SEQUENCE` after [`MAX_RESTARTS`] fresh starts.
     Sequence,
 }
@@ -315,6 +322,8 @@ pub struct Exchange {
     /// the body of a single frame.
     data: Vec<u8>,
     chunked: bool,
+    /// Whether a lost reply to the last frame may be retried automatically.
+    idempotent: bool,
     frames: Vec<Vec<u8>>,
     /// Index of the frame awaiting its reply.
     at: usize,
@@ -422,8 +431,11 @@ impl Exchange {
     }
 
     /// [`REPLY_TIMEOUT_MS`] passed with no reply to the last frame sent:
-    /// resend it.
+    /// resend it, or surface a lost reply for a non-idempotent last frame.
     pub fn on_timeout(&mut self) -> Step {
+        if self.at + 1 == self.frames.len() && !self.idempotent {
+            return Step::Failed(Failure::LostReply);
+        }
         if self.sends >= MAX_SENDS {
             return Step::Failed(Failure::NoReply);
         }
@@ -654,6 +666,10 @@ impl Client {
     }
 
     fn next(&mut self, op: u8, chunked: bool, data: &[u8]) -> Exchange {
+        self.next_with(op, chunked, data, true)
+    }
+
+    fn next_with(&mut self, op: u8, chunked: bool, data: &[u8], idempotent: bool) -> Exchange {
         let tag = self.tag;
         self.tag = self.tag.wrapping_add(MAX_RESTARTS + 1);
         let mut e = Exchange {
@@ -662,6 +678,7 @@ impl Client {
             f: self.f,
             data: data.to_vec(),
             chunked,
+            idempotent,
             frames: Vec::new(),
             at: 0,
             sends: 0,
@@ -741,23 +758,32 @@ impl Client {
     }
 
     /// `CONFIGURE` kind 2: join from an invite or apply an invite update.
+    /// Not idempotent: the last frame is not resent after a lost reply.
     pub fn configure_invite(&mut self, text: &[u8]) -> Exchange {
         let mut d = Vec::with_capacity(1 + text.len());
         d.push(CFG_INVITE);
         d.extend_from_slice(text);
-        let e = self.next(OP_CONFIGURE, true, &d);
+        let e = self.next_with(OP_CONFIGURE, true, &d, false);
         wipe(&mut d);
         e
     }
 
-    /// `CONFIGURE` kind 3: leave the channel with hash `ch`.
+    /// `CONFIGURE` kind 3: leave the channel with hash `ch`. Not idempotent:
+    /// the last frame is not resent after a lost reply.
     pub fn configure_remove(&mut self, ch: u8) -> Exchange {
-        self.next(OP_CONFIGURE, true, &[CFG_REMOVE_CHANNEL, ch])
+        self.next_with(OP_CONFIGURE, true, &[CFG_REMOVE_CHANNEL, ch], false)
     }
 
-    /// `COMMAND`: one core command encoding, chunked.
+    /// `COMMAND`: one core command encoding, chunked. A `Send` with a
+    /// non-zero client reference is idempotent (the core deduplicates it) and
+    /// its last frame is resent after a lost reply; any other command is not
+    /// resent.
     pub fn command(&mut self, bytes: &[u8]) -> Exchange {
-        self.next(OP_COMMAND, true, bytes)
+        let idempotent = matches!(
+            crate::api::Command::decode(bytes),
+            Ok(crate::api::Command::Send { reference, .. }) if reference != [0; 12]
+        );
+        self.next_with(OP_COMMAND, true, bytes, idempotent)
     }
 
     /// `READ_EVENTS`: the journal ID and cursor the app holds, or 0 and 0 if

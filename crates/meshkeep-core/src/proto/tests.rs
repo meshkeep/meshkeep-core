@@ -2022,7 +2022,7 @@ fn read_events_read_failure_keeps_the_stream_for_a_later_poll() {
 // ---- client ops 0x02 to 0x06 and the event reader (S11) ----
 
 use crate::proto::client::{
-    Client, EventReader, HelloReply, ReadEventsReply, StatusReply, Step, may_resend,
+    Client, EventReader, Failure, HelloReply, ReadEventsReply, StatusReply, Step, may_resend,
 };
 
 fn member_server() -> H {
@@ -2345,6 +2345,37 @@ fn heard_event(fill: u8) -> Vec<u8> {
     event
 }
 
+fn collect_pushes(h: &mut H) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    while let Some(r) = h.s.poll() {
+        frames.push(r.frame);
+    }
+    frames
+}
+
+fn feed_pushes(frames: &[Vec<u8>], reader: &mut EventReader) -> Vec<(u32, Vec<u8>)> {
+    let mut got = Vec::new();
+    for frame in frames {
+        if let Some(event) = reader.on_frame(frame) {
+            got.push(event);
+        }
+    }
+    got
+}
+
+fn read_events_reply(h: &mut H, c: &mut Client, id: u32, cursor: u32) -> (u8, ReadEventsReply) {
+    let mut e = c.read_events(id, cursor);
+    let Step::Send(f) = e.start() else { panic!() };
+    let reply = send_rx(h, 0, 1, Transport::Serial, &f);
+    let Step::Done(r) = e.on_frame(&reply) else {
+        panic!()
+    };
+    (
+        r.status,
+        ReadEventsReply::parse(&r.body).expect("READ_EVENTS body"),
+    )
+}
+
 #[test]
 fn event_reader_reassembles_one_seven_and_nineteen_parts() {
     let small = crate::api::Event::ChannelRemoved { channel: Some(9) }.encode();
@@ -2359,26 +2390,16 @@ fn event_reader_reassembles_one_seven_and_nineteen_parts() {
     h.s.set_journal(j);
     h.hello(0, 1, Transport::Serial, 173);
     let mut c = Client::new(173, 0x20);
-    let mut e = c.read_events(info.id, 0);
-    let Step::Send(f) = e.start() else { panic!() };
-    let reply = send_rx(&mut h, 0, 1, Transport::Serial, &f);
-    let Step::Done(r) = e.on_frame(&reply) else {
-        panic!()
-    };
-    assert_eq!(r.status, OK);
-    let mut reader = EventReader::new(None);
-    let mut got = Vec::new();
-    let mut frames = 0;
-    while let Some(r) = h.s.poll() {
-        frames += 1;
-        assert_eq!((r.transport, r.client), (Transport::Serial, 1));
-        if let Some(event) = reader.on_frame(&r.frame) {
-            got.push(event);
-        }
-    }
-    assert_eq!(frames, 1 + 7);
+    let (status, reply) = read_events_reply(&mut h, &mut c, info.id, 0);
+    assert_eq!(status, OK);
+    let mut reader = EventReader::new(0);
+    reader.restart(status, &reply);
+    let frames = collect_pushes(&mut h);
+    assert_eq!(frames.len(), 1 + 7);
+    let got = feed_pushes(&frames, &mut reader);
     assert_eq!(got, vec![(0, small.clone()), (1, big.clone())]);
-    assert_eq!(reader.next_sequence(), Some(2));
+    assert_eq!(reader.next_sequence(), 2);
+    assert!(!reader.needs_resync());
     assert!(matches!(
         crate::api::Event::decode(&got[0].1),
         Ok(Some(crate::api::Event::ChannelRemoved { .. }))
@@ -2396,24 +2417,16 @@ fn event_reader_reassembles_one_seven_and_nineteen_parts() {
     h2.s.set_journal(j2);
     h2.hello(0, 1, Transport::Serial, 64);
     let mut c2 = Client::new(64, 0x30);
-    let mut e2 = c2.read_events(info2.id, 0);
-    let Step::Send(f2) = e2.start() else { panic!() };
-    let reply2 = send_rx(&mut h2, 0, 1, Transport::Serial, &f2);
-    let Step::Done(r2) = e2.on_frame(&reply2) else {
-        panic!()
-    };
-    assert_eq!(r2.status, OK);
-    let mut reader2 = EventReader::new(None);
-    let mut got2 = Vec::new();
-    let mut frames2 = 0;
-    while let Some(r) = h2.s.poll() {
-        frames2 += 1;
-        assert!(r.frame.len() <= 64);
-        if let Some(event) = reader2.on_frame(&r.frame) {
-            got2.push(event);
-        }
+    let (status2, reply2) = read_events_reply(&mut h2, &mut c2, info2.id, 0);
+    assert_eq!(status2, OK);
+    let mut reader2 = EventReader::new(0);
+    reader2.restart(status2, &reply2);
+    let frames2 = collect_pushes(&mut h2);
+    assert_eq!(frames2.len(), 19);
+    for f in &frames2 {
+        assert!(f.len() <= 64);
     }
-    assert_eq!(frames2, 19);
+    let got2 = feed_pushes(&frames2, &mut reader2);
     assert_eq!(got2, vec![(0, big)]);
 }
 
@@ -2429,13 +2442,15 @@ fn frames_for(seq: u32, data: &[u8], chunk: usize) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn event_reader_survives_duplicates_and_drops_torn_events() {
+fn event_reader_duplicates_part_zero_and_resync() {
     let big: Vec<u8> = (0..1024).map(|i| (i * 13 + 7) as u8).collect();
     let frames = frames_for(3, &big, 165);
     assert_eq!(frames.len(), 7);
 
-    // A repeated part is ignored and the whole event still arrives once.
-    let mut r = EventReader::new(Some(2));
+    // Events below the next sequence are skipped; a repeated part is ignored
+    // and the whole event arrives once.
+    let mut r = EventReader::new(3);
+    assert!(r.on_frame(&frames_for(2, b"old", 165)[0]).is_none());
     let mut out = None;
     for (i, f) in frames.iter().enumerate() {
         let got = r.on_frame(f);
@@ -2449,102 +2464,423 @@ fn event_reader_survives_duplicates_and_drops_torn_events() {
         }
     }
     assert_eq!(out, Some((3, big.clone())));
-    assert_eq!(r.next_sequence(), Some(4));
-    // The whole event repeated is at or below the reader's cursor.
+    assert_eq!(r.next_sequence(), 4);
+    assert!(!r.needs_resync());
+    // The whole event repeated is below the reader's next sequence.
     for f in &frames {
         assert!(r.on_frame(f).is_none());
     }
 
-    // A part ahead of the expected one drops the partial event.
-    let mut r = EventReader::new(None);
+    // Part 0 always starts the event again, even with a different part count.
+    let frames0 = frames_for(0, &big, 165);
+    let mut r = EventReader::new(0);
+    assert!(r.on_frame(&frames0[0]).is_none());
+    assert!(r.on_frame(&frames0[1]).is_none());
+    let small = vec![0x77; 100];
+    let one_part = frames_for(0, &small, 165);
+    let mut out = None;
+    for f in &one_part {
+        if let Some(g) = r.on_frame(f) {
+            out = Some(g);
+        }
+    }
+    assert_eq!(out, Some((0, small)));
+
+    // A part ahead of the expected one drops the partial event and asks for
+    // READ_EVENTS again; later events are not yielded until then.
+    let mut r = EventReader::new(3);
     assert!(r.on_frame(&frames[0]).is_none());
     assert!(r.on_frame(&frames[2]).is_none());
-    for f in &frames[1..] {
-        assert!(r.on_frame(f).is_none());
-    }
-    let mut out = None;
-    for f in &frames {
-        if let Some(g) = r.on_frame(f) {
-            assert!(out.is_none());
-            out = Some(g);
-        }
-    }
-    assert_eq!(out, Some((3, big.clone())));
-
-    // A new READ_EVENTS drops the partial event; later parts of it do not
-    // resume it, and a fresh replay from part 0 works.
-    let mut r = EventReader::new(None);
-    for f in &frames[..2] {
-        assert!(r.on_frame(f).is_none());
-    }
-    r.reset();
-    for f in &frames[2..] {
-        assert!(r.on_frame(f).is_none());
-    }
-    let mut out = None;
-    for f in &frames {
-        if let Some(g) = r.on_frame(f) {
-            assert!(out.is_none());
-            out = Some(g);
-        }
-    }
-    assert_eq!(out, Some((3, big.clone())));
-
-    // A part of another event before the last part drops the torn one.
-    let other = vec![0xC3; 300];
-    let other_frames = frames_for(4, &other, 165);
-    assert_eq!(other_frames.len(), 2);
-    let mut r = EventReader::new(None);
-    for f in &frames[..3] {
-        assert!(r.on_frame(f).is_none());
-    }
-    let mut got = Vec::new();
-    for f in &other_frames {
-        if let Some(g) = r.on_frame(f) {
-            got.push(g);
-        }
-    }
-    assert_eq!(got, vec![(4, other)]);
-
-    // Anything at or below the cursor given is skipped.
-    let mut r = EventReader::new(Some(3));
-    assert!(r.on_frame(&frames_for(2, b"old", 165)[0]).is_none());
-    assert!(r.on_frame(&frames[0]).is_none());
+    assert!(r.needs_resync());
+    assert_eq!(r.next_sequence(), 3);
     let next = frames_for(4, b"next", 165);
-    let mut out = None;
     for f in &next {
+        assert!(r.on_frame(f).is_none());
+    }
+    assert!(r.needs_resync());
+    // Restarting at the cursor clears the flag and replays the torn event.
+    r.reset(3);
+    assert!(!r.needs_resync());
+    let mut out = None;
+    for f in &frames {
         if let Some(g) = r.on_frame(f) {
+            assert!(out.is_none());
             out = Some(g);
         }
     }
-    assert_eq!(out, Some((4, b"next".to_vec())));
+    assert_eq!(out, Some((3, big)));
+}
+
+#[test]
+fn event_reader_gap_restarts_at_new_journal_first_sequence() {
+    let first_events = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
+    let j1 = journal(64 * 1024, 0x5eed_0318_0000_0011);
+    for e in &first_events {
+        j1.append(e).unwrap();
+    }
+    let info1 = j1.info();
+    let mut h = member_server();
+    h.s.set_journal(j1);
+    h.hello(0, 1, Transport::Serial, 173);
+    let mut c = Client::new(173, 0x50);
+    let (status, reply) = read_events_reply(&mut h, &mut c, info1.id, 0);
+    assert_eq!(status, OK);
+    let mut reader = EventReader::new(0);
+    reader.restart(status, &reply);
+    let mut got = feed_pushes(&collect_pushes(&mut h), &mut reader);
+    assert_eq!(
+        got.drain(..).map(|(s, _)| s).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(reader.next_sequence(), 3);
+
+    // The radio's journal is recreated: new ID, sequences from 0.
+    let new_events = vec![b"x".to_vec(), b"yy".to_vec()];
+    let j2 = journal(64 * 1024, 0x5eed_0318_0000_0012);
+    for e in &new_events {
+        j2.append(e).unwrap();
+    }
+    let info2 = j2.info();
+    assert_ne!(info2.id, info1.id);
+    h.s.set_journal(j2);
+    let (status, reply) = read_events_reply(&mut h, &mut c, info1.id, reader.next_sequence());
+    assert_eq!(status, GAP);
+    assert_eq!(reply.first_sequence, 0);
+    assert_eq!(reply.next_sequence, 2);
+    reader.restart(status, &reply);
+    assert_eq!(reader.next_sequence(), 0);
+    let got2 = feed_pushes(&collect_pushes(&mut h), &mut reader);
+    assert_eq!(got2, vec![(0, b"x".to_vec()), (1, b"yy".to_vec())]);
+    assert_eq!(reader.next_sequence(), 2);
+    assert!(!reader.needs_resync());
+}
+
+#[test]
+fn event_reader_torn_event_never_skips_the_next_one() {
+    let first = vec![0x5A; 200];
+    let second = b"next".to_vec();
+    let j = journal(64 * 1024, 0x5eed_0318_0000_0013);
+    j.append(&first).unwrap();
+    j.append(&second).unwrap();
+    let info = j.info();
+    let mut h = member_server();
+    h.s.set_journal(j);
+    h.hello(0, 1, Transport::Serial, 64);
+    let mut c = Client::new(64, 0x60);
+    let (status, reply) = read_events_reply(&mut h, &mut c, info.id, 0);
+    assert_eq!(status, OK);
+    let frames = collect_pushes(&mut h);
+    // Sequence 0 has four parts at F 64; sequence 1 one part.
+    assert_eq!(frames.len(), 5);
+    assert!(frames[..4].iter().all(|f| push_parts(f).0 == 0));
+    assert_eq!(push_parts(&frames[4]).0, 1);
+
+    let mut reader = EventReader::new(0);
+    reader.restart(status, &reply);
+    // Deliver part 0 and part 2 of sequence 0, skipping part 1.
+    assert!(reader.on_frame(&frames[0]).is_none());
+    assert!(reader.on_frame(&frames[2]).is_none());
+    assert!(reader.needs_resync());
+    assert_eq!(reader.next_sequence(), 0);
+    // Sequence 1 arrives whole but must not be yielded, as that would skip 0.
+    assert!(reader.on_frame(&frames[4]).is_none());
+    assert_eq!(reader.next_sequence(), 0);
+
+    // Resync from next_sequence() replays both events in order.
+    let frames2 = {
+        let (status2, reply2) = read_events_reply(&mut h, &mut c, info.id, reader.next_sequence());
+        assert_eq!(status2, OK);
+        reader.restart(status2, &reply2);
+        assert!(!reader.needs_resync());
+        collect_pushes(&mut h)
+    };
+    let got = feed_pushes(&frames2, &mut reader);
+    assert_eq!(got, vec![(0, first), (1, second)]);
+    assert_eq!(reader.next_sequence(), 2);
+}
+
+#[test]
+fn event_reader_session_end_then_new_f_keeps_part_zero() {
+    let big = heard_event(0x3C);
+    let j = journal(64 * 1024, 0x5eed_0318_0000_0014);
+    j.append(&big).unwrap();
+    let info = j.info();
+    let mut h = member_server();
+    h.s.set_journal(j);
+    h.hello(0, 1, Transport::Serial, 173);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, info.id, 0),
+    );
+    assert_eq!(r[3], OK);
+    let p0 = h.s.poll().expect("part 0");
+    let p1 = h.s.poll().expect("part 1");
+    assert_eq!(push_parts(&p0.frame).0, 0);
+    assert_eq!(push_parts(&p0.frame).1, 0);
+    assert_eq!(push_parts(&p0.frame).2, 7);
+    assert_eq!(push_parts(&p1.frame).1, 1);
+    let mut reader = EventReader::new(0);
+    assert!(reader.on_frame(&p0.frame).is_none());
+    assert!(reader.on_frame(&p1.frame).is_none());
+    assert_eq!(reader.next_sequence(), 0);
+    assert!(!reader.needs_resync());
+
+    // The session ends mid-event, then a new session starts at F 64 without
+    // resetting the reader.
+    assert_eq!(h.rx(0, 1, Transport::Serial, &[CMD_APP_START]), Rx::Stock);
+    assert!(h.s.poll().is_none());
+    h.hello(0, 1, Transport::Serial, 64);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(2, info.id, 0),
+    );
+    assert_eq!(r[3], OK);
+    let frames = collect_pushes(&mut h);
+    assert_eq!(frames.len(), 19);
+    let got = feed_pushes(&frames, &mut reader);
+    assert_eq!(got, vec![(0, big)]);
+    assert_eq!(reader.next_sequence(), 1);
+    assert!(!reader.needs_resync());
+}
+
+#[test]
+fn non_idempotent_ops_surface_a_lost_reply() {
+    let mut h = member_server();
+    h.hello(0, 1, Transport::Serial, 173);
+    let mut c = Client::new(173, 0x70);
+
+    // A single-part COMMAND with no client reference is not idempotent.
+    let command = crate::api::Command::ReportState {
+        all: true,
+        channel: Some(0x42),
+    }
+    .encode(crate::api::FORMAT_2)
+    .unwrap();
+    let mut e = c.command(&command);
+    let Step::Send(f) = e.start() else { panic!() };
+    let lost = send_rx(&mut h, 0, 1, Transport::Serial, &f);
+    assert_eq!(lost[3], OK);
+    assert_eq!(h.b.commands.len(), 1);
+    // The OK was lost: the exchange reports LostReply and does not resend.
+    assert_eq!(e.on_timeout(), Step::Failed(Failure::LostReply));
+    assert_eq!(h.b.commands.len(), 1);
+
+    // CONFIGURE is not idempotent either.
+    let mut e = c.configure_remove(0x55);
+    let Step::Send(f) = e.start() else { panic!() };
+    let lost = send_rx(&mut h, 0, 1, Transport::Serial, &f);
+    assert_eq!(lost[3], OK);
+    assert_eq!(h.b.member_calls.len(), 1);
+    assert_eq!(e.on_timeout(), Step::Failed(Failure::LostReply));
+    assert_eq!(h.b.member_calls.len(), 1);
+
+    // A COMMAND Send with a client reference is idempotent: a lost OK is
+    // resent with the same frame.
+    let mut reference = [0u8; 12];
+    reference[0] = 0x7A;
+    let command = crate::api::Command::Send {
+        channel: Some(0x42),
+        reference,
+        text: "hello",
+    }
+    .encode(crate::api::FORMAT_2)
+    .unwrap();
+    let mut e = c.command(&command);
+    let Step::Send(f) = e.start() else { panic!() };
+    let lost = send_rx(&mut h, 0, 1, Transport::Serial, &f);
+    assert_eq!(lost[3], OK);
+    let Step::Send(again) = e.on_timeout() else {
+        panic!()
+    };
+    assert_eq!(again, f);
+    let reply = send_rx(&mut h, 0, 1, Transport::Serial, &again);
+    let Step::Done(r) = e.on_frame(&reply) else {
+        panic!()
+    };
+    assert_eq!(r.status, OK);
+
+    // A chunked non-idempotent op resends an earlier part but not the last.
+    let mut c64 = Client::new(64, 0x80);
+    let invite = vec![b'a'; 130];
+    let mut e = c64.configure_invite(&invite);
+    let Step::Send(p0) = e.start() else { panic!() };
+    let lost = send_rx(&mut h, 0, 1, Transport::Serial, &p0);
+    assert_eq!(lost[3], CONTINUE);
+    let Step::Send(again) = e.on_timeout() else {
+        panic!()
+    };
+    assert_eq!(again, p0);
+    let bad = send_rx(&mut h, 0, 1, Transport::Serial, &again);
+    assert_eq!(bad[3], BAD_SEQUENCE);
+    let Step::Send(restart) = e.on_frame(&bad) else {
+        panic!()
+    };
+    let mut step = Step::Send(restart);
+    loop {
+        match step {
+            Step::Send(frame) => {
+                let reply = send_rx(&mut h, 0, 1, Transport::Serial, &frame);
+                if reply[3] == CONTINUE {
+                    step = e.on_frame(&reply);
+                } else {
+                    assert_eq!(reply[3], OK);
+                    // The OK to the last part is lost: no resend, LostReply.
+                    assert_eq!(e.on_timeout(), Step::Failed(Failure::LostReply));
+                    break;
+                }
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+    assert_eq!(h.b.member_calls.len(), 2);
+    assert_eq!(e.on_timeout(), Step::Failed(Failure::LostReply));
+    assert_eq!(h.b.member_calls.len(), 2);
 }
 
 #[test]
 fn may_resend_truth_table() {
+    struct Case {
+        sent: u8,
+        connected: u8,
+        caught_up: bool,
+        queued_seen: bool,
+        want: bool,
+    }
     let a = [0x11u8; 32];
     let b = [0x22u8; 32];
-    let mut trues = 0;
-    for (sent_to, connected) in [(&a, &a), (&a, &b), (&b, &a), (&b, &b)] {
-        for caught_up in [false, true] {
-            for queued_seen in [false, true] {
-                let got = may_resend(sent_to, connected, caught_up, queued_seen);
-                let want = sent_to == connected && caught_up && !queued_seen;
-                assert_eq!(
-                    got,
-                    want,
-                    "same {} caught_up {} queued_seen {}",
-                    sent_to == connected,
-                    caught_up,
-                    queued_seen
-                );
-                if got {
-                    trues += 1;
-                }
-            }
-        }
+    let cases = [
+        Case {
+            sent: 0,
+            connected: 0,
+            caught_up: false,
+            queued_seen: false,
+            want: false,
+        },
+        Case {
+            sent: 0,
+            connected: 0,
+            caught_up: false,
+            queued_seen: true,
+            want: false,
+        },
+        Case {
+            sent: 0,
+            connected: 0,
+            caught_up: true,
+            queued_seen: false,
+            want: true,
+        },
+        Case {
+            sent: 0,
+            connected: 0,
+            caught_up: true,
+            queued_seen: true,
+            want: false,
+        },
+        Case {
+            sent: 0,
+            connected: 1,
+            caught_up: false,
+            queued_seen: false,
+            want: false,
+        },
+        Case {
+            sent: 0,
+            connected: 1,
+            caught_up: false,
+            queued_seen: true,
+            want: false,
+        },
+        Case {
+            sent: 0,
+            connected: 1,
+            caught_up: true,
+            queued_seen: false,
+            want: false,
+        },
+        Case {
+            sent: 0,
+            connected: 1,
+            caught_up: true,
+            queued_seen: true,
+            want: false,
+        },
+        Case {
+            sent: 1,
+            connected: 0,
+            caught_up: false,
+            queued_seen: false,
+            want: false,
+        },
+        Case {
+            sent: 1,
+            connected: 0,
+            caught_up: false,
+            queued_seen: true,
+            want: false,
+        },
+        Case {
+            sent: 1,
+            connected: 0,
+            caught_up: true,
+            queued_seen: false,
+            want: false,
+        },
+        Case {
+            sent: 1,
+            connected: 0,
+            caught_up: true,
+            queued_seen: true,
+            want: false,
+        },
+        Case {
+            sent: 1,
+            connected: 1,
+            caught_up: false,
+            queued_seen: false,
+            want: false,
+        },
+        Case {
+            sent: 1,
+            connected: 1,
+            caught_up: false,
+            queued_seen: true,
+            want: false,
+        },
+        Case {
+            sent: 1,
+            connected: 1,
+            caught_up: true,
+            queued_seen: false,
+            want: true,
+        },
+        Case {
+            sent: 1,
+            connected: 1,
+            caught_up: true,
+            queued_seen: true,
+            want: false,
+        },
+    ];
+    for c in cases {
+        let sent_to = if c.sent == 0 { &a } else { &b };
+        let connected = if c.connected == 0 { &a } else { &b };
+        assert_eq!(
+            may_resend(sent_to, connected, c.caught_up, c.queued_seen),
+            c.want,
+            "sent {} connected {} caught_up {} queued_seen {}",
+            c.sent,
+            c.connected,
+            c.caught_up,
+            c.queued_seen
+        );
     }
-    assert_eq!(trues, 2);
 }
 
 #[test]
@@ -2555,6 +2891,7 @@ fn hello_reply_needs_app_update() {
     let h = HelloReply::parse(&body).unwrap();
     assert!(h.needs_app_update(crate::api::FORMAT_1));
     assert!(!h.needs_app_update(crate::api::FORMAT_2));
+    assert!(!h.needs_app_update(0x83));
     body[22] = crate::api::FORMAT_1;
     let h = HelloReply::parse(&body).unwrap();
     assert!(!h.needs_app_update(crate::api::FORMAT_1));
