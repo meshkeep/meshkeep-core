@@ -80,13 +80,6 @@ pub struct Tx {
     pub from: Option<DepotId>,
 }
 
-/// A long-message Send that this build cannot encode: within the long
-/// message limit but past the one-record limit.
-fn long_send_unsupported(text: &str) -> bool {
-    text.len() > meshkeep_core::outbox::MAX_SEND_TEXT
-        && text.len() <= meshkeep_core::outbox::MAX_LONG_MESSAGE_TEXT
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Src {
     /// The legacy ABI 0.8 member (max_member_channels 0).
@@ -525,6 +518,13 @@ impl<R: RngCore> Node<R> {
             _ => Err(MK_ERR_INPUT),
         };
         r.map_err(|c| self.fail(c))
+    }
+
+    /// Member `CONFIGURE` kinds 2 and 3 from the proto server, behind a
+    /// non-inlined boundary so the depot-only stack graph leaves it out.
+    #[inline(never)]
+    pub fn member_configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32> {
+        Node::configure(self, now, kind, bytes)
     }
 
     #[inline(never)]
@@ -998,13 +998,7 @@ impl<R: RngCore> Node<R> {
                 Err(c) => return Err(self.fail(c)),
             };
             let r = match c {
-                Command::Send { text, .. } => {
-                    if long_send_unsupported(text) {
-                        Err(Error::TooLong)
-                    } else {
-                        m.send(now, text, &mut self.rng).map(|_| ())
-                    }
-                }
+                Command::Send { text, .. } => m.send(now, text, &mut self.rng).map(|_| ()),
                 Command::Discard { id, .. } => m.discard(now, id, &mut self.rng),
                 Command::TryAgain { id, .. } => m.retry(now, id, &mut self.rng),
                 Command::FetchHistory { depot, .. } => m.fetch_older(now, depot, &mut self.rng),
@@ -1055,9 +1049,6 @@ impl<R: RngCore> Node<R> {
             Command::Send {
                 text, reference, ..
             } => {
-                if long_send_unsupported(text) {
-                    return Err(self.fail(MK_ERR_INPUT));
-                }
                 if reference != [0; 12]
                     && let Some(entry) = self
                         .aux_for(hash)
@@ -1135,6 +1126,13 @@ impl<R: RngCore> Node<R> {
             Command::ReportState { .. } | Command::Transmitted { .. } => unreachable!(),
         };
         r.map_err(|e| self.fail(code(&e)))
+    }
+
+    /// A member `COMMAND` from the proto server, behind a non-inlined
+    /// boundary so the depot-only stack graph leaves it out.
+    #[inline(never)]
+    pub fn member_command(&mut self, now: Now, cmd: &[u8]) -> Result<(), i32> {
+        Node::command(self, now, cmd)
     }
 
     /// `ReportState` for one channel or every channel, in the order the

@@ -2,13 +2,15 @@
 """Worst-case stack of each meshkeep-ffi entry point, from the static library.
 
     tools/stack-report.py --arch thumb|xtensa [--objdump P] [--budget N]
-                          [--check NAME:N]... LIB
+                          [--check NAME:N]... [--depot-only] LIB
 
 Reads `objdump -dr` of the firmware-profile static library, takes each
 function's frame from its prologue (thumb: push, vpush and sub sp; xtensa:
 the `entry` immediate) and its direct callees from the call relocations
 (xtensa: the functions its literal pool names), then walks the
-call graph from every exported `mk_*` function.
+call graph from every exported `mk_*` function. `--depot-only` drops the
+member, outbox and sync functions and the Node's member op wrappers, as
+on a depot image.
 
 What it cannot see, and says so: calls through a pointer (C callbacks,
 trait objects; thumb counts them per path) and functions outside the
@@ -187,6 +189,9 @@ def main():
     ap.add_argument("--check", action="append", default=[], metavar="NAME:BYTES",
                     help="fail when the deepest path from the function whose name ends "
                     "with NAME (generics dropped, e.g. Node::configure_depot) exceeds BYTES")
+    ap.add_argument("--depot-only", action="store_true",
+                    help="drop core member, outbox and sync functions and the Node's "
+                    "member op wrappers before walking the graph")
     ap.add_argument("--top", type=int, default=10, help="largest frames to list")
     ap.add_argument("lib")
     a = ap.parse_args()
@@ -201,6 +206,23 @@ def main():
     if not entries:
         sys.exit("stack-report: no mk_* functions in %s" % a.lib)
     names = demangle(sorted(frames))
+    if a.depot_only:
+        def depot_only(fn):
+            name = short(names.get(fn, fn))
+            return not any(
+                m in name
+                for m in (
+                    "meshkeep_core::member",
+                    "meshkeep_core::outbox",
+                    "meshkeep_core::sync",
+                    "Node::member_configure",
+                    "Node::member_command",
+                )
+            )
+
+        frames = {f: v for f, v in frames.items() if depot_only(f)}
+        calls = {f: {c for c in cs if c in frames} for f, cs in calls.items()}
+        entries = sorted(f for f in frames if f.startswith("mk_"))
     memo = {}
     rows = [(worst(e, frames, calls, memo, set()), e) for e in entries]
 

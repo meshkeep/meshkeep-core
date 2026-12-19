@@ -7,7 +7,7 @@ use core::ffi::c_void;
 
 use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_1, FORMAT_2};
 use meshkeep_core::depot::Provisioning;
-use meshkeep_core::outbox::OutboxState;
+use meshkeep_core::outbox::{OutboxState, Refusal};
 use meshkeep_core::raw::{PT_GRP_DATA, PT_RAW_CUSTOM};
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, Invite, MemberKeys, Now, Path, RawPacket, Route,
@@ -6198,32 +6198,50 @@ fn command_send_one_part_and_seven_parts_at_f64() {
 
         // Longest text a long message carries: with the format 2 header
         // the command is 374 bytes, seven parts at F = 64. With raptorq it
-        // queues; without it the build refuses it rather than answering OK
-        // and dropping it.
+        // queues; without it the outbox answers OK and emits Refused TooLong.
         let text = "x".repeat(359);
-        let long_supported = meshkeep_core::outbox::MAX_SEND_TEXT >= text.len();
         let cmd = send_cmd(Some(ha), FORMAT_2, &text);
         assert_eq!(cmd.len(), 374);
         let parts = cmd_parts(&cmd, 0x41, 64);
         assert_eq!(parts.len(), 7);
         assert!(parts.iter().all(|p| p.len() <= 64));
+        let mut events = Vec::new();
         for (i, part) in parts.iter().enumerate() {
-            let r = ask(c, &mut recs, 20 + i as u64, 1, ser, part);
             if i + 1 < parts.len() {
+                let r = ask(c, &mut recs, 20 + i as u64, 1, ser, part);
                 assert_eq!(r, [0x50, 0x05, 0x41, 1, i as u8]);
-            } else if long_supported {
-                assert_eq!(r, [0x50, 0x05, 0x41, 0x00]);
             } else {
-                assert_eq!(r, [0x50, 0x05, 0x41, 0x85]);
+                assert_eq!(mk_proto_rx(c, ms(26), ser, 1, part.as_ptr(), part.len()), 1);
+                recs.drain_into(c, 26, &mut events);
+                let (_, _, r) = poll_proto(c, ms(26)).expect("long send reply");
+                assert_eq!(r, [0x50, 0x05, 0x41, 0x00]);
             }
         }
+        let queued = events.iter().any(|e| {
+            matches!(
+                decode_event(e),
+                ApiEvent::Queued { channel: Some(ch), .. } if ch == ha
+            )
+        });
+        let refused = events.iter().any(|e| {
+            matches!(
+                decode_event(e),
+                ApiEvent::Refused {
+                    channel: Some(ch),
+                    reason: Refusal::TooLong,
+                    ..
+                } if ch == ha
+            )
+        });
+        assert!(queued || refused);
+        assert!(!(queued && refused));
         let mut st = mk_status {
             size: core::mem::size_of::<mk_status>() as u32,
             ..Default::default()
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
-        assert_eq!(st.outbox_messages, if long_supported { 2 } else { 1 });
-        assert_eq!(st.last_error, if long_supported { 0 } else { MK_ERR_INPUT });
+        assert_eq!(st.outbox_messages, if queued { 2 } else { 1 });
+        assert_eq!(st.last_error, 0);
     }
 }
 
@@ -6362,5 +6380,99 @@ fn depot_node_without_member_role_refuses_member_ops() {
             assert_eq!(st.outbox_messages, 0);
             assert!(recs.0.iter().all(|(k, _)| !matches!(k[0], 1..=3 | 8 | 9)));
         }
+    }
+}
+
+#[test]
+fn command_referenced_send_twice_queues_once_and_writes_references() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0916_0000_0009);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_text_with([7; 16], 1, 0, u32::MAX, &[DEPOT]);
+    let ha = hash_of(7);
+    let reference = client_ref(0x5555_6666_7777_8888, 7);
+    let cmd = send_ref_cmd(Some(ha), FORMAT_2, reference, "twice");
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    let ser = MK_TRANSPORT_SERIAL;
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        assert_eq!(ask(c, &mut recs, 10, 1, ser, &hello)[3], 0);
+
+        let part = &cmd_parts(&cmd, 0x80, 173)[0];
+        assert_eq!(
+            mk_proto_rx(c, ms(100), ser, 1, part.as_ptr(), part.len()),
+            1
+        );
+        let mut events1 = Vec::new();
+        recs.drain_into(c, 100, &mut events1);
+        let (_, _, r) = poll_proto(c, ms(100)).expect("first OK");
+        assert_eq!(r, [0x50, 0x05, 0x80, 0x00]);
+        let first_id = events1
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    reference: got,
+                    ..
+                } if ch == ha && got == reference => Some(id),
+                _ => None,
+            })
+            .expect("first Queued with the reference");
+        let refs: Vec<&Vec<u8>> = recs
+            .0
+            .iter()
+            .filter(|(k, _)| k[0] == MK_CLASS_REFS && k[16] == ha)
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(refs.len(), 1, "references record written");
+        assert_eq!(refs[0].len(), 32);
+        assert_eq!(&refs[0][2..14], &reference);
+
+        let part = &cmd_parts(&cmd, 0x81, 173)[0];
+        assert_eq!(
+            mk_proto_rx(c, ms(200), ser, 1, part.as_ptr(), part.len()),
+            1
+        );
+        let mut events2 = Vec::new();
+        recs.drain_into(c, 200, &mut events2);
+        let (_, _, r) = poll_proto(c, ms(200)).expect("second OK");
+        assert_eq!(r, [0x50, 0x05, 0x81, 0x00]);
+        let second_id = events2
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    reference: got,
+                    ..
+                } if ch == ha && got == reference => Some(id),
+                _ => None,
+            })
+            .expect("second Queued with the reference");
+        assert_eq!(first_id, second_id);
+
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+        assert_eq!(
+            recs.0
+                .iter()
+                .filter(|(k, _)| k[0] == MK_CLASS_REFS && k[16] == ha)
+                .count(),
+            1
+        );
     }
 }

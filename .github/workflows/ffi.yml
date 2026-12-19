@@ -28,13 +28,17 @@ jobs:
       - run: cargo build -p meshkeep-ffi --target thumbv7em-none-eabihf
       - run: cargo build -p meshkeep-ffi --profile firmware --target thumbv7em-none-eabihf
       # The deepest stack of each mk_* entry point in the firmware library
-      # (issue 296). The member CONFIGURE and COMMAND paths now run through
-      # mk_proto_rx as through mk_configure and mk_command, so every entry
-      # point shares the 12 KB loop task budget; mk_init stays under 3 KB.
+      # (issue 296). Every entry point stays under the 12 KB loop task
+      # budget and mk_init under 3 KB; the depot-only graph keeps
+      # mk_proto_rx under 4 KB, as on a depot image, where it never reaches
+      # the member CONFIGURE and COMMAND paths.
       - name: Stack report
         run: |
           set -o pipefail
-          python3 tools/stack-report.py --arch thumb \
-            --objdump "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump" \
+          OBJDUMP="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
+          python3 tools/stack-report.py --arch thumb --objdump "$OBJDUMP" \
             --budget 12288 --check mk_init:3072 \
+            target/thumbv7em-none-eabihf/firmware/libmeshkeep_ffi.a | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/stack-report.py --arch thumb --objdump "$OBJDUMP" \
+            --depot-only --check mk_proto_rx:4096 \
             target/thumbv7em-none-eabihf/firmware/libmeshkeep_ffi.a | tee -a "$GITHUB_STEP_SUMMARY"
