@@ -42,11 +42,23 @@ pub fn test_text(run: u32, tag: &str) -> String {
 pub struct C1 {
     run: u32,
     invite: Invite,
+    host_depot_dir: Option<std::path::PathBuf>,
 }
 
 impl C1 {
     pub fn new(run: u32, invite: Invite) -> Self {
-        C1 { run, invite }
+        C1 {
+            run,
+            invite,
+            host_depot_dir: None,
+        }
+    }
+
+    /// Where the host depot keeps its state between runs. Without one each
+    /// run starts a new store in the system temporary directory.
+    pub fn with_host_depot_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.host_depot_dir = Some(dir);
+        self
     }
 
     async fn steps<K: Connector, C: HostClock>(
@@ -106,7 +118,12 @@ impl C1 {
         let mut host = if dep_is_cli {
             None
         } else {
-            Some(HostDepot::new(self.invite.secret.0, depot_id))
+            Some(super::rig::open_host_depot(
+                self.host_depot_dir.as_deref(),
+                self.invite.secret.0,
+                depot_id,
+                self.run,
+            )?)
         };
         let observer = if dep_is_cli { aux_observer } else { Some(dep) };
         let channel = channel_hash(&self.invite.secret);

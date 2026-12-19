@@ -17,22 +17,37 @@ use meshkeep_core::{Invite, MemberKeys, channel, channel_hash, content_hash};
 
 use super::c1::{WAIT_MS, test_reference, test_text, wait_and_pump};
 use super::compat::Heard;
-use super::rig::{DEPOT, HostDepot, LinkSession, MKCOMPANION, REPEATER};
+use super::rig::{DEPOT, LinkSession, MKCOMPANION, REPEATER};
 use super::{BenchError, Connector, Nodes, Planned, Scenario, Verdict};
 use crate::clock::HostClock;
 
 pub const NAME: &str = "c2";
+
+/// How long the companion has after the reset before the resend to answer.
+const RESET_ANSWER_MS: u64 = 40_000;
 
 const REBOOT_FRAME: [u8; 7] = [19, b'r', b'e', b'b', b'o', b'o', b't'];
 
 pub struct C2 {
     run: u32,
     invite: Invite,
+    host_depot_dir: Option<std::path::PathBuf>,
 }
 
 impl C2 {
     pub fn new(run: u32, invite: Invite) -> Self {
-        C2 { run, invite }
+        C2 {
+            run,
+            invite,
+            host_depot_dir: None,
+        }
+    }
+
+    /// Where the host depot keeps its state between runs. Without one each
+    /// run starts a new store in the system temporary directory.
+    pub fn with_host_depot_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.host_depot_dir = Some(dir);
+        self
     }
 
     async fn steps<K: Connector, C: HostClock>(
@@ -61,7 +76,12 @@ impl C2 {
         let mut host = if dep_is_cli {
             None
         } else {
-            Some(HostDepot::new(self.invite.secret.0, depot_id))
+            Some(super::rig::open_host_depot(
+                self.host_depot_dir.as_deref(),
+                self.invite.secret.0,
+                depot_id,
+                self.run,
+            )?)
         };
         let observer = if dep_is_cli { aux_observer } else { Some(dep) };
         let keys = MemberKeys::derive(&self.invite.secret);
@@ -189,7 +209,27 @@ impl C2 {
                     crate::depot_cmd::hex(&reference)
                 ));
                 wait_and_pump(nodes, observer, host.as_mut(), clock, 5_000, &mut run_heard).await?;
-                nodes.connect(mk).await?;
+                // A companion with a long journal takes over 10 s to start
+                // (spec #343): keep asking until it answers, pumping the host
+                // depot meanwhile. A settings refusal is never retried.
+                let deadline = clock.now_ms().saturating_add(RESET_ANSWER_MS);
+                loop {
+                    match nodes.connect(mk).await {
+                        Ok(()) => break,
+                        Err(BenchError::Radio(..)) if clock.now_ms() < deadline => {
+                            wait_and_pump(
+                                nodes,
+                                observer,
+                                host.as_mut(),
+                                clock,
+                                1_000,
+                                &mut run_heard,
+                            )
+                            .await?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 {
                     let mut s = LinkSession::new(nodes, mk, clock.clone())?;
                     if let Err(e) = s.hello().await {

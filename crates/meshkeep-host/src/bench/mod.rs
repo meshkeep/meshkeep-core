@@ -65,6 +65,9 @@ use crate::depot_cmd::{Link, flag_values, hex, one_flag};
 pub const APP_NAME: &str = "mkhost-bench";
 /// Deadline for one companion command, on the injected clock.
 pub const CMD_TIMEOUT_MS: u64 = 5_000;
+/// Under `--out`: the c1 and c2 host depot's state, one directory per depot
+/// ID, kept between runs (spec #343).
+pub const HOST_DEPOT_DIR: &str = "host-depot";
 /// Quiet time that ends the drain of stale frames after connecting.
 pub const QUIET_MS: u64 = 500;
 
@@ -1456,7 +1459,8 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
             )
             .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
             run(
-                &mut c1::C1::new(clock.unix(), invite),
+                &mut c1::C1::new(clock.unix(), invite)
+                    .with_host_depot_dir(FsPath::new(&out_root).join(HOST_DEPOT_DIR)),
                 &bench,
                 RealConnector,
                 clock,
@@ -1472,7 +1476,8 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
             )
             .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
             run(
-                &mut c2::C2::new(clock.unix(), invite),
+                &mut c2::C2::new(clock.unix(), invite)
+                    .with_host_depot_dir(FsPath::new(&out_root).join(HOST_DEPOT_DIR)),
                 &bench,
                 RealConnector,
                 clock,
