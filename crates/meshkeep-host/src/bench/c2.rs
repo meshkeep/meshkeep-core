@@ -15,13 +15,20 @@ use meshkeep_core::raw::PT_GRP_DATA;
 use meshkeep_core::record::{Content, Opened};
 use meshkeep_core::{Invite, MemberKeys, channel, channel_hash, content_hash};
 
-use super::c1::{WAIT_MS, test_reference, test_text, wait_and_pump};
+use super::c1::{test_reference, test_text, wait_and_pump};
 use super::compat::Heard;
 use super::rig::{DEPOT, LinkSession, MKCOMPANION, REPEATER};
 use super::{BenchError, Connector, Nodes, Planned, Scenario, Verdict};
 use crate::clock::HostClock;
 
 pub const NAME: &str = "c2";
+
+/// How long the port stays closed after each reset. A companion still
+/// starting when the depot first announces the message (`HOLD`, 20 s after
+/// the flood) hears its second announcement `ANN_GAP` (60 s) later, so the
+/// wait covers both with room for the start (spec #343: a Wio Tracker L1
+/// takes about 20 s to start).
+pub const RESET_WAIT_MS: u64 = 100_000;
 
 /// How long the companion has after the reset before the resend to answer.
 const RESET_ANSWER_MS: u64 = 40_000;
@@ -263,7 +270,7 @@ impl C2 {
                 observer,
                 host.as_mut(),
                 clock,
-                WAIT_MS,
+                RESET_WAIT_MS,
                 &mut run_heard,
             )
             .await?;

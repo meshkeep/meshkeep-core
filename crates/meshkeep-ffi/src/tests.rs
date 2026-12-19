@@ -7177,7 +7177,7 @@ fn the_arm_build_uses_the_small_profile_and_its_worst_case() {
     // The nRF52840 companions (thumbv7em) get radio_small; the host and the
     // ESP32 get radio. Both constants come from member_heap.rs.
     let small = meshkeep_core::member::MemberLimits::radio_small();
-    assert!(small.outbox <= 4 && small.paths <= 2 && small.known <= 8);
+    assert!(small.outbox <= 4 && small.paths <= 2 && small.known <= 64);
     const { assert!(meshkeep_core::member::RADIO_SMALL_WORST_HEAP <= 31_000) };
     #[cfg(not(target_arch = "arm"))]
     assert_eq!(

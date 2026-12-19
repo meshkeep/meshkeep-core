@@ -1557,3 +1557,92 @@ fn forward_read_uses_hint() {
     assert!(j.read(&mut store, 0, &mut tiny).is_err());
     assert!(!j.fault());
 }
+
+/// The companion firmware's read window (meshkeep-firmware jcache.h), ported
+/// to check the core's read pattern through it.
+struct Windowed {
+    inner: MemJournal,
+    cap: usize,
+    file: Option<u8>,
+    off: u32,
+    buf: Vec<u8>,
+}
+
+impl JournalStore for Windowed {
+    fn len(&mut self, file: u8) -> Result<u32, ()> {
+        self.inner.len(file)
+    }
+    fn read(&mut self, file: u8, mut off: u32, out: &mut [u8]) -> Result<(), ()> {
+        let mut done = 0;
+        while done < out.len() {
+            if self.file == Some(file) && off >= self.off && off < self.off + self.buf.len() as u32
+            {
+                let at = (off - self.off) as usize;
+                let n = (self.buf.len() - at).min(out.len() - done);
+                out[done..done + n].copy_from_slice(&self.buf[at..at + n]);
+                done += n;
+                off += n as u32;
+                continue;
+            }
+            self.file = None;
+            let flen = self.inner.len(file)?;
+            if off >= flen {
+                return Err(());
+            }
+            let want = ((flen - off) as usize).min(self.cap);
+            let mut b = vec![0u8; want];
+            self.inner.read(file, off, &mut b)?;
+            self.buf = b;
+            self.file = Some(file);
+            self.off = off;
+        }
+        Ok(())
+    }
+    fn append(&mut self, file: u8, bytes: &[u8]) -> Result<(), ()> {
+        if self.file == Some(file) {
+            self.file = None;
+        }
+        self.inner.append(file, bytes)
+    }
+    fn reset(&mut self, file: u8) -> Result<(), ()> {
+        if self.file == Some(file) {
+            self.file = None;
+        }
+        self.inner.reset(file)
+    }
+}
+
+#[test]
+fn exp_windowed_mid_journal_read() {
+    for cap in [512usize, 2048] {
+        let mut store = Windowed {
+            inner: MemJournal::new(),
+            cap,
+            file: None,
+            off: 0,
+            buf: Vec::new(),
+        };
+        let mut rng = Xs(SEED_JOURNAL);
+        let mut j = Journal::open(&mut store, 32 * 1024, &mut rng).unwrap();
+        for s in 0..300u32 {
+            j.append(&mut store, &event_bytes(s, 20 + (s as usize * 37) % 100))
+                .unwrap();
+        }
+        let mut j2 = Journal::open(&mut store, 32 * 1024, &mut rng).unwrap();
+        let mut out = [0u8; 256];
+        for seq in [
+            j2.first(),
+            j2.first() + 1,
+            j2.first() + 30,
+            j2.first() + 150,
+        ] {
+            let r = j2.read(&mut store, seq, &mut out);
+            std::eprintln!(
+                "cap {cap} first {} seq {seq}: {:?} fault {}",
+                j2.first(),
+                r,
+                j2.fault()
+            );
+        }
+    }
+}

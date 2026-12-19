@@ -158,17 +158,19 @@ impl MemberLimits {
     }
 
     /// The profile for a radio with a small heap, the nRF52840 companions
-    /// (about 31 KB of heap budget; spec #343): no view, heard 64, known 32,
-    /// attempts 32, lacking 16, long 1, streams 32, outbox 8. Every table is bounded and
-    /// gives way oldest first, and the outbox refuses a send only when all 8
-    /// messages are unstored, so a full table never panics.
+    /// (about 31 KB of heap budget; spec #343): no view, heard 16, known 64,
+    /// attempts 16, lacking 8, long 1, paths 2, streams 8, outbox 4. Known
+    /// stays at 64 so sync never fetches a packet it holds within the newest
+    /// `CATCHUP_LORA` (64) of a depot. Every table is bounded and gives way
+    /// oldest first, and the outbox refuses a send only when all 4 messages
+    /// are unstored, so a full table never panics.
     pub const fn radio_small() -> Self {
         Self {
             view_slots: 0,
             heard: 16,
-            known: 8,
-            attempts: 8,
-            lacking: 4,
+            known: 64,
+            attempts: 16,
+            lacking: 8,
             long: 1,
             paths: 2,
             streams: 8,
@@ -179,10 +181,10 @@ impl MemberLimits {
 
 /// Most heap one member takes under [`MemberLimits::radio_small`] with every
 /// table full and eight pinned depots (an invite's most), counted by
-/// `tests/member_heap.rs` with the member itself boxed: 30073 bytes on a
+/// `tests/member_heap.rs` with the member itself boxed: 30329 bytes on a
 /// 64-bit host, without RaptorQ, which is more than on the 32-bit radios
 /// (spec #343). A platform passes at least this per member channel.
-pub const RADIO_SMALL_WORST_HEAP: usize = 30_100;
+pub const RADIO_SMALL_WORST_HEAP: usize = 30_400;
 
 /// Most heap one member takes under [`MemberLimits::radio`], from the D8
 /// worst case of `tests/member_heap.rs` (two members, four depots each,
