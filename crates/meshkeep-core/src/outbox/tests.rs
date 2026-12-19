@@ -1479,6 +1479,50 @@ fn window_ended_before_the_flood_holds() {
     h.observe(&out);
     assert!(floods(&out).is_empty());
     assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // A correction back inside the window returns it to Queued and floods.
+    let out = h.ob.handle(
+        timer + 1_000,
+        WALL0 + 3600,
+        OutboxInput::Tick,
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(states(&out).contains(&OutboxState::Queued));
+    assert_eq!(floods(&out).len(), 1);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+}
+
+#[test]
+fn window_end_holds_restored_reflood_then_correction_floods() {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    assert_eq!(floods(&out).len(), 1);
+    let recs = persists(&out);
+    let terms = InviteTerms {
+        depots: &[D1],
+        valid_from: WALL0 + 1,
+        valid_until: WALL0 + 5,
+        region: None,
+    };
+    // H::restart_with advances now by 5 s: wall WALL0 + 6, past valid_until.
+    // The restored flood was never confirmed, so it is due its second flood.
+    let out = h.restart_with(&recs, terms, &[]);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // Clock correction back inside the window: Held goes back to Queued and
+    // floods once more.
+    let out = h.ob.handle(
+        h.now,
+        WALL0 + 2,
+        OutboxInput::Tick,
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(states(&out).contains(&OutboxState::Queued));
+    assert_eq!(floods(&out).len(), 1);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
 }
 
 #[test]
