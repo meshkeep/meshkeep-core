@@ -1169,10 +1169,15 @@ impl<R: RngCore> Node<R> {
                         Output {
                             kind: MK_OUT_PERSIST,
                             key,
-                            ..
+                            value,
                         },
                     ..
-                } => self.node_key_pending(key),
+                } => {
+                    self.node_key_pending(key)
+                        || (key[0] == MK_CLASS_INVITE
+                            && value.is_empty()
+                            && self.channel_pending(key[16]))
+                }
                 _ => false,
             };
             if blocked {

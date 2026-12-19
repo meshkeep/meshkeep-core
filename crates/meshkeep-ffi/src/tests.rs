@@ -3910,6 +3910,11 @@ fn failed_leave_delete_is_retried_once() {
         assert_eq!((same.0, same.1, same.2), (MK_OUT_PERSIST, key, Vec::new()));
         recs.0.retain(|(k, _)| *k != key);
         assert_eq!(mk_persist_done(c, ms(2_000), true), MK_OK);
+        let tail = recs.drain_items(c, 2_000);
+        assert!(tail.iter().any(|it| matches!(
+            it,
+            Item::Persist(k, v) if k[0] == MK_CLASS_INVITE && k[16] == ha && v.is_empty()
+        )));
         assert!(recs.keys_for(ha).is_empty());
     }
 }
@@ -4531,6 +4536,82 @@ fn leave_delete_does_not_overtake_a_failed_write_of_the_same_key() {
             deletes.contains(&key),
             "the invite delete follows its write"
         );
+        assert!(recs.keys_for(ha).is_empty());
+    }
+}
+
+#[test]
+fn failed_member_delete_holds_the_invite_delete_and_reboot_is_not_stranded() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0313_0000_0011);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "held");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        recs.drain(c, 1_000);
+        assert!(
+            recs.0
+                .iter()
+                .any(|(k, _)| k[0] == MK_CLASS_INVITE && k[16] == ha)
+        );
+
+        assert_eq!(
+            mk_configure(c, ms(2_000), MK_CFG_REMOVE_CHANNEL, &ha, 1),
+            MK_OK
+        );
+        let (kind, key, value) = poll_one(c).expect("first delete");
+        assert_eq!((kind, value.len()), (MK_OUT_PERSIST, 0));
+        assert_ne!(key[0], MK_CLASS_INVITE);
+        assert_eq!(mk_persist_done(c, ms(2_000), false), MK_OK);
+
+        // Other deletes may proceed, but the invite delete waits while a
+        // record of this channel is failed.
+        let during = recs.drain_items(c, 2_000);
+        assert!(
+            !during.iter().any(|it| matches!(it, Item::Persist(k, v)
+                if k[0] == MK_CLASS_INVITE && k[16] == ha && v.is_empty())),
+            "the invite delete must not overtake a failed delete of its channel"
+        );
+        assert!(
+            recs.0
+                .iter()
+                .any(|(k, _)| k[0] == MK_CLASS_INVITE && k[16] == ha)
+        );
+
+        // Power cut before the retry. The invite is still there, so the
+        // channel rebuilds and can be left again cleanly.
+        let stored = recs.0.clone();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &stored {
+            assert_eq!(
+                mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()),
+                MK_OK,
+                "restore key {k:02x?}"
+            );
+        }
+        recs.0 = stored;
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let next = send_cmd(Some(ha), FORMAT_2, "after");
+        assert_eq!(mk_command(c, ms(3_000), next.as_ptr(), next.len()), MK_OK);
+        recs.drain(c, 3_000);
+        assert_eq!(
+            mk_configure(c, ms(4_000), MK_CFG_REMOVE_CHANNEL, &ha, 1),
+            MK_OK
+        );
+        recs.drain(c, 4_000);
         assert!(recs.keys_for(ha).is_empty());
     }
 }
