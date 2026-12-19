@@ -109,6 +109,8 @@ struct MemberSlot {
 pub struct Counters {
     pub rx_taken: u32,
     pub rx_ignored: u32,
+    /// Stored member records a member rejected as damaged or foreign.
+    pub restore_rejected: u32,
     pub last_error: i32,
 }
 
@@ -395,29 +397,37 @@ impl<R: RngCore> Node<R> {
     fn build_member(&mut self, invite: &Invite, terms: MemberTerms) -> Box<Member> {
         let cfg = MemberConfig::new(MemberKeys::derive(&invite.secret), self.own_prefix, terms);
         let mut m = new_member(cfg);
+        let mut rejected = 0u32;
         for (k, v) in &self.member_records {
             // A damaged record is skipped by the member; a newer one makes
             // start refuse, which is how it is reported.
-            let _ = m.restore(k, v);
+            if m.restore(k, v).is_err() {
+                rejected = rejected.saturating_add(1);
+            }
         }
+        self.counters.restore_rejected = self.counters.restore_rejected.saturating_add(rejected);
         m
     }
 
     /// A member channel on the radio memory profile, with the records for
     /// its channel hash and the key cleared of that hash.
     #[inline(never)]
-    fn build_member_for(&self, hash: u8, invite: &Invite, terms: MemberTerms) -> Box<Member> {
+    fn build_member_for(&mut self, hash: u8, invite: &Invite, terms: MemberTerms) -> Box<Member> {
         let mut cfg = MemberConfig::new(MemberKeys::derive(&invite.secret), self.own_prefix, terms);
         cfg.limits = MemberLimits::radio();
         let mut m = new_member(cfg);
+        let mut rejected = 0u32;
         for (k, v) in &self.member_records {
             if k.id[15] != hash {
                 continue;
             }
             let mut clean = *k;
             clean.id[15] = 0;
-            let _ = m.restore(&clean, v);
+            if m.restore(&clean, v).is_err() {
+                rejected = rejected.saturating_add(1);
+            }
         }
+        self.counters.restore_rejected = self.counters.restore_rejected.saturating_add(rejected);
         m
     }
 
@@ -963,6 +973,7 @@ impl<R: RngCore> Node<R> {
                 for k in 0..n {
                     let i = (self.member_tx_next + k) % n;
                     if let Some(t) = self.members[i].member.poll_transmit(now) {
+                        // Top 2 bits name the member slot, low 30 bits its handle.
                         let handle = t.handle.map(|h| ((i as u32) << 30) | (h & 0x3fff_ffff));
                         self.member_tx_next = (i + 1) % n;
                         held = Some(Tx {
