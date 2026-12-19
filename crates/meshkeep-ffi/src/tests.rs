@@ -7144,3 +7144,44 @@ fn server_persist_is_held_while_an_event_waits_on_the_journal() {
         assert!(saw_password_record, "the server record is offered later");
     }
 }
+
+#[test]
+fn init_refuses_a_member_role_the_heap_budget_cannot_hold() {
+    // Spec #343: a full member table must never exhaust the heap, so each
+    // member channel needs its profile's worst case within the budget.
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0343_0000_0001);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let worst = crate::node::MEMBER_WORST_HEAP;
+    // SAFETY: valid platform and out pointer.
+    unsafe {
+        let mut p = role_platform(&mut seed, 2);
+        p.heap_budget = 2 * worst - 1;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_ERR_ARG);
+        p.max_member_channels = 1;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
+        p.max_member_channels = 2;
+        p.heap_budget = 2 * worst;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
+        // No budget is no check; no member role needs none.
+        p.heap_budget = 0;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &p, &mut c), MK_OK);
+        let mut d = role_platform(&mut seed, 0);
+        d.heap_budget = 1024;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &d, &mut c), MK_OK);
+    }
+}
+
+#[test]
+fn the_arm_build_uses_the_small_profile_and_its_worst_case() {
+    // The nRF52840 companions (thumbv7em) get radio_small; the host and the
+    // ESP32 get radio. Both constants come from member_heap.rs.
+    let small = meshkeep_core::member::MemberLimits::radio_small();
+    assert!(small.outbox <= 4 && small.paths <= 2 && small.known <= 64);
+    const { assert!(meshkeep_core::member::RADIO_SMALL_WORST_HEAP <= 31_000) };
+    #[cfg(not(target_arch = "arm"))]
+    assert_eq!(
+        crate::node::MEMBER_LIMITS,
+        meshkeep_core::member::MemberLimits::radio()
+    );
+}

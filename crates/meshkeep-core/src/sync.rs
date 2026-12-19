@@ -53,6 +53,7 @@
 //! is in flight, and with `feature = "raptorq"` one push batch at a time and a
 //! small cache of recent payloads to pre-fill its source symbols.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -278,11 +279,14 @@ pub enum SyncInput<'a> {
 /// What member sync asks of its host, in order.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SyncOutput {
-    /// Put this raw packet on air.
-    Transmit { raw: heapless::Vec<u8, 256> },
+    /// Put this raw packet on air. Boxed, like Deliver, so the enum stays
+    /// small in a handle's outputs Vec.
+    Transmit { raw: Box<heapless::Vec<u8, 256>> },
     /// A channel packet payload recovered from a replay or a push, its outer
     /// MAC, trailer and inner tag checked. Handle it as a received packet.
-    Deliver { payload: heapless::Vec<u8, 184> },
+    Deliver {
+        payload: Box<heapless::Vec<u8, 184>>,
+    },
     /// A new epoch is confirmed for the depot: tell the outbox.
     EpochConfirmed { depot: DepotId, epoch: StoreEpoch },
     /// Up to date with the depot as of `now`.
@@ -1172,7 +1176,7 @@ impl MemberSync {
             payload: payload.iter().copied().collect(),
         };
         let raw = raw.encode().ok()?;
-        out.push(SyncOutput::Transmit { raw });
+        out.push(SyncOutput::Transmit { raw: Box::new(raw) });
         Some((tag, path))
     }
 
@@ -1593,7 +1597,7 @@ impl MemberSync {
         }
         self.hold_payload(payload, own, &attempts);
         out.push(SyncOutput::Deliver {
-            payload: payload.iter().copied().collect(),
+            payload: Box::new(payload.iter().copied().collect()),
         });
         true
     }

@@ -41,6 +41,7 @@
 //! user; the message is not in the outbox. The app sets the radio's clock
 //! from the phone; with no wall clock the validity window is advisory.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -59,8 +60,9 @@ use crate::sync::DepotTime;
 use crate::time::{Millis, jitter, jitter_only};
 use crate::types::{DepotId, PacketHash, Path, StoreEpoch};
 
-/// Most messages the outbox holds at once. Open parameter (core interface,
-/// fixed capacities per build).
+/// Most messages the outbox holds at once (`OUTBOX_MAX`). Open parameter
+/// (core interface, fixed capacities per build); a member may set a smaller
+/// capacity with [`Outbox::set_capacity`].
 pub const MAX_MESSAGES: usize = 32;
 /// Most pinned depots: an invite names at most 8.
 pub const MAX_PINNED: usize = 8;
@@ -210,7 +212,8 @@ impl InviteTerms<'_> {
 pub enum Refusal {
     /// Longer than a message can carry.
     TooLong,
-    /// The outbox holds [`MAX_MESSAGES`].
+    /// The outbox is at its capacity ([`MAX_MESSAGES`] unless the member
+    /// set a smaller one) with no Stored copy to give way.
     Full,
     /// The sender stream has no sequence numbers left; make a new stream.
     StreamSpent,
@@ -221,10 +224,11 @@ pub enum Refusal {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum OutboxOutput {
     /// Put this raw packet on air. Meshkeep firmware answers with
-    /// `Transmitted { handle }` once it is sent.
+    /// `Transmitted { handle }` once it is sent. Boxed so the enum stays
+    /// small: a handle's outputs Vec then needs far less room at peak.
     Transmit {
         handle: u32,
-        raw: heapless::Vec<u8, 256>,
+        raw: Box<heapless::Vec<u8, 256>>,
     },
     /// A message changed state.
     State {
@@ -541,6 +545,18 @@ pub struct OutboxMessage<'a> {
     pub state: OutboxState,
 }
 
+/// What [`Outbox::restore_bounded`] did with one message record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RestoreBounded {
+    /// Loaded into the outbox.
+    pub kept: Option<MessageId>,
+    /// Not loaded, and its record should be deleted.
+    pub dropped: Option<MessageId>,
+    /// An unstored message left on disk unloaded because every slot held an
+    /// unstored message. Its record must not be deleted.
+    pub left: Option<MessageId>,
+}
+
 /// The sender's outbox for one channel.
 #[derive(Clone, Debug)]
 pub struct Outbox {
@@ -553,6 +569,8 @@ pub struct Outbox {
     valid_until: u32,
     region: Option<[u8; 16]>,
     messages: Vec<Message>,
+    /// Most messages held: [`MAX_MESSAGES`], or a smaller build capacity.
+    capacity: usize,
     checks: Vec<Check>,
     next_handle: u32,
     window_at: Option<Millis>,
@@ -647,6 +665,7 @@ impl Outbox {
             valid_until: terms.valid_until,
             region: terms.region,
             messages: Vec::new(),
+            capacity: MAX_MESSAGES,
             checks: Vec::new(),
             next_handle: 0,
             window_at: None,
@@ -655,6 +674,28 @@ impl Outbox {
             seek_step: 0,
             seek_at: None,
         }
+    }
+
+    /// Holds at most `capacity` messages (1 to [`MAX_MESSAGES`]), with room
+    /// for them reserved now, so the outbox never allocates more for
+    /// messages later (spec #343: a radio's heap budget must cover its worst
+    /// case). Call before any restore or send.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.clamp(1, MAX_MESSAGES);
+        self.messages
+            .reserve_exact(self.capacity.saturating_sub(self.messages.len()));
+    }
+
+    /// Drops every message and the room kept for them. For a scratch outbox
+    /// whose messages were restored into another.
+    pub fn release_messages(&mut self) {
+        self.messages = Vec::new();
+        self.checks = Vec::new();
+    }
+
+    /// Most messages held.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// The host is holding the check with this handle back from the radio
@@ -815,6 +856,9 @@ impl Outbox {
     // ---- inputs ----
 
     fn on_send(&mut self, now: Millis, wall: u32, text: &str, out: &mut Vec<OutboxOutput>) {
+        // Clear retired slots before counting room or pushing, so the
+        // messages Vec never grows past its capacity.
+        self.messages.retain(|m| !m.retired);
         if text.len() > MAX_TEXT {
             out.push(OutboxOutput::Refused {
                 reason: Refusal::TooLong,
@@ -828,7 +872,7 @@ impl Outbox {
             return;
         }
         let live = self.messages.iter().filter(|m| !m.retired).count();
-        if live >= MAX_MESSAGES {
+        if live >= self.capacity {
             // A Stored copy is kept only to supply a depot again if it loses
             // its store, so it gives way to a new message, oldest first. A
             // message not yet Stored is never dropped for room.
@@ -840,7 +884,11 @@ impl Outbox {
                 .min_by_key(|(_, m)| (m.timestamp, m.id.sender_epoch, m.id.sequence))
                 .map(|(i, _)| i);
             match oldest {
-                Some(i) => self.retire(i, false, out),
+                Some(i) => {
+                    self.retire(i, false, out);
+                    // Drop it now, so the new message takes its room.
+                    self.messages.remove(i);
+                }
                 None => {
                     out.push(OutboxOutput::Refused {
                         reason: Refusal::Full,
@@ -2111,7 +2159,10 @@ impl Outbox {
         }
         let handle = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1);
-        out.push(OutboxOutput::Transmit { handle, raw: bytes });
+        out.push(OutboxOutput::Transmit {
+            handle,
+            raw: Box::new(bytes),
+        });
         Some(handle)
     }
 
@@ -2412,19 +2463,29 @@ impl Outbox {
     // ---- persistence ----
 
     /// Rebuilds a message from its record. Call for every stored record
-    /// before [`Outbox::start`].
+    /// before [`Outbox::start`]. See [`Outbox::restore_bounded`] for records
+    /// beyond the capacity.
     ///
     /// Errors: `UnknownVersion` for a newer format, `Truncated` or `Invalid`
     /// for a damaged record, `Invalid` when the outbox is full.
     pub fn restore(&mut self, value: &[u8]) -> Result<MessageId, Error> {
+        let m = self.decode(value)?;
+        self.push_restored(m)
+    }
+
+    fn decode(&self, value: &[u8]) -> Result<Message, Error> {
         let mut r = Reader::new(value);
         let m = decode_record(&self.keys, &mut r)?;
         r.end()?;
-        if self.messages.len() >= MAX_MESSAGES {
-            return Err(Error::Invalid("outbox full"));
-        }
+        Ok(m)
+    }
+
+    fn push_restored(&mut self, m: Message) -> Result<MessageId, Error> {
         if self.index(&m.id).is_some() {
             return Err(Error::Invalid("message restored twice"));
+        }
+        if self.messages.len() >= self.capacity {
+            return Err(Error::Invalid("outbox full"));
         }
         let id = m.id;
         if id.sender_epoch == self.stream.epoch && id.sequence >= self.stream.next_sequence {
@@ -2432,6 +2493,56 @@ impl Outbox {
         }
         self.messages.push(m);
         Ok(id)
+    }
+
+    /// As [`Outbox::restore`], but at capacity a Stored copy gives way, as
+    /// for a new message (ADR 0037): an unstored record takes the room of
+    /// the oldest Stored message restored so far, and a Stored record is
+    /// dropped. Returns what became of the record: the message restored, if
+    /// any, the one dropped (the record's own, or the one it replaced),
+    /// whose record the host deletes, and an unstored record left unloaded
+    /// and untouched on disk when every held message is unstored. Only a
+    /// board whose capacity shrank holds more records than it can restore,
+    /// so an unstored message is never deleted to make room on restart.
+    pub fn restore_bounded(&mut self, value: &[u8]) -> Result<RestoreBounded, Error> {
+        let m = self.decode(value)?;
+        if self.messages.len() < self.capacity || self.index(&m.id).is_some() {
+            return self.push_restored(m).map(|id| RestoreBounded {
+                kept: Some(id),
+                dropped: None,
+                left: None,
+            });
+        }
+        if m.phase == Phase::Stored {
+            return Ok(RestoreBounded {
+                kept: None,
+                dropped: Some(m.id),
+                left: None,
+            });
+        }
+        let oldest = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.phase == Phase::Stored)
+            .min_by_key(|(_, o)| o.timestamp)
+            .map(|(i, _)| i);
+        match oldest {
+            Some(i) => {
+                let gone = self.messages.swap_remove(i).id;
+                let id = self.push_restored(m)?;
+                Ok(RestoreBounded {
+                    kept: Some(id),
+                    dropped: Some(gone),
+                    left: None,
+                })
+            }
+            None => Ok(RestoreBounded {
+                kept: None,
+                dropped: None,
+                left: Some(m.id),
+            }),
+        }
     }
 
     /// Arms the timers of restored messages from `now` and reports their

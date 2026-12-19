@@ -593,7 +593,7 @@ fn a_reply_naming_an_earlier_replaced_epoch_is_ignored() {
 fn out_of(d: &Depot, req: Request) -> Vec<SyncOutput> {
     let p = req.seal(&d.keys(), d.id, d.epoch).unwrap();
     let raw = link_raw(&p, &req.reply_path).encode().unwrap();
-    vec![SyncOutput::Transmit { raw }]
+    vec![SyncOutput::Transmit { raw: Box::new(raw) }]
 }
 
 #[test]

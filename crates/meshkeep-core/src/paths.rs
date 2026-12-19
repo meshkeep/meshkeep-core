@@ -3,6 +3,7 @@
 //! A path learned from an announcement is a candidate until a reply comes back along it.
 //! Three unanswered requests drop a path (`PATH_STALE`).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::time::Millis;
@@ -31,8 +32,9 @@ struct Depot {
     /// The last path was dropped as stale and nothing has been learned since.
     exhausted: bool,
     /// That path: member sync goes on asking along it, slowly, so it does
-    /// not depend on hearing an announcement to try again.
-    last: Option<Path>,
+    /// not depend on hearing an announcement to try again. Boxed: most
+    /// depots never need it and a Path is large.
+    last: Option<Box<Path>>,
     touched: u64,
 }
 
@@ -41,6 +43,8 @@ struct Depot {
 pub struct PathBook {
     depots: Vec<Depot>,
     counter: u64,
+    /// Most paths kept per depot; 0 means [`MAX_PATHS_PER_DEPOT`].
+    per_depot: usize,
 }
 
 /// The path to the depot for a member that heard the announcement, or `None` if the
@@ -77,6 +81,15 @@ impl PathBook {
         Self::default()
     }
 
+    /// A path book keeping at most `per_depot` paths to each depot (1 to
+    /// [`MAX_PATHS_PER_DEPOT`]), worst ranked evicted first.
+    pub fn with_per_depot(per_depot: usize) -> Self {
+        Self {
+            per_depot: per_depot.clamp(1, MAX_PATHS_PER_DEPOT),
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_counts(&self) -> (usize, usize) {
         (
@@ -108,9 +121,14 @@ impl PathBook {
                 self.depots.swap_remove(i);
             }
         }
+        let limit = if self.per_depot == 0 {
+            MAX_PATHS_PER_DEPOT
+        } else {
+            self.per_depot
+        };
         self.depots.push(Depot {
             id,
-            entries: Vec::new(),
+            entries: Vec::with_capacity(limit),
             exhausted: false,
             last: None,
             touched,
@@ -121,6 +139,11 @@ impl PathBook {
 
     fn insert(&mut self, now: Millis, depot: DepotId, path: Path, confirmed: bool) {
         let seq = self.tick();
+        let limit = if self.per_depot == 0 {
+            MAX_PATHS_PER_DEPOT
+        } else {
+            self.per_depot
+        };
         let d = self.depot_mut(depot);
         d.exhausted = false;
         d.last = None;
@@ -133,7 +156,7 @@ impl PathBook {
             }
             return;
         }
-        if d.entries.len() >= MAX_PATHS_PER_DEPOT {
+        if d.entries.len() >= limit {
             let worst = d
                 .entries
                 .iter()
@@ -193,7 +216,7 @@ impl PathBook {
             let e = d.entries.remove(i);
             if d.entries.is_empty() {
                 d.exhausted = true;
-                d.last = Some(e.path);
+                d.last = Some(Box::new(e.path));
             }
         }
     }
@@ -225,7 +248,7 @@ impl PathBook {
             self.depots
                 .iter()
                 .find(|d| d.id == depot)
-                .and_then(|d| d.last.clone())
+                .and_then(|d| d.last.as_deref().cloned())
         })
     }
 
