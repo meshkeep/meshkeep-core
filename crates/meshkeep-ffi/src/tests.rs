@@ -5459,6 +5459,179 @@ fn reference_record_waits_for_its_own_message_record() {
 }
 
 #[test]
+fn discarded_referenced_message_clears_wait_and_next_send_transmits() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0011);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let r1 = client_ref(0x1010_2020_3030_4040, 1);
+    let r2 = client_ref(0x1010_2020_3030_4040, 2);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd_b = send_ref_cmd(Some(ha), FORMAT_2, r1, "bee");
+        assert_eq!(mk_command(c, ms(1_000), cmd_b.as_ptr(), cmd_b.len()), MK_OK);
+        // Take only B's Queued event before its records are offered.
+        let (kind, _, value) = poll_one(c).expect("B queued event");
+        assert_eq!(kind, MK_OUT_EVENT);
+        let id_b = match decode_event(&value) {
+            ApiEvent::Queued {
+                channel: Some(ch),
+                id,
+                reference,
+                ..
+            } if ch == ha && reference == r1 => id,
+            _ => panic!("B queued"),
+        };
+        let disc = ApiCommand::Discard {
+            channel: Some(ha),
+            id: id_b,
+        }
+        .encode(FORMAT_2)
+        .unwrap();
+        assert_eq!(mk_command(c, ms(1_100), disc.as_ptr(), disc.len()), MK_OK);
+        recs.drain_items(c, 1_100);
+        assert!(recs.0.iter().all(|(k, _)| k[0] != 2 || k[16] != ha));
+        let val = recs
+            .0
+            .iter()
+            .find_map(|(k, v)| (k[0] == MK_CLASS_REFS && k[16] == ha).then_some(v))
+            .expect("class 9 written with B's outcome");
+        assert_eq!((val[0], val[1]), (1, 1));
+        assert_eq!(&val[2..14], &r1);
+
+        let cmd_c = send_ref_cmd(Some(ha), FORMAT_2, r2, "cee");
+        assert_eq!(mk_command(c, ms(2_000), cmd_c.as_ptr(), cmd_c.len()), MK_OK);
+        let items = recs.drain_items(c, 2_000);
+        assert!(items.iter().any(|it| match it {
+            Item::Event(e) => matches!(
+                decode_event(e),
+                ApiEvent::Queued { channel: Some(ch), reference, .. }
+                    if ch == ha && reference == r2
+            ),
+            _ => false,
+        }));
+        let val = recs
+            .0
+            .iter()
+            .find_map(|(k, v)| (k[0] == MK_CLASS_REFS && k[16] == ha).then_some(v))
+            .expect("class 9 with B and C");
+        assert_eq!((val[0], val[1]), (1, 2));
+        assert_eq!(&val[2..14], &r1);
+        assert_eq!(&val[32..44], &r2);
+
+        let keys = MemberKeys::derive(&ChannelSecret([7; 16]));
+        let mut c_transmits = false;
+        while let Some((raw, class, _)) = next_member_tx(c, 2_000) {
+            assert_eq!(class, MK_TX_MEMBER);
+            let pkt = RawPacket::decode(&raw).unwrap();
+            let rec = channel::open(&keys, &pkt.payload).unwrap();
+            if let meshkeep_core::Opened::Known {
+                content: meshkeep_core::Content::Text(text),
+                ..
+            } = meshkeep_core::record::open(&keys, &rec).unwrap()
+                && text.as_str() == "cee"
+            {
+                c_transmits = true;
+                break;
+            }
+        }
+        assert!(c_transmits, "C transmits after B was discarded");
+    }
+}
+
+#[test]
+fn failed_referenced_message_write_retries_without_wedging() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0316_0000_0012);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let reference = client_ref(0x5050_6060_7070_8080, 5);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd = send_ref_cmd(Some(ha), FORMAT_2, reference, "held");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut failed = false;
+        while let Some((kind, key, value)) = poll_one(c) {
+            if kind == MK_OUT_EVENT {
+                continue;
+            }
+            assert_eq!(kind, MK_OUT_PERSIST);
+            if key[0] == 1 && !value.is_empty() {
+                recs.0.retain(|(k, _)| *k != key);
+                recs.0.push((key, value));
+                assert_eq!(mk_persist_done(c, ms(1_000), true), MK_OK);
+                continue;
+            }
+            assert_eq!(key[0], 2);
+            assert!(!value.is_empty());
+            assert_eq!(mk_persist_done(c, ms(1_000), false), MK_OK);
+            failed = true;
+            break;
+        }
+        assert!(failed, "class 2 write attempted and failed");
+        assert!(poll_one(c).is_none(), "class 9 waits for class 2");
+        assert!(next_member_tx(c, 1_000).is_none(), "nothing transmits");
+
+        let due = mk_next_deadline(c);
+        assert_ne!(due, MK_NO_DEADLINE);
+        assert!(due > 1_000);
+        assert_eq!(mk_tick(c, ms(due)), MK_OK);
+        let mut retried = None;
+        while let Some((kind, key, value)) = poll_one(c) {
+            if kind == MK_OUT_EVENT {
+                continue;
+            }
+            assert_eq!(kind, MK_OUT_PERSIST);
+            if key[0] == 2 {
+                retried = Some((key, value));
+                break;
+            }
+            recs.0.retain(|(k, _)| *k != key);
+            recs.0.push((key, value));
+            assert_eq!(mk_persist_done(c, ms(due), true), MK_OK);
+        }
+        let (key, value) = retried.expect("class 2 retried");
+        assert!(!value.is_empty());
+        recs.0.retain(|(k, _)| *k != key);
+        recs.0.push((key, value));
+        assert_eq!(mk_persist_done(c, ms(due), true), MK_OK);
+        let (kind, key, value) = poll_one(c).expect("class 9 after retry");
+        assert_eq!(kind, MK_OUT_PERSIST);
+        assert_eq!(key[0], MK_CLASS_REFS);
+        recs.0.retain(|(k, _)| *k != key);
+        recs.0.push((key, value));
+        assert_eq!(mk_persist_done(c, ms(due), true), MK_OK);
+        assert!(poll_one(c).is_none());
+        assert!(
+            next_member_tx(c, due).is_some(),
+            "channel transmits after retry"
+        );
+    }
+}
+
+#[test]
 fn listed_reference_absent_after_reboot_answers_discarded() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0316_0000_0010);

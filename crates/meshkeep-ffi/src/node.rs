@@ -1606,9 +1606,7 @@ impl<R: RngCore> Node<R> {
                                     let hash = self.members[idx].hash;
                                     kb[16] = hash;
                                     self.note_record_key(kb, !value.is_empty());
-                                    if key.class == meshkeep_core::member::CLASS_MESSAGE
-                                        && !value.is_empty()
-                                    {
+                                    if key.class == meshkeep_core::member::CLASS_MESSAGE {
                                         let hit = self.aux_for(hash).and_then(|a| {
                                             a.pending_ref_ids
                                                 .iter()
@@ -1616,7 +1614,22 @@ impl<R: RngCore> Node<R> {
                                                 .copied()
                                         });
                                         if let Some(id) = hit {
-                                            self.refs_after_message = Some((hash, id));
+                                            if value.is_empty() {
+                                                // The message left the outbox
+                                                // before its record was
+                                                // written: stop waiting and
+                                                // write the list with its
+                                                // outcome (see #336).
+                                                let ready =
+                                                    self.aux_for_mut(hash).ref_message_durable(&id);
+                                                if ready
+                                                    && self.aux_for(hash).is_some_and(|a| a.dirty)
+                                                {
+                                                    self.queue_refs_persist(hash);
+                                                }
+                                            } else {
+                                                self.refs_after_message = Some((hash, id));
+                                            }
                                         }
                                     }
                                     Src::Slot(i)
