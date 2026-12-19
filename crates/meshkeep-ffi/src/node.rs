@@ -26,6 +26,7 @@ use meshkeep_core::depot::{
     AnnouncementLog, Depot, DepotOutput, DepotPersist, DepotState, Priority, Provisioning,
 };
 use meshkeep_core::outbox::OutboxState;
+use meshkeep_core::proto::{JournalHandle, JournalInfo};
 use meshkeep_core::raw::PT_GRP_DATA;
 use meshkeep_core::{
     ChannelSecret, DepotId, Error, Invite, Member, MemberConfig, MemberKeys, MemberLimits,
@@ -180,6 +181,14 @@ pub struct Node<R: RngCore> {
     node_fault: bool,
     /// StorageFault or StorageRecovered events waiting to be emitted.
     node_fault_events: VecDeque<Vec<u8>>,
+    /// The event journal, when the platform gave `mk_journal_ops`.
+    journal: Option<JournalHandle>,
+    /// Journal append failures before the current event is returned.
+    journal_fails: u8,
+    /// When to retry a failed append, monotonic ms.
+    journal_due: Option<u64>,
+    /// The journal fault bit (bit 1), set after four failed appends.
+    journal_fault: bool,
     /// Member channels in slot order (`max_member_channels` 1 to 4).
     members: Vec<MemberSlot>,
     /// Next member channel to ask for a transmit, for round-robin.
@@ -229,6 +238,10 @@ impl<R: RngCore> Node<R> {
             node_inflight_retry: false,
             node_fault: false,
             node_fault_events: VecDeque::new(),
+            journal: None,
+            journal_fails: 0,
+            journal_due: None,
+            journal_fault: false,
             members: Vec::new(),
             member_tx_next: 0,
             depot_records: Vec::new(),
@@ -276,6 +289,37 @@ impl<R: RngCore> Node<R> {
     /// True with `mk_platform.max_member_channels` 1 to 4.
     pub fn member_role(&self) -> bool {
         self.max_member_channels != 0
+    }
+
+    /// Attaches the journal opened by `mk_init`.
+    pub fn set_journal(&mut self, journal: JournalHandle) {
+        self.journal = Some(journal);
+    }
+
+    /// The journal's identity and sequence window, if attached.
+    pub fn journal_info(&self) -> Option<JournalInfo> {
+        self.journal.as_ref().map(|j| j.info())
+    }
+
+    /// True while the journal fault bit is set.
+    pub fn journal_fault(&self) -> bool {
+        self.journal_fault
+    }
+
+    /// True while an event is held back waiting for a journal append.
+    pub fn journal_blocked(&self) -> bool {
+        self.journal.is_some()
+            && self
+                .held_out
+                .as_ref()
+                .is_some_and(|h| h.out.kind == MK_OUT_EVENT)
+    }
+
+    /// Drops any pending journal retry and its fault bit.
+    fn clear_journal_retry(&mut self) {
+        self.journal_due = None;
+        self.journal_fails = 0;
+        self.journal_fault = false;
     }
 
     /// The event format this node emits.
@@ -684,6 +728,7 @@ impl<R: RngCore> Node<R> {
             if let Some(i) = held_slot {
                 if i == idx {
                     self.held_out = None;
+                    self.clear_journal_retry();
                 } else if i > idx
                     && let Some(Held { src, .. }) = self.held_out.as_mut()
                 {
@@ -966,6 +1011,7 @@ impl<R: RngCore> Node<R> {
         }
         if matches!(self.held_out, Some(Held { src: Src::Depot(h), .. }) if h == id) {
             self.held_out = None;
+            self.clear_journal_retry();
         }
         // A persist of this depot's record the host has not answered stays
         // in flight: the delete is offered only after its answer, so the
@@ -1438,6 +1484,11 @@ impl<R: RngCore> Node<R> {
         if let Some(r) = self.node_failed.first() {
             take(r.due);
         }
+        if let Some(due) = self.journal_due
+            && self.journal_blocked()
+        {
+            take(due);
+        }
         d
     }
 
@@ -1702,7 +1753,39 @@ impl<R: RngCore> Node<R> {
             self.needed = h.out.value.len();
             return Err(self.fail(MK_ERR_BUFFER));
         }
+        let needs_journal = h.out.kind == MK_OUT_EVENT && self.journal.is_some();
+        if needs_journal
+            && let Some(due) = self.journal_due
+            && self.last_now.mono < due
+        {
+            return Ok(None);
+        }
         let h = self.held_out.take().ok_or(MK_ERR_STATE)?;
+        if needs_journal {
+            let journal = self.journal.clone().ok_or(MK_ERR_STATE)?;
+            if journal.append(&h.out.value).is_err() {
+                let tries = self.journal_fails.saturating_add(1);
+                self.journal_fails = tries;
+                let wait = match tries {
+                    1 => 1_000,
+                    2 => 10_000,
+                    3 => 60_000,
+                    _ => 600_000,
+                };
+                self.journal_due = Some(self.last_now.mono.saturating_add(wait));
+                if tries >= 4 && !self.journal_fault {
+                    self.journal_fault = true;
+                    crate::rt::log(1, format_args!("event journal: journal fault"));
+                }
+                self.held_out = Some(h);
+                return Ok(None);
+            }
+            self.journal_due = None;
+            self.journal_fails = 0;
+            if self.journal_fault {
+                self.journal_fault = false;
+            }
+        }
         if h.out.kind == MK_OUT_PERSIST {
             self.inflight = Some(h.src);
             if h.src == Src::Node {

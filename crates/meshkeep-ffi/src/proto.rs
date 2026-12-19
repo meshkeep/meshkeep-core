@@ -24,18 +24,21 @@ pub fn capabilities(roles: u8) -> u64 {
 }
 
 impl<R: RngCore> Node<R> {
-    /// Bit 0: a member or node record storage fault.
+    /// Bit 0: a member or node record storage fault. Bit 1: journal fault.
     pub fn faults(&self) -> u8 {
         u8::from(self.member_status().is_some_and(|m| m.storage_fault))
             | u8::from(self.node_fault())
+            | (u8::from(self.journal_fault()) << 1)
     }
 }
 
 impl<R: RngCore> Backend for Node<R> {
     fn hello(&self) -> HelloInfo {
-        // The event journal comes with #75: until then it reads as empty.
         // The server answers HELLO's clock from SET_CLOCK and the last
         // unix_s it saw.
+        let (journal_id, first_sequence, next_sequence) = self
+            .journal_info()
+            .map_or((0, 0, 0), |i| (i.id, i.first, i.next));
         HelloInfo {
             abi_version: mk_abi_version(),
             capabilities: capabilities(self.roles()),
@@ -44,9 +47,9 @@ impl<R: RngCore> Backend for Node<R> {
             roles: self.roles(),
             faults: self.faults(),
             clock: 0,
-            journal_id: 0,
-            first_sequence: 0,
-            next_sequence: 0,
+            journal_id,
+            first_sequence,
+            next_sequence,
         }
     }
 

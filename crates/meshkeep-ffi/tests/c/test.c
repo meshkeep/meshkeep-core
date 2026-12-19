@@ -97,6 +97,41 @@ static int drain(mk_core *c, uint64_t ms, int *events) {
     return persists;
 }
 
+#define MJ_FILE_CAP 4096u
+
+typedef struct {
+    uint8_t files[2][MJ_FILE_CAP];
+    size_t len[2];
+} mem_journal;
+
+static int32_t mj_len(void *ctx, uint8_t file) {
+    mem_journal *s = (mem_journal *)ctx;
+    if (file > 1) return -1;
+    return (int32_t)s->len[file];
+}
+
+static int32_t mj_read(void *ctx, uint8_t file, uint32_t off, uint8_t *buf, size_t len) {
+    mem_journal *s = (mem_journal *)ctx;
+    if (file > 1 || off > s->len[file] || len > s->len[file] - off) return -1;
+    if (len != 0) memcpy(buf, s->files[file] + off, len);
+    return 0;
+}
+
+static int32_t mj_append(void *ctx, uint8_t file, const uint8_t *buf, size_t len) {
+    mem_journal *s = (mem_journal *)ctx;
+    if (file > 1 || len > MJ_FILE_CAP - s->len[file]) return -1;
+    if (len != 0) memcpy(s->files[file] + s->len[file], buf, len);
+    s->len[file] += len;
+    return 0;
+}
+
+static int32_t mj_reset(void *ctx, uint8_t file) {
+    mem_journal *s = (mem_journal *)ctx;
+    if (file > 1) return -1;
+    s->len[file] = 0;
+    return 0;
+}
+
 static void test_abi_checks(void) {
     mk_platform p = platform(NULL);
     mk_core *c = NULL;
@@ -551,6 +586,122 @@ static void keep(mk_core *c, uint8_t key[MK_KEY_LEN], uint8_t *rec, size_t *rec_
 
 /* A depot on a block device starts within 32 KB of heap, keeps its packets
  * on the device, and finds them and its epoch after a power cut. */
+/* A member with the journal on a C memory store: join, READ_EVENTS and one
+ * EVENT push reassembled through the static library. */
+static int drain_any_format(mk_core *c, uint64_t ms, int *events) {
+    uint8_t kind, key[MK_KEY_LEN], buf[MK_RECORD_MAX];
+    size_t len;
+    int persists = 0;
+    for (;;) {
+        int32_t r = mk_poll_output(c, &kind, key, buf, sizeof buf, &len);
+        CHECK(r >= 0);
+        if (r == 0) break;
+        if (kind == MK_OUT_PERSIST) {
+            persists++;
+            CHECK(mk_persist_done(c, at(ms), true) == MK_OK);
+        } else {
+            CHECK(kind == MK_OUT_EVENT);
+            CHECK(len >= 2 && (buf[0] == MK_FORMAT || buf[0] == MK_FORMAT_2));
+            if (events) (*events)++;
+        }
+    }
+    return persists;
+}
+
+static void test_journal_events(void) {
+    mem_journal store;
+    memset(&store, 0, sizeof store);
+    mk_journal_ops jops;
+    memset(&jops, 0, sizeof jops);
+    jops.ctx = &store;
+    jops.size_bytes = (uint32_t)(2 * MJ_FILE_CAP);
+    jops.len = mj_len;
+    jops.read = mj_read;
+    jops.append = mj_append;
+    jops.reset = mj_reset;
+
+    mk_platform p = platform(NULL);
+    p.max_member_channels = 1;
+    p.journal = &jops;
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    drain_any_format(c, 0, NULL);
+    CHECK(mk_configure(c, at(0), MK_CFG_INVITE, (const uint8_t *)FIX_INVITE,
+                       strlen(FIX_INVITE)) == MK_OK);
+    int events = 0;
+    CHECK(drain_any_format(c, 0, &events) >= 1);
+    CHECK(events >= 1);
+
+    uint8_t r[MK_PROTO_FRAME_MAX], epoch[2] = {0, 0};
+    static const uint8_t hello[8] = {0xD0, 0x01, 0x20, 'M', 'K', 1, MK_FORMAT_2, 173};
+    size_t n = ask(c, 1, MK_TRANSPORT_SERIAL, hello, sizeof hello, r, epoch);
+    CHECK(n == 44 && r[3] == 0);
+    uint32_t id = (uint32_t)r[32] | ((uint32_t)r[33] << 8) | ((uint32_t)r[34] << 16) |
+                  ((uint32_t)r[35] << 24);
+    uint32_t first = (uint32_t)r[36] | ((uint32_t)r[37] << 8) | ((uint32_t)r[38] << 16) |
+                     ((uint32_t)r[39] << 24);
+    uint32_t next = (uint32_t)r[40] | ((uint32_t)r[41] << 8) | ((uint32_t)r[42] << 16) |
+                    ((uint32_t)r[43] << 24);
+    CHECK(first == 0 && next == (uint32_t)events);
+
+    uint8_t read_ev[11] = {0xD0, 0x06, 0x21, 0, 0, 0, 0, 0, 0, 0, 0};
+    read_ev[3] = (uint8_t)id;
+    read_ev[4] = (uint8_t)(id >> 8);
+    read_ev[5] = (uint8_t)(id >> 16);
+    read_ev[6] = (uint8_t)(id >> 24);
+    n = ask(c, 1, MK_TRANSPORT_SERIAL, read_ev, sizeof read_ev, r, epoch);
+    CHECK(n == 12 && r[3] == 0);
+    uint32_t got_first = (uint32_t)r[4] | ((uint32_t)r[5] << 8) | ((uint32_t)r[6] << 16) |
+                         ((uint32_t)r[7] << 24);
+    uint32_t got_next = (uint32_t)r[8] | ((uint32_t)r[9] << 8) | ((uint32_t)r[10] << 16) |
+                        ((uint32_t)r[11] << 24);
+    CHECK(got_first == first && got_next == next);
+
+    int pushed = 0;
+    uint32_t cur_seq = 0;
+    int in_event = 0;
+    uint8_t next_part = 0, parts = 0;
+    uint8_t ev[MK_RECORD_MAX];
+    size_t ev_len = 0;
+    for (;;) {
+        uint8_t via = 0xff, who = 0xff, flags = 0xff;
+        size_t got = 0;
+        int32_t pr = mk_proto_poll(c, at(0), &via, &who, r, MK_PROTO_FRAME_MAX, &got, &flags);
+        CHECK(pr >= 0);
+        if (pr == 0) break;
+        CHECK(via == MK_TRANSPORT_SERIAL && who == 1 && flags == 0);
+        CHECK(got >= 8 && r[0] == 0xD0 && r[1] == 0x01);
+        uint32_t seq = (uint32_t)r[2] | ((uint32_t)r[3] << 8) | ((uint32_t)r[4] << 16) |
+                       ((uint32_t)r[5] << 24);
+        uint8_t part = r[6], nparts = r[7];
+        if (!in_event) {
+            CHECK(part == 0 && nparts >= 1 && seq == cur_seq);
+            parts = nparts;
+            next_part = 0;
+            ev_len = 0;
+            in_event = 1;
+        } else {
+            CHECK(seq == cur_seq && nparts == parts);
+        }
+        CHECK(part == next_part);
+        CHECK(got - 8 <= 165);
+        CHECK(ev_len + (got - 8) <= sizeof ev);
+        memcpy(ev + ev_len, r + 8, got - 8);
+        ev_len += got - 8;
+        next_part++;
+        if (next_part == parts) {
+            CHECK(ev_len >= 2 && ev[0] == MK_FORMAT_2);
+            CHECK(ev[1] == MK_EV_CHANNEL);
+            pushed++;
+            cur_seq++;
+            in_event = 0;
+        }
+    }
+    CHECK(!in_event);
+    CHECK(pushed == events);
+}
+
 static void test_block_depot(void) {
     static fake_dev dev;
     memset(dev.cur, 0xff, sizeof dev.cur);
@@ -709,6 +860,7 @@ int main(void) {
     test_member();
     test_two_member_channels();
     test_proto();
+    test_journal_events();
     test_block_depot();
     test_block_depot_blank_callback();
     test_card_depot_ceiling_callbacks();

@@ -30,10 +30,15 @@ mod journal_tests;
 #[cfg(test)]
 mod tests;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use rand_core::{CryptoRng, RngCore};
+
+use self::journal::{Journal, JournalStore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -51,6 +56,8 @@ pub const CMD_MESHKEEP: u8 = 0xD0;
 pub const RESP_CODE_MESHKEEP: u8 = 0x50;
 /// Push code of Meshkeep pushes.
 pub const PUSH_CODE_MESHKEEP: u8 = 0xD0;
+/// Push kind of an `EVENT` push.
+pub const PUSH_EVENT: u8 = 0x01;
 /// Upstream `CMD_APP_START`: ends the client's session.
 pub const CMD_APP_START: u8 = 1;
 /// Upstream `CMD_DEVICE_QUERY`: ends the client's session.
@@ -228,6 +235,70 @@ pub struct HelloInfo {
     pub next_sequence: u32,
 }
 
+/// The journal's identity and sequence window, for `READ_EVENTS` and the
+/// journal fields of `HELLO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalInfo {
+    pub id: u32,
+    pub first: u32,
+    pub next: u32,
+}
+
+struct JournalInner {
+    journal: Journal,
+    store: Box<dyn JournalStore>,
+}
+
+/// A shared handle to the event journal: the server reads pushes from it and
+/// the node appends events to it.
+#[derive(Clone)]
+pub struct JournalHandle {
+    inner: Rc<RefCell<JournalInner>>,
+}
+
+// SAFETY: the core is single-owner: a Node, its Server and the journal
+// handle are driven from one task. Send lets hosts keep a Server in a mutex;
+// two threads must never use one handle at the same time.
+unsafe impl Send for JournalHandle {}
+
+#[allow(clippy::result_unit_err)]
+impl JournalHandle {
+    /// Opens the journal over `store`. See [`Journal::open`].
+    #[inline(never)]
+    pub fn open(
+        store: Box<dyn JournalStore>,
+        size_bytes: u32,
+        rng: &mut impl RngCore,
+    ) -> Result<Self, ()> {
+        let mut store = store;
+        let journal = Journal::open(store.as_mut(), size_bytes, rng)?;
+        Ok(Self {
+            inner: Rc::new(RefCell::new(JournalInner { journal, store })),
+        })
+    }
+
+    pub fn info(&self) -> JournalInfo {
+        let inner = self.inner.borrow();
+        JournalInfo {
+            id: inner.journal.id(),
+            first: inner.journal.first(),
+            next: inner.journal.next(),
+        }
+    }
+
+    pub fn append(&self, event: &[u8]) -> Result<u32, ()> {
+        let mut inner = self.inner.borrow_mut();
+        let JournalInner { journal, store } = &mut *inner;
+        journal.append(store.as_mut(), event)
+    }
+
+    pub fn read(&self, sequence: u32, out: &mut [u8]) -> Result<Option<usize>, ()> {
+        let mut inner = self.inner.borrow_mut();
+        let JournalInner { journal, store } = &mut *inner;
+        journal.read(store.as_mut(), sequence, out)
+    }
+}
+
 /// `STATUS` fields: the matching `mk_status` fields, in wire order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatusInfo {
@@ -338,6 +409,18 @@ struct Session {
     unlocked: bool,
     last_depot_op: Millis,
     transfer: Option<Transfer>,
+    /// Next journal sequence to push, once `READ_EVENTS` has started a stream.
+    stream: Option<u32>,
+}
+
+struct Push {
+    peer: Peer,
+    sequence: u32,
+    parts: u8,
+    next_part: u8,
+    chunk: usize,
+    data: Vec<u8>,
+    reply: Reply,
 }
 
 struct Queued {
@@ -375,6 +458,10 @@ pub struct Server {
     /// The backend's member records are all durable, as last reported by
     /// the host before polling replies.
     member_settled: bool,
+    /// The event journal, once the host attached one.
+    journal: Option<JournalHandle>,
+    /// The event currently being pushed, one part per poll.
+    push: Option<Push>,
 }
 
 /// A session's key: the transport and the host's client ID on it.
@@ -410,6 +497,24 @@ fn is_chunked(op: u8) -> bool {
     matches!(op, OP_CONFIGURE | OP_COMMAND | OP_UNLOCK | OP_SET_PASSWORD)
 }
 
+fn push_frame(sequence: u32, part: u8, parts: u8, chunk: usize, data: &[u8]) -> Vec<u8> {
+    let start = usize::from(part).saturating_mul(chunk);
+    let end = start.saturating_add(chunk).min(data.len());
+    let body = if start < end { &data[start..end] } else { &[] };
+    let mut frame = Vec::with_capacity(8 + body.len());
+    frame.push(PUSH_CODE_MESHKEEP);
+    frame.push(PUSH_EVENT);
+    frame.extend_from_slice(&sequence.to_le_bytes());
+    frame.push(part);
+    frame.push(parts);
+    frame.extend_from_slice(body);
+    frame
+}
+
+fn seq_in_window(seq: u32, first: u32, next: u32) -> bool {
+    seq.wrapping_sub(first) <= next.wrapping_sub(first)
+}
+
 impl Server {
     pub fn new(cfg: Config) -> Self {
         Self {
@@ -430,7 +535,20 @@ impl Server {
             clock_pending: None,
             saw_unix: false,
             member_settled: true,
+            journal: None,
+            push: None,
         }
+    }
+
+    /// Attaches the event journal the host opened: `HELLO` reports it,
+    /// `READ_EVENTS` serves it and [`Self::poll`] pushes its events.
+    pub fn set_journal(&mut self, journal: JournalHandle) {
+        self.journal = Some(journal);
+    }
+
+    /// The journal's identity and sequence window, if attached.
+    pub fn journal_info(&self) -> Option<JournalInfo> {
+        self.journal.as_ref().map(|j| j.info())
     }
 
     /// Tells the server whether every record queued by a member op is
@@ -568,20 +686,125 @@ impl Server {
 
     fn end(&mut self, peer: Peer) {
         self.sessions.retain(|s| s.client != peer);
+        if self.push.as_ref().is_some_and(|p| p.peer == peer) {
+            self.push = None;
+        }
     }
 
-    /// The next frame to send. Replies to one client keep their order; a
-    /// reply waiting for a write holds back only its own client's. A reply
-    /// for a client that has gone may still come: drop the frame but act on
-    /// `wipe`.
+    /// The next frame to send: any ready reply first, then `EVENT` pushes
+    /// for a streaming session, one frame per call. The parts of one event
+    /// are consecutive. A reply to one client keeps its order; a reply
+    /// waiting for a write holds back only its own client's. A reply for a
+    /// client that has gone may still come: drop the frame but act on `wipe`.
     pub fn poll(&mut self) -> Option<Reply> {
-        let i = self.next_reply()?;
-        self.out.remove(i).map(|q| q.reply)
+        if self.push.is_some() {
+            return self.take_push_part();
+        }
+        if let Some(i) = self.next_reply() {
+            return self.out.remove(i).map(|q| q.reply);
+        }
+        if self.start_push() {
+            return self.take_push_part();
+        }
+        None
     }
 
     /// The frame [`Self::poll`] would return, left queued.
-    pub fn peek(&self) -> Option<&Reply> {
-        self.next_reply().map(|i| &self.out[i].reply)
+    pub fn peek(&mut self) -> Option<&Reply> {
+        if self.push.is_none() && self.next_reply().is_none() {
+            self.start_push();
+        }
+        if let Some(p) = self.push.as_ref() {
+            return Some(&p.reply);
+        }
+        let i = self.next_reply()?;
+        Some(&self.out[i].reply)
+    }
+
+    fn take_push_part(&mut self) -> Option<Reply> {
+        let p = self.push.as_mut()?;
+        let peer = p.peer;
+        let reply = Reply {
+            transport: peer.0,
+            client: peer.1,
+            frame: core::mem::take(&mut p.reply.frame),
+            wipe: false,
+        };
+        p.next_part += 1;
+        let done = p.next_part >= p.parts;
+        if done {
+            self.push = None;
+        } else if let Some(p) = self.push.as_mut() {
+            p.reply.frame = push_frame(p.sequence, p.next_part, p.parts, p.chunk, &p.data);
+        }
+        Some(reply)
+    }
+
+    /// Starts pushing the next journaled event for a streaming session, if
+    /// any has one. Reads the event from the journal by sequence into one
+    /// event buffer; the journal itself is not copied.
+    fn start_push(&mut self) -> bool {
+        let Some(journal) = self.journal.clone() else {
+            return false;
+        };
+        let info = journal.info();
+        let held = info.next.wrapping_sub(info.first);
+        let mut pick = None;
+        for i in 0..self.sessions.len() {
+            let s = &mut self.sessions[i];
+            let Some(mut seq) = s.stream else {
+                continue;
+            };
+            // A stream that fell behind the ring skips the dropped events.
+            if seq.wrapping_sub(info.first) > held {
+                seq = info.first;
+                s.stream = Some(seq);
+            }
+            if seq == info.next {
+                continue;
+            }
+            pick = Some((i, seq, s.f, s.client));
+            break;
+        }
+        let Some((idx, seq, f, peer)) = pick else {
+            return false;
+        };
+        let mut data = alloc::vec![0u8; MAX_TRANSFER as usize];
+        match journal.read(seq, &mut data) {
+            Ok(Some(len)) => {
+                data.truncate(len);
+                if let Some(s) = self.sessions.get_mut(idx) {
+                    s.stream = Some(seq.wrapping_add(1));
+                }
+                let chunk = f.saturating_sub(8).max(1);
+                let parts = if data.is_empty() {
+                    1
+                } else {
+                    data.len().div_ceil(chunk).min(255) as u8
+                };
+                let frame = push_frame(seq, 0, parts, chunk, &data);
+                self.push = Some(Push {
+                    peer,
+                    sequence: seq,
+                    parts,
+                    next_part: 0,
+                    chunk,
+                    data,
+                    reply: Reply {
+                        transport: peer.0,
+                        client: peer.1,
+                        frame,
+                        wipe: false,
+                    },
+                });
+                true
+            }
+            Ok(None) | Err(()) => {
+                // Leave the stream cursor where it is and retry on a later
+                // poll, so a transient read failure does not stop the stream.
+                false
+            }
+        }
     }
 
     fn next_reply(&self) -> Option<usize> {
@@ -804,6 +1027,7 @@ impl Server {
                 self.configure(now, client, tag, transport, frame, f, continuing, backend)
             }
             OP_COMMAND => self.command(now, client, tag, frame, f, backend),
+            OP_READ_EVENTS => self.read_events(client, tag, frame),
             OP_DEPOT_CHANNEL | OP_DEPOT_ANNOUNCEMENTS => {
                 self.touch(client, now);
                 if !self.unlocked(client, transport) {
@@ -830,7 +1054,6 @@ impl Server {
                     None
                 }
             }
-            // READ_EVENTS comes with #75; anything else is unknown.
             _ => Some(UNKNOWN_OP),
         };
         if let Some(st) = status {
@@ -864,6 +1087,7 @@ impl Server {
                 unlocked: false,
                 last_depot_op: 0,
                 transfer: None,
+                stream: None,
             }),
         }
         let h = backend.hello();
@@ -894,10 +1118,42 @@ impl Server {
             0
         };
         b.push(clock);
-        b.extend_from_slice(&h.journal_id.to_le_bytes());
-        b.extend_from_slice(&h.first_sequence.to_le_bytes());
-        b.extend_from_slice(&h.next_sequence.to_le_bytes());
+        let (journal_id, first, next) = match &self.journal {
+            Some(j) => {
+                let i = j.info();
+                (i.id, i.first, i.next)
+            }
+            None => (h.journal_id, h.first_sequence, h.next_sequence),
+        };
+        b.extend_from_slice(&journal_id.to_le_bytes());
+        b.extend_from_slice(&first.to_le_bytes());
+        b.extend_from_slice(&next.to_le_bytes());
         self.reply(client, OP_HELLO, tag, OK, &b, None);
+    }
+
+    fn read_events(&mut self, client: Peer, tag: u8, frame: &[u8]) -> Option<u8> {
+        let Some(info) = self.journal_info() else {
+            return Some(UNKNOWN_OP);
+        };
+        if frame.len() != 11 {
+            return Some(BAD_FRAME);
+        }
+        let id = u32::from_le_bytes([frame[3], frame[4], frame[5], frame[6]]);
+        let cursor = u32::from_le_bytes([frame[7], frame[8], frame[9], frame[10]]);
+        let ok = id == info.id && seq_in_window(cursor, info.first, info.next);
+        let status = if ok { OK } else { GAP };
+        let from = if ok { cursor } else { info.first };
+        if self.push.as_ref().is_some_and(|p| p.peer == client) {
+            self.push = None;
+        }
+        if let Some(s) = self.session(client) {
+            s.stream = Some(from);
+        }
+        let mut b = Vec::with_capacity(8);
+        b.extend_from_slice(&info.first.to_le_bytes());
+        b.extend_from_slice(&info.next.to_le_bytes());
+        self.reply(client, OP_READ_EVENTS, tag, status, &b, None);
+        None
     }
 
     /// A depot op from `client`: ends an unlock idle for 10 minutes, then
@@ -1347,7 +1603,9 @@ impl Server {
         for s in &mut self.sessions {
             s.unlocked = false;
             s.transfer = None;
+            s.stream = None;
         }
+        self.push = None;
         self.wiping = true;
         self.out.push_back(Queued {
             reply: Reply {

@@ -1,10 +1,13 @@
 //! Server tests on a fake clock, a fixed-seed RNG and a fake node.
 
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use rand_core::{CryptoRng, RngCore};
 
+use super::journal::{JournalStore, MIN_SIZE as MIN_SIZE_CONST};
 use super::*;
 use crate::depot::record::DepotChannelRecord;
 use crate::keys::{ChannelSecret, DepotChannelKeys, MemberKeys};
@@ -1538,4 +1541,480 @@ fn no_member_role_answers_member_ops_unknown_locked_or_unlocked() {
         }
         assert!(h.b.member_calls.is_empty() && h.b.commands.is_empty());
     }
+}
+
+// ---- event journal and READ_EVENTS / EVENT push (S10) ----
+
+#[derive(Default)]
+struct VecJournal {
+    files: [Vec<u8>; 2],
+    fail_read: Option<Rc<Cell<bool>>>,
+}
+
+impl JournalStore for VecJournal {
+    fn len(&mut self, file: u8) -> Result<u32, ()> {
+        if self.fail_read.as_ref().is_some_and(|f| f.get()) {
+            return Err(());
+        }
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        Ok(self.files[f].len() as u32)
+    }
+
+    fn read(&mut self, file: u8, off: u32, buf: &mut [u8]) -> Result<(), ()> {
+        if self.fail_read.as_ref().is_some_and(|f| f.get()) {
+            return Err(());
+        }
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        let start = off as usize;
+        let end = start.checked_add(buf.len()).ok_or(())?;
+        let data = self.files[f].get(start..end).ok_or(())?;
+        buf.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn append(&mut self, file: u8, bytes: &[u8]) -> Result<(), ()> {
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        self.files[f].extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn reset(&mut self, file: u8) -> Result<(), ()> {
+        let f = usize::from(file);
+        if f > 1 {
+            return Err(());
+        }
+        self.files[f].clear();
+        Ok(())
+    }
+}
+
+fn journal(size: u32, seed: u64) -> JournalHandle {
+    let mut rng = Xorshift(seed);
+    JournalHandle::open(Box::new(VecJournal::default()), size, &mut rng).unwrap()
+}
+
+fn flaky_journal(size: u32, seed: u64) -> (JournalHandle, Rc<Cell<bool>>) {
+    let flag = Rc::new(Cell::new(false));
+    let mut rng = Xorshift(seed);
+    let handle = JournalHandle::open(
+        Box::new(VecJournal {
+            files: [Vec::new(), Vec::new()],
+            fail_read: Some(flag.clone()),
+        }),
+        size,
+        &mut rng,
+    )
+    .unwrap();
+    (handle, flag)
+}
+
+fn read_events_body(id: u32, cursor: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8);
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&cursor.to_le_bytes());
+    b
+}
+
+fn read_events_frame(tag: u8, id: u32, cursor: u32) -> Vec<u8> {
+    cmd(OP_READ_EVENTS, tag, &read_events_body(id, cursor))
+}
+
+fn send_rx(h: &mut H, t: Millis, client: u8, tr: Transport, frame: &[u8]) -> Vec<u8> {
+    assert_eq!(h.rx(t, client, tr, frame), Rx::Meshkeep);
+    h.persist(t, true);
+    let r = h.s.poll().expect("a reply");
+    assert_eq!((r.transport, r.client), (tr, client));
+    r.frame
+}
+
+fn push_parts(frame: &[u8]) -> (u32, u8, u8, Vec<u8>) {
+    assert_eq!((frame[0], frame[1]), (PUSH_CODE_MESHKEEP, PUSH_EVENT));
+    let seq = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
+    (seq, frame[6], frame[7], frame[8..].to_vec())
+}
+
+/// Collects the frames of the next pushed event, checking the parts are
+/// consecutive and within the session's frame budget.
+fn next_pushed_event(h: &mut H, f: usize) -> (u32, Vec<u8>) {
+    let first = h.s.poll().expect("a push part");
+    let (seq, part, parts, mut data) = push_parts(&first.frame);
+    assert_eq!(part, 0);
+    assert!(parts >= 1);
+    assert!(first.frame.len() <= f);
+    assert!(data.len() <= f - 8);
+    for want_part in 1..parts {
+        let r = h.s.poll().expect("the next part");
+        assert_eq!((r.transport, r.client), (first.transport, first.client));
+        let (s2, p2, n2, d2) = push_parts(&r.frame);
+        assert_eq!((s2, p2, n2), (seq, want_part, parts));
+        assert!(r.frame.len() <= f);
+        assert!(d2.len() <= f - 8);
+        data.extend_from_slice(&d2);
+    }
+    (seq, data)
+}
+
+#[test]
+fn read_events_gap_and_ok_rules_and_streaming() {
+    let events = alloc::vec![b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec(),];
+    let j = journal(64 * 1024, 0x5eed_0317_0000_0001);
+    for e in &events {
+        j.append(e).unwrap();
+    }
+    let info = j.info();
+    assert_eq!((info.first, info.next), (0, 3));
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    h.hello(0, 1, Transport::Serial, 173);
+    // The journal fields of HELLO come from the attached journal.
+    let hello_reply = h.ask(0, 2, Transport::Ble, &hello(2, 173));
+    assert_eq!(&hello_reply[32..36], &info.id.to_le_bytes());
+    assert_eq!(&hello_reply[36..40], &info.first.to_le_bytes());
+    assert_eq!(&hello_reply[40..44], &info.next.to_le_bytes());
+
+    // ID 0 with cursor 0 is GAP and replays from first.
+    let r = send_rx(&mut h, 0, 1, Transport::Serial, &read_events_frame(1, 0, 0));
+    assert_eq!(r[3], GAP);
+    assert_eq!(&r[4..8], &0u32.to_le_bytes());
+    assert_eq!(&r[8..12], &3u32.to_le_bytes());
+    // Client 2 never sent READ_EVENTS, so it gets no push.
+    for (i, e) in events.iter().enumerate() {
+        let (seq, data) = next_pushed_event(&mut h, 173);
+        assert_eq!(seq, i as u32);
+        assert_eq!(&data, e);
+        // One frame per call and only to client 1 on serial.
+    }
+    assert!(h.s.poll().is_none());
+
+    // Right ID and cursor is OK and replays from the cursor.
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(2, info.id, 1),
+    );
+    assert_eq!(r[3], OK);
+    assert_eq!(&r[4..8], &0u32.to_le_bytes());
+    assert_eq!(&r[8..12], &3u32.to_le_bytes());
+    let (seq, data) = next_pushed_event(&mut h, 173);
+    assert_eq!((seq, &data), (1, &events[1]));
+    let (seq, data) = next_pushed_event(&mut h, 173);
+    assert_eq!((seq, &data), (2, &events[2]));
+    assert!(h.s.poll().is_none());
+
+    // The same second READ_EVENTS reaches client 2 on BLE now.
+    let r = send_rx(
+        &mut h,
+        0,
+        2,
+        Transport::Ble,
+        &read_events_frame(3, info.id, 2),
+    );
+    assert_eq!(r[3], OK);
+    let r = h.s.poll().expect("client 2's push");
+    assert_eq!((r.transport, r.client), (Transport::Ble, 2));
+    assert_eq!(push_parts(&r.frame).0, 2);
+    assert!(h.s.poll().is_none());
+
+    // A cursor above next with the right ID is GAP.
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(4, info.id, 4),
+    );
+    assert_eq!(r[3], GAP);
+    assert_eq!(&r[4..8], &0u32.to_le_bytes());
+    // A wrong journal ID with cursor in range is GAP.
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(5, info.id ^ 1, 1),
+    );
+    assert_eq!(r[3], GAP);
+}
+
+#[test]
+fn read_events_cursor_below_first_is_gap_and_replays_from_first() {
+    // Minimum journal: two ~1050-byte files. One hundred-byte events fill
+    // each file, and two rotations drop the older file's records.
+    let j = journal(MIN_SIZE_CONST, 0x5eed_0317_0000_0002);
+    let events: Vec<Vec<u8>> = (0..19u8)
+        .map(|i| alloc::vec![i.wrapping_mul(7).wrapping_add(3); 100])
+        .collect();
+    for e in &events {
+        j.append(e).unwrap();
+    }
+    let info = j.info();
+    assert!(info.first > 0, "expected rotations, first {}", info.first);
+    assert_eq!(info.next, 19);
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    h.hello(0, 1, Transport::Serial, 173);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, info.id, info.first - 1),
+    );
+    assert_eq!(r[3], GAP);
+    assert_eq!(&r[4..8], &info.first.to_le_bytes());
+    assert_eq!(&r[8..12], &info.next.to_le_bytes());
+    for seq in info.first..info.next {
+        let (got, data) = next_pushed_event(&mut h, 173);
+        assert_eq!(got, seq);
+        assert_eq!(&data, &events[seq as usize]);
+    }
+    assert!(h.s.poll().is_none());
+}
+
+#[test]
+fn event_push_halves_a_1024_byte_event_at_f_173_and_f_64() {
+    let event: Vec<u8> = (0..1024).map(|i| (i * 37 + 11) as u8).collect();
+    let j = journal(64 * 1024, 0x5eed_0317_0000_0003);
+    j.append(&event).unwrap();
+    let info = j.info();
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    h.hello(0, 1, Transport::Serial, 173);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, info.id, 0),
+    );
+    assert_eq!(r[3], OK);
+    let mut frames = 0;
+    let mut next_part = 0;
+    let mut parts = 0;
+    let mut got = Vec::new();
+    while let Some(r) = h.s.poll() {
+        assert_eq!((r.transport, r.client), (Transport::Serial, 1));
+        let (seq, part, n, data) = push_parts(&r.frame);
+        assert_eq!(seq, 0);
+        assert_eq!(part, next_part);
+        next_part += 1;
+        if part == 0 {
+            parts = n;
+        } else {
+            assert_eq!(n, parts);
+        }
+        assert!(r.frame.len() <= 173);
+        assert!(data.len() <= 165);
+        got.extend_from_slice(&data);
+        frames += 1;
+        if frames == 7 {
+            break;
+        }
+    }
+    assert_eq!(parts, 7);
+    assert_eq!(got, event);
+    assert!(h.s.poll().is_none());
+
+    // The same event at F 64 takes 19 parts.
+    h.hello(0, 2, Transport::Ble, 64);
+    let r = send_rx(
+        &mut h,
+        0,
+        2,
+        Transport::Ble,
+        &read_events_frame(2, info.id, 0),
+    );
+    assert_eq!(r[3], OK);
+    let mut frames = 0;
+    let mut next_part = 0;
+    let mut parts = 0;
+    let mut got = Vec::new();
+    while let Some(r) = h.s.poll() {
+        assert_eq!((r.transport, r.client), (Transport::Ble, 2));
+        let (seq, part, n, data) = push_parts(&r.frame);
+        assert_eq!(seq, 0);
+        assert_eq!(part, next_part);
+        next_part += 1;
+        if part == 0 {
+            parts = n;
+        } else {
+            assert_eq!(n, parts);
+        }
+        assert!(r.frame.len() <= 64);
+        assert!(data.len() <= 56);
+        got.extend_from_slice(&data);
+        frames += 1;
+        if frames == 19 {
+            break;
+        }
+    }
+    assert_eq!(parts, 19);
+    assert_eq!(got, event);
+    assert!(h.s.poll().is_none());
+}
+
+#[test]
+fn event_pushes_go_only_to_streaming_sessions_and_stop_at_end() {
+    let j = journal(64 * 1024, 0x5eed_0317_0000_0004);
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    let info = j.info();
+    h.hello(0, 1, Transport::Serial, 173);
+    // Client 2 is on another transport and never sent READ_EVENTS.
+    h.hello(0, 2, Transport::Ble, 173);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, info.id, 0),
+    );
+    assert_eq!(r[3], OK);
+    j.append(b"live").unwrap();
+    let r = h.s.poll().expect("one push");
+    assert_eq!((r.transport, r.client), (Transport::Serial, 1));
+    assert_eq!(push_parts(&r.frame).3, b"live");
+    assert!(h.s.poll().is_none(), "client 2 gets no push");
+
+    // A second READ_EVENTS restarts the stream from its cursor.
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(2, info.id, 0),
+    );
+    assert_eq!(r[3], OK);
+    let r = h.s.poll().expect("replayed");
+    assert_eq!(push_parts(&r.frame).0, 0);
+
+    // Ending the session stops the stream and drops its queued push.
+    h.s.session_end(Transport::Serial, 1);
+    assert!(h.s.poll().is_none());
+    j.append(b"after").unwrap();
+    assert!(h.s.poll().is_none());
+    // Client 2 still gets nothing until it asks.
+    assert!(h.s.poll().is_none());
+    let r = h.s.poll();
+    assert!(r.is_none());
+    // A frame after the end has no session.
+    let r = h.ask(0, 1, Transport::Serial, &read_events_frame(3, info.id, 0));
+    assert_eq!(r[3], NO_SESSION);
+}
+
+#[test]
+fn read_events_unknown_without_journal_and_bad_requests() {
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.hello(0, 1, Transport::Serial, 173);
+    let r = h.ask(0, 1, Transport::Serial, &read_events_frame(1, 1, 0));
+    assert_eq!(r[3], UNKNOWN_OP);
+    // Outside a session it is NO_SESSION.
+    let r = h.ask(0, 2, Transport::Serial, &read_events_frame(2, 1, 0));
+    assert_eq!(r[3], NO_SESSION);
+    // With a journal, a body that is not 8 bytes is BAD_FRAME.
+    let j = journal(64 * 1024, 0x5eed_0317_0000_0005);
+    h.s.set_journal(j);
+    let r = h.ask(0, 1, Transport::Serial, &cmd(OP_READ_EVENTS, 3, &[0; 7]));
+    assert_eq!(r[3], BAD_FRAME);
+}
+
+#[test]
+fn session_ending_between_parts_sends_no_further_part() {
+    for mode in 0..3u64 {
+        let j = journal(64 * 1024, 0x5eed_0317_0000_0006 + mode);
+        let event = alloc::vec![7u8; 100];
+        j.append(&event).unwrap();
+        let info = j.info();
+        let mut h = H::new(Config {
+            depot: false,
+            espnow: false,
+            member: true,
+        });
+        h.s.set_journal(j);
+        h.hello(0, 1, Transport::Serial, 64);
+        let r = send_rx(
+            &mut h,
+            0,
+            1,
+            Transport::Serial,
+            &read_events_frame(1, info.id, 0),
+        );
+        assert_eq!(r[3], OK);
+        let first = h.s.poll().expect("part 0");
+        let (seq, part, parts, data) = push_parts(&first.frame);
+        assert_eq!((seq, part, parts), (0, 0, 2));
+        assert!(!data.is_empty());
+        match mode {
+            0 => h.s.session_end(Transport::Serial, 1),
+            1 => {
+                assert_eq!(h.rx(0, 1, Transport::Serial, &[CMD_APP_START]), Rx::Stock);
+            }
+            _ => {
+                assert_eq!(
+                    h.rx(0, 1, Transport::Serial, &[CMD_DEVICE_QUERY]),
+                    Rx::Stock
+                );
+            }
+        }
+        assert!(h.s.poll().is_none(), "no further part after session end");
+    }
+}
+
+#[test]
+fn read_events_read_failure_keeps_the_stream_for_a_later_poll() {
+    let (j, fail) = flaky_journal(64 * 1024, 0x5eed_0317_0000_0007);
+    j.append(b"one").unwrap();
+    let info = j.info();
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j);
+    h.hello(0, 1, Transport::Serial, 173);
+    fail.set(true);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, info.id, 0),
+    );
+    assert_eq!(r[3], OK);
+    assert!(h.s.poll().is_none(), "the read error returns no push");
+    fail.set(false);
+    let (seq, data) = next_pushed_event(&mut h, 173);
+    assert_eq!((seq, data.as_slice()), (0, b"one".as_slice()));
+    assert!(h.s.poll().is_none());
 }
