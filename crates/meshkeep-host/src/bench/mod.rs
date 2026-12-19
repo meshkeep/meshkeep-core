@@ -71,8 +71,6 @@ pub const QUIET_MS: u64 = 500;
 // Stock companion command codes the bench uses beyond meshkeep-companion's set.
 pub const CMD_SEND_TXT_MSG: u8 = 2;
 pub const CMD_GET_CONTACTS: u8 = 4;
-pub const CMD_GET_DEVICE_TIME: u8 = 5;
-pub const CMD_SET_DEVICE_TIME: u8 = 6;
 pub const CMD_SET_ADVERT_NAME: u8 = 8;
 pub const CMD_ADD_UPDATE_CONTACT: u8 = 9;
 pub const CMD_REBOOT: u8 = 19;
@@ -411,25 +409,33 @@ pub type SharedLog = Arc<Mutex<Log>>;
 /// Whether a command code may reach a radio. Before the guard passes, only the reads the harness
 /// uses; after it, raw sends, and channel loads on nodes whose role may load one. Settings
 /// changes and every other command never pass: they would move a radio off what the guard read.
-pub fn command_allowed(code: u8, armed: bool, may_set_channel: bool) -> bool {
+/// What a node's role may do once the guard is armed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub may_set_channel: bool,
+    /// SET_ADVERT_NAME, ADD_UPDATE_CONTACT and SEND_TXT_MSG.
+    pub may_admin: bool,
+    /// CMD_REBOOT.
+    pub may_reboot: bool,
+    /// CMD_MESHKEEP.
+    pub may_meshkeep: bool,
+}
+
+pub fn command_allowed(code: u8, armed: bool, scope: Scope) -> bool {
     match code {
         cmd::APP_START
         | cmd::DEVICE_QUERY
         | cmd::SYNC_NEXT_MESSAGE
         | cmd::GET_CHANNEL
-        | CMD_GET_CONTACTS
-        | CMD_GET_DEVICE_TIME => true,
+        | CMD_GET_CONTACTS => true,
         cmd::SEND_RAW_PACKET
         | cmd::SEND_SELF_ADVERT
         | cmd::SEND_CHANNEL_TXT_MSG
-        | CMD_SEND_TXT_MSG
-        | cmd::SEND_TRACE_PATH
-        | CMD_ADD_UPDATE_CONTACT
-        | CMD_SET_ADVERT_NAME
-        | CMD_REBOOT
-        | CMD_SET_DEVICE_TIME
-        | meshkeep_core::proto::CMD_MESHKEEP => armed,
-        cmd::SET_CHANNEL => armed && may_set_channel,
+        | cmd::SEND_TRACE_PATH => armed,
+        CMD_SEND_TXT_MSG | CMD_ADD_UPDATE_CONTACT | CMD_SET_ADVERT_NAME => armed && scope.may_admin,
+        CMD_REBOOT => armed && scope.may_reboot,
+        meshkeep_core::proto::CMD_MESHKEEP => armed && scope.may_meshkeep,
+        cmd::SET_CHANNEL => armed && scope.may_set_channel,
         _ => false,
     }
 }
@@ -443,8 +449,8 @@ pub struct Recorder<T, C> {
     node: usize,
     log: SharedLog,
     armed: Arc<AtomicBool>,
-    /// This node's role may load a channel.
-    may_set_channel: bool,
+    /// What this node's role may do once armed.
+    scope: Scope,
     clock: C,
     /// Length of a raw packet sent and not yet answered.
     pending_tx: Option<usize>,
@@ -456,7 +462,7 @@ impl<T: Transport, C: HostClock> Recorder<T, C> {
         node: usize,
         log: SharedLog,
         armed: Arc<AtomicBool>,
-        may_set_channel: bool,
+        scope: Scope,
         clock: C,
     ) -> Self {
         Recorder {
@@ -464,7 +470,7 @@ impl<T: Transport, C: HostClock> Recorder<T, C> {
             node,
             log,
             armed,
-            may_set_channel,
+            scope,
             clock,
             pending_tx: None,
         }
@@ -484,11 +490,7 @@ impl<T: Transport, C: HostClock> Recorder<T, C> {
 impl<T: Transport, C: HostClock> Transport for Recorder<T, C> {
     async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         let code = frame.first().copied().unwrap_or(0);
-        if !command_allowed(
-            code,
-            self.armed.load(Ordering::SeqCst),
-            self.may_set_channel,
-        ) {
+        if !command_allowed(code, self.armed.load(Ordering::SeqCst), self.scope) {
             self.record(Dir::Blocked, frame);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -616,6 +618,9 @@ pub struct Node<K: Connector, C: HostClock> {
     pub is_cli: bool,
     /// Try companion first, then CLI.
     pub probe: bool,
+    may_admin: bool,
+    may_reboot: bool,
+    may_meshkeep: bool,
     /// `None` while disconnected.
     pub cli: Option<K::Cli>,
     /// Last report read from the CLI.
@@ -646,7 +651,15 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         connector: K,
         clock: C,
     ) -> Self {
-        Self::with_cli_probe(bench, channel_roles, cli_roles, &[], connector, clock)
+        Self::with_cli_probe(
+            bench,
+            channel_roles,
+            cli_roles,
+            &[],
+            RolePerms::default(),
+            connector,
+            clock,
+        )
     }
 
     /// As [`Nodes::with_cli`], with `probe_roles`: roles tried as a companion
@@ -656,6 +669,7 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         channel_roles: &[&str],
         cli_roles: &[&str],
         probe_roles: &[&str],
+        roles: RolePerms,
         connector: K,
         clock: C,
     ) -> Self {
@@ -667,6 +681,9 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
                 .iter()
                 .map(|spec| Node {
                     may_set_channel: channel_roles.contains(&spec.role.as_str()),
+                    may_admin: roles.admin.contains(&spec.role.as_str()),
+                    may_reboot: roles.reboot.contains(&spec.role.as_str()),
+                    may_meshkeep: roles.meshkeep.contains(&spec.role.as_str()),
                     spec: spec.clone(),
                     comp: None,
                     report: None,
@@ -855,12 +872,18 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
             .open(&self.nodes[i].spec)
             .await
             .map_err(|e| BenchError::Radio(self.name(i), CompError::Io(e)))?;
+        let scope = Scope {
+            may_set_channel: self.nodes[i].may_set_channel,
+            may_admin: self.nodes[i].may_admin,
+            may_reboot: self.nodes[i].may_reboot,
+            may_meshkeep: self.nodes[i].may_meshkeep,
+        };
         let rec = Recorder::new(
             t,
             i,
             self.log.clone(),
             self.armed.clone(),
-            self.nodes[i].may_set_channel,
+            scope,
             self.clock.clone(),
         );
         let mut comp = Companion::with_clock(rec, self.clock.clone(), Some(CMD_TIMEOUT_MS));
@@ -927,20 +950,51 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         self.armed.store(true, Ordering::SeqCst);
     }
 
+    /// Checks one read of a radio's settings against the bench settings; a
+    /// mismatch disarms the guard for the rest of the run.
+    fn check_me(&mut self, i: usize, me: &SelfInfo) -> Result<(), BenchError> {
+        let name = self.name(i);
+        let off = BENCH.mismatches(me);
+        if !off.is_empty() {
+            self.armed.store(false, Ordering::SeqCst);
+            self.note(format!("{name}: {}", Refusal::Settings(off.clone())));
+            return Err(BenchError::Config(format!(
+                "{name}: {}",
+                Refusal::Settings(off)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Re-reads node `i`'s settings through its stock companion link.
+    pub async fn check_settings_now(&mut self, i: usize) -> Result<(), BenchError> {
+        let err = self.radio_err(i);
+        let me = self.comp(i)?.app_start(APP_NAME).await.map_err(&err)?;
+        self.check_me(i, &me)
+    }
+
+    /// Re-reads the settings of a radio reached through its companion session
+    /// (the S12 client) before a transmitting frame is written.
+    pub async fn recheck_radio<T: Transport>(
+        &mut self,
+        i: usize,
+        radio: &mut crate::radio_cmd::Radio<T, C>,
+    ) -> Result<(), BenchError> {
+        let name = self.name(i);
+        let me = radio
+            .self_info_now()
+            .await
+            .map_err(|e| BenchError::Config(format!("{name}: {}", e.text())))?;
+        self.check_me(i, &me)
+    }
+
     /// Sends a raw packet from node `i`, after re-reading its settings. Refuses (without
     /// sending) if the radio has moved off the bench settings since the guard.
     pub async fn send_raw(&mut self, i: usize, raw: &[u8]) -> Result<(), BenchError> {
         let name = self.name(i);
         let err = self.radio_err(i);
         let me = self.comp(i)?.app_start(APP_NAME).await.map_err(&err)?;
-        let off = BENCH.mismatches(&me);
-        if !off.is_empty() {
-            self.armed.store(false, Ordering::SeqCst);
-            return Err(BenchError::Config(format!(
-                "{name}: {}",
-                Refusal::Settings(off)
-            )));
-        }
+        self.check_me(i, &me)?;
         self.note(format!(
             "{name}: send {} bytes, airtime {}: {}",
             raw.len(),
@@ -1014,6 +1068,14 @@ pub struct Planned {
     pub raw: Vec<u8>,
 }
 
+/// Roles a scenario lets use the extra armed commands.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RolePerms {
+    pub admin: &'static [&'static str],
+    pub reboot: &'static [&'static str],
+    pub meshkeep: &'static [&'static str],
+}
+
 /// A bench test.
 #[allow(async_fn_in_trait)]
 pub trait Scenario {
@@ -1032,6 +1094,18 @@ pub trait Scenario {
     /// Roles whose nodes may be either a companion or a CLI repeater build: the
     /// harness tries the companion handshake first and falls back to the CLI.
     fn probe_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Roles allowed SET_ADVERT_NAME, ADD_UPDATE_CONTACT and SEND_TXT_MSG when armed.
+    fn admin_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Roles allowed CMD_REBOOT when armed.
+    fn reboot_roles(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Roles allowed CMD_MESHKEEP when armed.
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
         &[]
     }
     /// Every packet the test sends, in order.
@@ -1119,6 +1193,11 @@ pub async fn run<S: Scenario, K: Connector, C: HostClock>(
         scenario.channel_roles(),
         scenario.cli_roles(),
         scenario.probe_roles(),
+        RolePerms {
+            admin: scenario.admin_roles(),
+            reboot: scenario.reboot_roles(),
+            meshkeep: scenario.meshkeep_roles(),
+        },
         connector,
         clock.clone(),
     );

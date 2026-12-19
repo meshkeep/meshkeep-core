@@ -5,7 +5,8 @@
 //! then second the radio is reset before the Send is acknowledged and the
 //! Send is repeated with the same reference. Each run passes when exactly
 //! one message with its text is announced, and the journal shows Sent then
-//! Stored (n >= 1) for it.
+//! Stored (n >= 1) for it. The observer check is reported as not run when no
+//! observer companion is on the bench.
 
 use meshkeep_core::api::{Command, Event as ApiEvent, FORMAT_2};
 use meshkeep_core::link::{self, LinkKind};
@@ -42,10 +43,12 @@ impl C2 {
         let mk = nodes.role(MKCOMPANION)?;
         let dep = nodes.role(DEPOT)?;
         let rep = nodes.role(REPEATER)?;
-        let aux_observer = nodes.nodes.iter().position(|n| {
-            n.spec.role == "observer" || (n.spec.role == "companion" && n.spec.role != MKCOMPANION)
-        });
+        let aux_observer = nodes
+            .nodes
+            .iter()
+            .position(|n| n.spec.role == "observer" || n.spec.role == "companion");
         nodes.note(format!("bench c2 run {}", self.run));
+        nodes.check_settings_now(mk).await?;
         let dep_is_cli = nodes.nodes[dep].is_cli;
         let depot_id = match self.invite.depots.first().copied() {
             Some(d) => d,
@@ -82,8 +85,7 @@ impl C2 {
             // Prepare a Meshkeep session. The second run's channel was persisted
             // by the first, so only the first run sends the invite.
             let (journal, cursor) = {
-                let t = nodes.comp(mk)?.transport_mut();
-                let mut s = LinkSession::new(t, clock.clone());
+                let mut s = LinkSession::new(nodes, mk, clock.clone())?;
                 let h = match s.hello().await {
                     Ok(h) => h,
                     Err(e) => return Ok(Verdict::Inconclusive(format!("HELLO: {e}"))),
@@ -103,8 +105,7 @@ impl C2 {
                 // Send, then wait until the flood has gone out (Sent in the journal),
                 // then reset the radio after the flood.
                 let sent_before_reset = {
-                    let t = nodes.comp(mk)?.transport_mut();
-                    let mut s = LinkSession::new(t, clock.clone());
+                    let mut s = LinkSession::new(nodes, mk, clock.clone())?;
                     let cmd = Command::Send {
                         channel: Some(channel),
                         reference,
@@ -151,11 +152,13 @@ impl C2 {
                             clock.sleep_ms(200).await;
                         }
                     }
-                    if let Err(e) = s.send_frame(&REBOOT_FRAME).await {
-                        nodes.note(format!("mkcompanion: reboot frame: {e}"));
-                    }
-                    sent
+                    let reboot_err = s.send_frame(&REBOOT_FRAME).await.err();
+                    (sent, reboot_err)
                 };
+                let (sent_before_reset, reboot_err) = sent_before_reset;
+                if let Some(e) = reboot_err {
+                    nodes.note(format!("mkcompanion: reboot frame: {e}"));
+                }
                 nodes.disconnect(mk);
                 nodes.note(format!(
                     "mkcompanion: sent {text:?} ref {}, flood {}, reset after the flood, port closed",
@@ -166,8 +169,7 @@ impl C2 {
                 // Reset before the Send is acknowledged: write the first frame, then
                 // reboot immediately, reconnect and repeat the same reference.
                 {
-                    let t = nodes.comp(mk)?.transport_mut();
-                    let mut s = LinkSession::new(t, clock.clone());
+                    let mut s = LinkSession::new(nodes, mk, clock.clone())?;
                     let cmd = Command::Send {
                         channel: Some(channel),
                         reference,
@@ -179,9 +181,7 @@ impl C2 {
                     if let Err(e) = s.command_start_only(&bytes).await {
                         return Ok(Verdict::Inconclusive(format!("Send: {e}")));
                     }
-                    if let Err(e) = s.send_frame(&REBOOT_FRAME).await {
-                        nodes.note(format!("mkcompanion: reboot frame: {e}"));
-                    }
+                    let _ = s.send_frame(&REBOOT_FRAME).await;
                 }
                 nodes.disconnect(mk);
                 nodes.note(format!(
@@ -191,8 +191,7 @@ impl C2 {
                 wait_and_pump(nodes, observer, host.as_mut(), clock, 5_000, &mut run_heard).await?;
                 nodes.connect(mk).await?;
                 {
-                    let t = nodes.comp(mk)?.transport_mut();
-                    let mut s = LinkSession::new(t, clock.clone());
+                    let mut s = LinkSession::new(nodes, mk, clock.clone())?;
                     if let Err(e) = s.hello().await {
                         return Ok(Verdict::Inconclusive(format!("HELLO after reset: {e}")));
                     }
@@ -231,8 +230,7 @@ impl C2 {
 
             nodes.connect(mk).await?;
             let (hello2, status, events) = {
-                let t = nodes.comp(mk)?.transport_mut();
-                let mut s = LinkSession::new(t, clock.clone());
+                let mut s = LinkSession::new(nodes, mk, clock.clone())?;
                 let h = match s.hello().await {
                     Ok(h) => h,
                     Err(e) => return Ok(Verdict::Inconclusive(format!("HELLO reopen: {e}"))),
@@ -329,10 +327,8 @@ impl C2 {
                 };
                 result(nodes, &format!("{part_prefix}: announced on air once"), r);
             } else {
-                // Without an observer, the journal's single Stored state is the
-                // record of the depot's announcement naming it.
                 nodes.note(format!(
-                    "{part_prefix}: no observer companion on this bench; the journal Stored state stands for the announcement"
+                    "{part_prefix}: announced on air once: not run, no observer companion on this bench"
                 ));
             }
 
@@ -447,6 +443,14 @@ impl Scenario for C2 {
 
     fn probe_roles(&self) -> &'static [&'static str] {
         &[DEPOT]
+    }
+
+    fn reboot_roles(&self) -> &'static [&'static str] {
+        &[MKCOMPANION]
+    }
+
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
+        &[MKCOMPANION]
     }
 
     fn plan(&self) -> Vec<Planned> {

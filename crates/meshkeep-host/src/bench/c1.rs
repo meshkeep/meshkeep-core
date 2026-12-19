@@ -3,14 +3,15 @@
 //! Roles: `mkcompanion` (our companion), `depot` (either a CLI firmware
 //! depot, or a stock companion on which this scenario runs the host depot),
 //! and `repeater` (stock repeater). An optional `observer` or `companion`
-//! stock companion is read for rx-log evidence; without one, the journal's
-//! Stored state and the repeater's counters are the air evidence.
+//! stock companion is read for rx-log evidence; without one, the observer
+//! check is reported as not run.
 //!
 //! Steps: connect and check settings (the harness guard), join from the
 //! invite, send with a client reference, close the port, wait on the host
 //! clock, reopen, then READ_EVENTS from the journal cursor taken at HELLO.
 //! Pass when the journal shows Queued, Sent and then Stored (n >= 1) for
-//! the message, and the depot's announcement was heard by an observer.
+//! the message, and the depot's announcement was heard by an observer when
+//! one is present (otherwise the observer check is not run).
 
 use meshkeep_companion::Event;
 use meshkeep_core::api::{Command, Event as ApiEvent, FORMAT_2};
@@ -56,10 +57,12 @@ impl C1 {
         let mk = nodes.role(MKCOMPANION)?;
         let dep = nodes.role(DEPOT)?;
         let rep = nodes.role(REPEATER)?;
-        let aux_observer = nodes.nodes.iter().position(|n| {
-            n.spec.role == "observer" || (n.spec.role == "companion" && n.spec.role != MKCOMPANION)
-        });
+        let aux_observer = nodes
+            .nodes
+            .iter()
+            .position(|n| n.spec.role == "observer" || n.spec.role == "companion");
         nodes.note(format!("bench c1 run {}", self.run));
+        nodes.check_settings_now(mk).await?;
         for n in &nodes.nodes {
             let what = if let Some(r) = &n.cli_report {
                 format!(
@@ -121,8 +124,7 @@ impl C1 {
         // Join and send. The journal cursor is the sequence before the join's
         // Channel event, so the replay after reopening sees everything.
         let (journal, cursor) = {
-            let t = nodes.comp(mk)?.transport_mut();
-            let mut s = LinkSession::new(t, clock.clone());
+            let mut s = LinkSession::new(nodes, mk, clock.clone())?;
             let h = match s.hello().await {
                 Ok(h) => h,
                 Err(e) => {
@@ -176,8 +178,7 @@ impl C1 {
         nodes.connect(mk).await?;
         nodes.note("mkcompanion: port reopened");
         let (hello2, status, first, next, events) = {
-            let t = nodes.comp(mk)?.transport_mut();
-            let mut s = LinkSession::new(t, clock.clone());
+            let mut s = LinkSession::new(nodes, mk, clock.clone())?;
             let h = match s.hello().await {
                 Ok(h) => h,
                 Err(e) => {
@@ -253,7 +254,6 @@ impl C1 {
             )),
             _ => Err(format!("Stored n was {stored_n}, want at least 1")),
         };
-        let stored_ok = part.is_ok();
         result(nodes, "journal shows Sent then Stored", part);
         if observer_present {
             result(
@@ -265,20 +265,9 @@ impl C1 {
                     Ok(format!("{} announcement packet(s)", anns.len()))
                 },
             );
-        } else if stored_ok {
-            result(
-                nodes,
-                "depot announcement heard by the observer",
-                Ok(
-                    "no observer companion on this bench; the journal Stored state stands for it"
-                        .into(),
-                ),
-            );
         } else {
-            result(
-                nodes,
-                "depot announcement heard by the observer",
-                Err("no observer companion on this bench and no Stored state".into()),
+            nodes.note(
+                "depot announcement heard by the observer: not run, no observer companion on this bench",
             );
         }
 
@@ -373,6 +362,10 @@ impl Scenario for C1 {
 
     fn probe_roles(&self) -> &'static [&'static str] {
         &[DEPOT]
+    }
+
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
+        &[MKCOMPANION]
     }
 
     fn plan(&self) -> Vec<Planned> {

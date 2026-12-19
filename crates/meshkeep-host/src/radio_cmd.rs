@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::pin::pin;
 
+use meshkeep_companion::codes::{push, resp};
 use meshkeep_companion::{Clock, Transport};
 use meshkeep_core::api::{Command, Event, FORMAT_2};
 use meshkeep_core::depot::DepotState;
@@ -529,10 +530,19 @@ fn print_gap(out: &mut dyn Write, journal: u32, first: u32) -> Result<(), Fail> 
 }
 
 /// Why connecting or running failed.
-enum Fail {
+pub enum Fail {
     /// The radio answered the stock handshake but not as Meshkeep firmware.
     Stock,
     Cmd(CmdError),
+}
+
+impl Fail {
+    pub fn text(self) -> String {
+        match self {
+            Fail::Stock => "stock firmware: no Meshkeep ops".into(),
+            Fail::Cmd(e) => e.to_string(),
+        }
+    }
 }
 
 impl From<CmdError> for Fail {
@@ -552,16 +562,87 @@ enum Outcome {
     Failed(Failure),
 }
 
-struct Radio<T: Transport, C: Clock> {
+/// A Meshkeep companion session over any transport. Used by `mkhost radio`
+/// and by the bench scenarios through the guarded recorder.
+pub struct Radio<T: Transport, C: Clock> {
     t: T,
     clock: C,
     client: Client,
     pushes: VecDeque<Vec<u8>>,
     hello: HelloReply,
+    /// Raw packets seen in stock rx-log pushes (code 0x88).
+    heard_logs: Vec<Vec<u8>>,
+    /// Non-log stock pushes seen (code, body after the code).
+    stock_pushes: Vec<(u8, Vec<u8>)>,
+    /// Every non-rx-log frame received during the last stock exchange.
+    last_frames: Vec<Vec<u8>>,
+}
+
+fn empty_hello() -> HelloReply {
+    HelloReply {
+        protocol: 0,
+        abi_version: 0,
+        core_version: [0; 3],
+        capabilities: 0,
+        command_version: 0,
+        event_version: 0,
+        max_transfer: 0,
+        roles: 0,
+        faults: 0,
+        clock: 0,
+        journal_id: 0,
+        first_sequence: 0,
+        next_sequence: 0,
+    }
 }
 
 impl<T: Transport, C: Clock> Radio<T, C> {
-    async fn connect(mut t: T, clock: C, no_clock: bool, time: &dyn Time) -> Result<Self, Fail> {
+    pub fn from_transport(t: T, clock: C) -> Self {
+        Radio {
+            t,
+            clock,
+            client: Client::new(F_MAX, 1),
+            pushes: VecDeque::new(),
+            hello: empty_hello(),
+            heard_logs: Vec::new(),
+            stock_pushes: Vec::new(),
+            last_frames: Vec::new(),
+        }
+    }
+
+    pub fn into_transport(self) -> T {
+        self.t
+    }
+
+    pub fn take_heard(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.heard_logs)
+    }
+
+    pub fn take_stock_pushes(&mut self) -> Vec<(u8, Vec<u8>)> {
+        std::mem::take(&mut self.stock_pushes)
+    }
+
+    pub fn last_frames(&self) -> Vec<Vec<u8>> {
+        self.last_frames.clone()
+    }
+
+    fn note_frame(&mut self, frame: &[u8]) {
+        let Some(&code) = frame.first() else {
+            return;
+        };
+        if code == push::LOG_RX_DATA && frame.len() >= 3 {
+            self.heard_logs.push(frame[3..].to_vec());
+        } else if code >= 0x80 && code != PUSH_CODE_MESHKEEP {
+            self.stock_pushes.push((code, frame[1..].to_vec()));
+        }
+    }
+
+    pub async fn connect(
+        mut t: T,
+        clock: C,
+        no_clock: bool,
+        time: &dyn Time,
+    ) -> Result<Self, Fail> {
         t.resync().await?;
         let build =
             stock_reply(&mut t, &clock, &device_query_frame(), Build::from_handshake).await?;
@@ -571,40 +652,36 @@ impl<T: Transport, C: Clock> Radio<T, C> {
             })
             .await?;
         }
-        let mut radio = Radio {
-            t,
-            clock,
-            client: Client::new(F_MAX, 1),
-            pushes: VecDeque::new(),
-            hello: HelloReply {
-                protocol: 0,
-                abi_version: 0,
-                core_version: [0; 3],
-                capabilities: 0,
-                command_version: 0,
-                event_version: 0,
-                max_transfer: 0,
-                roles: 0,
-                faults: 0,
-                clock: 0,
-                journal_id: 0,
-                first_sequence: 0,
-                next_sequence: 0,
-            },
-        };
-        let mut ex = radio.client.hello(FORMAT_2);
+        let mut radio = Radio::from_transport(t, clock);
+        radio.hello_op().await?;
+
+        if !no_clock {
+            let unix = time.unix();
+            if unix == 0 {
+                return Err(Fail::Cmd(CmdError::Config(
+                    "host clock is 0: pass --no-clock".into(),
+                )));
+            }
+            radio.set_clock_op(unix).await?;
+        }
+        Ok(radio)
+    }
+
+    /// The `HELLO` that starts a session, using this client's stored tag.
+    pub async fn hello_op(&mut self) -> Result<HelloReply, Fail> {
+        let mut ex = self.client.hello(FORMAT_2);
         let Step::Send(first) = ex.start() else {
             return Err(Fail::Cmd(CmdError::Config(
                 "HELLO: could not build request".into(),
             )));
         };
-        radio.send_frame(&first).await?;
+        self.send_frame(&first).await?;
         let reply = loop {
-            match radio.wait_hello(&mut ex).await? {
+            match self.wait_hello(&mut ex).await? {
                 None => return Err(Fail::Stock),
                 Some(Step::Done(r)) => break r,
                 Some(Step::Wait) => continue,
-                Some(Step::Send(f)) => radio.send_frame(&f).await?,
+                Some(Step::Send(f)) => self.send_frame(&f).await?,
                 Some(Step::Failed(f)) => {
                     return Err(Fail::Cmd(CmdError::Config(format!(
                         "HELLO failed: {}",
@@ -619,22 +696,37 @@ impl<T: Transport, C: Clock> Radio<T, C> {
                 status_name(reply.status)
             ))));
         }
-        radio.hello = HelloReply::parse(&reply.body).ok_or(Fail::Stock)?;
-
-        if !no_clock {
-            let unix = time.unix();
-            if unix == 0 {
-                return Err(Fail::Cmd(CmdError::Config(
-                    "host clock is 0: pass --no-clock".into(),
-                )));
-            }
-            let ex = radio.client.set_clock(unix);
-            radio.require_ok(ex).await?;
-        }
-        Ok(radio)
+        let h = HelloReply::parse(&reply.body).ok_or(Fail::Stock)?;
+        self.hello = h;
+        Ok(h)
     }
 
-    async fn send_frame(&mut self, frame: &[u8]) -> Result<(), Fail> {
+    pub async fn set_clock_op(&mut self, unix: u32) -> Result<(), Fail> {
+        let ex = self.client.set_clock(unix);
+        self.require_ok(ex).await.map(|_| ())
+    }
+
+    pub async fn configure_invite_op(&mut self, text: &[u8]) -> Result<(), Fail> {
+        let ex = self.client.configure_invite(text);
+        self.require_ok(ex).await.map(|_| ())
+    }
+
+    pub async fn command_op(&mut self, bytes: &[u8]) -> Result<(), Fail> {
+        let ex = self.client.command(bytes);
+        self.require_ok(ex).await.map(|_| ())
+    }
+
+    pub async fn command_start_only_op(&mut self, bytes: &[u8]) -> Result<(), Fail> {
+        let mut ex = self.client.command(bytes);
+        match ex.start() {
+            Step::Send(f) => self.send_frame(&f).await,
+            _ => Err(Fail::Cmd(CmdError::Config(
+                "command has no first frame".into(),
+            ))),
+        }
+    }
+
+    pub async fn send_frame(&mut self, frame: &[u8]) -> Result<(), Fail> {
         self.t
             .send(frame)
             .await
@@ -642,12 +734,14 @@ impl<T: Transport, C: Clock> Radio<T, C> {
     }
 
     async fn wait(&mut self, ex: &mut Exchange) -> Result<Step, Fail> {
-        let mut sleep = pin!(self.clock.sleep_ms(REPLY_TIMEOUT_MS));
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(REPLY_TIMEOUT_MS));
         loop {
             tokio::select! {
                 biased;
                 r = self.t.recv() => {
                     let frame = r?;
+                    self.note_frame(&frame);
                     if frame.first() == Some(&PUSH_CODE_MESHKEEP) {
                         self.pushes.push_back(frame);
                         continue;
@@ -667,12 +761,14 @@ impl<T: Transport, C: Clock> Radio<T, C> {
     /// Waits the spec's 2 s once for the `HELLO` reply. Push frames,
     /// including stock companion pushes 0x80 to 0x90, are not an answer.
     async fn wait_hello(&mut self, ex: &mut Exchange) -> Result<Option<Step>, Fail> {
-        let mut sleep = pin!(self.clock.sleep_ms(REPLY_TIMEOUT_MS));
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(REPLY_TIMEOUT_MS));
         loop {
             tokio::select! {
                 biased;
                 r = self.t.recv() => {
                     let frame = r?;
+                    self.note_frame(&frame);
                     let Some(&code) = frame.first() else {
                         continue;
                     };
@@ -729,6 +825,150 @@ impl<T: Transport, C: Clock> Radio<T, C> {
                 failure_text(f)
             )))),
         }
+    }
+
+    /// Sends a stock frame and waits for a reply with first byte `want`.
+    /// Every non-rx-log frame seen is kept in `last_frames`.
+    pub async fn stock_exchange(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, Fail> {
+        self.last_frames.clear();
+        self.t.send(frame).await.map_err(Fail::from)?;
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(REPLY_TIMEOUT_MS));
+        loop {
+            tokio::select! {
+                biased;
+                r = self.t.recv() => {
+                    let f = r?;
+                    self.note_frame(&f);
+                    if f.is_empty() || f[0] == push::LOG_RX_DATA {
+                        continue;
+                    }
+                    self.last_frames.push(f.clone());
+                    if f[0] == want {
+                        return Ok(f);
+                    }
+                    if f[0] == resp::ERR {
+                        return Err(Fail::Cmd(CmdError::Config(format!(
+                            "stock error {}",
+                            f.get(1).copied().unwrap_or(0)
+                        ))));
+                    }
+                }
+                ()=sleep.as_mut() => {
+                    return Err(Fail::Cmd(CmdError::Config(format!(
+                        "no stock reply code {want}"
+                    ))));
+                }
+            }
+        }
+    }
+
+    /// Sends a stock frame and reads every frame until one starts with `end_code`.
+    pub async fn stock_until(&mut self, frame: &[u8], end_code: u8) -> Result<Vec<Vec<u8>>, Fail> {
+        self.last_frames.clear();
+        self.t.send(frame).await.map_err(Fail::from)?;
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(REPLY_TIMEOUT_MS));
+        loop {
+            tokio::select! {
+                biased;
+                r = self.t.recv() => {
+                    let f = r?;
+                    self.note_frame(&f);
+                    if f.is_empty() || f[0] == push::LOG_RX_DATA {
+                        continue;
+                    }
+                    self.last_frames.push(f.clone());
+                    if f[0] == end_code {
+                        return Ok(self.last_frames.clone());
+                    }
+                }
+                ()=sleep.as_mut() => {
+                    return Err(Fail::Cmd(CmdError::Config(format!(
+                        "no stock frame code {end_code}"
+                    ))));
+                }
+            }
+        }
+    }
+
+    /// Reads frames for `ms` on the clock into `last_frames`, rx logs and pushes.
+    pub async fn stock_listen(&mut self, ms: u64) -> Result<(), Fail> {
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(ms));
+        loop {
+            tokio::select! {
+                biased;
+                r = self.t.recv() => {
+                    let f = r?;
+                    self.note_frame(&f);
+                    if f.is_empty() || f[0] == push::LOG_RX_DATA {
+                        continue;
+                    }
+                    self.last_frames.push(f);
+                }
+                ()=sleep.as_mut() => return Ok(())
+            }
+        }
+    }
+
+    /// Re-reads the radio's settings with `APP_START` and parses `SELF_INFO`.
+    pub async fn self_info_now(&mut self) -> Result<meshkeep_companion::SelfInfo, Fail> {
+        let frame = app_start_frame("mkhost-bench");
+        let f = self.stock_exchange(&frame, resp::SELF_INFO).await?;
+        parse_self_info_frame(&f)
+            .map_err(|e| Fail::Cmd(CmdError::Config(format!("self info: {e}"))))
+    }
+
+    /// Replays events from `cursor` (or first on GAP) up to the READ_EVENTS
+    /// reply's next sequence, collecting them as core events.
+    pub async fn read_events_collect(
+        &mut self,
+        journal: u32,
+        cursor: u32,
+        wait_ms: u64,
+    ) -> Result<(u8, u32, u32, Vec<(u32, Event)>), Fail> {
+        let (status, reply) = self.read_events_status(journal, cursor).await?;
+        let start = if status == OK {
+            cursor
+        } else {
+            reply.first_sequence
+        };
+        let mut reader = EventReader::new(start);
+        reader.restart(status, &reply);
+        let mut out = Vec::new();
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(wait_ms));
+        loop {
+            if let Some(frame) = self.pushes.pop_front() {
+                self.note_frame(&frame);
+                if let Some((seq, data)) = reader.on_frame(&frame)
+                    && let Ok(Some(ev)) = Event::decode(&data)
+                {
+                    out.push((seq, ev));
+                }
+                continue;
+            }
+            if reader.next_sequence() >= reply.next_sequence {
+                break;
+            }
+            let frame = tokio::select! {
+                biased;
+                r = self.t.recv() => match r {
+                    Ok(f) => Some(f),
+                    Err(e) => return Err(Fail::Cmd(CmdError::Io(e))),
+                },
+                ()=sleep.as_mut() => None,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
+            self.note_frame(&frame);
+            if frame.first() == Some(&PUSH_CODE_MESHKEEP) {
+                self.pushes.push_back(frame);
+            }
+        }
+        Ok((status, reply.first_sequence, reply.next_sequence, out))
     }
 
     async fn read_events_status(
@@ -970,6 +1210,31 @@ async fn stock_reply<T: Transport, C: Clock, U>(
         None => "handshake: no reply, is this a companion?".to_string(),
     };
     Err(Fail::Cmd(CmdError::Config(msg)))
+}
+
+fn parse_self_info_frame(f: &[u8]) -> Result<meshkeep_companion::SelfInfo, &'static str> {
+    if f.len() < 58 {
+        return Err("self info too short");
+    }
+    let mut public_key = [0u8; 32];
+    public_key.copy_from_slice(&f[4..36]);
+    Ok(meshkeep_companion::SelfInfo {
+        adv_type: f[1],
+        tx_power_dbm: f[2] as i8,
+        max_tx_power_dbm: f[3] as i8,
+        public_key,
+        lat_micro: u32::from_le_bytes([f[36], f[37], f[38], f[39]]) as i32,
+        lon_micro: u32::from_le_bytes([f[40], f[41], f[42], f[43]]) as i32,
+        multi_acks: f[44],
+        advert_loc_policy: f[45],
+        telemetry_modes: f[46],
+        manual_add_contacts: f[47],
+        freq_khz: u32::from_le_bytes([f[48], f[49], f[50], f[51]]),
+        bw_hz: u32::from_le_bytes([f[52], f[53], f[54], f[55]]),
+        sf: f[56],
+        cr: f[57],
+        name: String::from_utf8_lossy(&f[58..]).into_owned(),
+    })
 }
 
 fn print_event(seq: u32, data: &[u8], out: &mut dyn Write) -> Result<Option<Event>, Fail> {

@@ -1078,6 +1078,10 @@ struct Radio {
     cli: Option<CliState>,
     /// Set on our Meshkeep companion.
     mk: Option<MkRadio>,
+    /// Settings to report after the next reboot (applied on next open).
+    settings_on_reboot: Option<FakeSettings>,
+    /// Settings to apply on the next open of this link.
+    settings_on_open: Option<FakeSettings>,
 }
 
 /// A fake repeater build (stock repeater or Meshkeep depot) on its CLI.
@@ -1331,13 +1335,13 @@ fn stock_handle(r: &mut Radio, frame: &[u8], faults: FakeFaults, now_ms: u64) ->
             start[1..5].copy_from_slice(&(r.contacts.len() as u32).to_le_bytes());
             r.reply(start);
             let frames: Vec<Vec<u8>> = r.contacts.iter().map(|c| r.contact_frame(3, c)).collect();
-            if faults.leak_meshkeep {
-                r.reply(vec![0x50, 0x01, 0, 0]);
-            }
             for f in frames {
                 r.reply(f);
             }
             r.reply(vec![RESP_END_OF_CONTACTS, 0, 0, 0, 0]);
+            if faults.leak_meshkeep {
+                r.reply(vec![0x50, 0x01, 0, 0]);
+            }
         }
         CMD_SEND_TXT_MSG if frame.len() >= 14 => {
             if frame[1] != 0 {
@@ -1458,6 +1462,9 @@ impl State {
         if act.reboot {
             if let Some(mk) = self.radios[i].mk.as_mut() {
                 mk.reboot(now, faults);
+            }
+            if let Some(s) = self.radios[i].settings_on_reboot.take() {
+                self.radios[i].settings_on_open = Some(s);
             }
             self.radios[i].connected = false;
             self.radios[i].inbox.clear();
@@ -2002,6 +2009,14 @@ impl FakeAir {
         st.radios[i].settings = Some(settings);
     }
 
+    /// Makes this radio come back from its next reboot reporting `settings`
+    /// when its link is next opened.
+    pub fn set_settings_on_reboot(&self, name: &str, settings: FakeSettings) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].settings_on_reboot = Some(settings);
+    }
+
     /// Starts a task that advances the fake radios whenever the fake clock moves.
     pub fn start_ticker(&self) {
         let (clock, spawn) = {
@@ -2090,6 +2105,9 @@ impl Connector for FakeAir {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such fake radio"))?;
         let r = &mut st.radios[i];
         r.opens += 1;
+        if let Some(s) = r.settings_on_open.take() {
+            r.settings = Some(s);
+        }
         if let Some(mk) = r.mk.as_mut()
             && !mk.booted
         {
@@ -2117,6 +2135,9 @@ impl Connector for FakeAir {
         r.connected = true;
         r.inbox.clear();
         r.opens += 1;
+        if let Some(s) = r.settings_on_open.take() {
+            r.settings = Some(s);
+        }
         if let Some(mk) = r.mk.as_mut()
             && !mk.booted
         {

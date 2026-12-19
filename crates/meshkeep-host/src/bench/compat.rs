@@ -57,6 +57,8 @@ pub const MKCOMPANION: &str = "mkcompanion";
 /// How long the companion-under-test checks listen for ordinary traffic.
 pub const COMPANION_WAIT_MS: u64 = 10_000;
 const RESP_END_OF_CONTACTS: u8 = 4;
+/// Short listen after contact sync for any late Meshkeep frame.
+const MK_STOCK_TAIL_MS: u64 = 2_000;
 const PT_TXT_MSG: u8 = 2;
 const PT_TRACE: u8 = 9;
 
@@ -876,8 +878,7 @@ async fn stock_exchange_on<K: Connector, C: HostClock>(
     want: u8,
 ) -> Result<Vec<u8>, BenchError> {
     let name = nodes.nodes[idx].spec.name.clone();
-    let t = nodes.comp(idx)?.transport_mut();
-    let mut s = LinkSession::new(t, clock.clone());
+    let mut s = LinkSession::new(nodes, idx, clock.clone())?;
     s.stock_exchange(frame, want)
         .await
         .map_err(|e| BenchError::Config(format!("{name}: {e}")))
@@ -890,11 +891,11 @@ async fn listen_on<K: Connector, C: HostClock>(
     ms: u64,
     heard: &mut Vec<Heard>,
 ) -> Result<Vec<(u8, Vec<u8>)>, BenchError> {
-    let t = nodes.comp(idx)?.transport_mut();
-    let mut s = LinkSession::new(t, clock.clone());
+    let mut s = LinkSession::new(nodes, idx, clock.clone())?;
     s.listen(ms).await;
-    heard.extend(s.heard);
-    Ok(s.stock_pushes)
+    let pushes = s.take_stock_pushes();
+    heard.extend(s.take_heard());
+    Ok(pushes)
 }
 
 fn contact_frame(pubkey: &[u8; 32], name: &str) -> Vec<u8> {
@@ -1018,6 +1019,21 @@ fn find_origin(heard: &[Heard], ptype: u8, flood: bool) -> Option<&RawPacket> {
     })
 }
 
+fn record_result<K: Connector, C: HostClock>(
+    nodes: &Nodes<K, C>,
+    failed: &mut Vec<String>,
+    part: &str,
+    r: Result<String, String>,
+) {
+    match r {
+        Ok(s) => nodes.note(format!("{part}: pass, {s}")),
+        Err(s) => {
+            nodes.note(format!("{part}: FAIL, {s}"));
+            failed.push(format!("{part}: {s}"));
+        }
+    }
+}
+
 impl Compat {
     async fn companion_steps<K: Connector, C: HostClock>(
         &mut self,
@@ -1058,14 +1074,9 @@ impl Compat {
             "companion under test: {}, stock companion observer: {}, stock repeater: {}",
             mk_report.device.version, obs_report.device.version, rep_report.ver
         ));
+        nodes.check_settings_now(mk).await?;
+        nodes.check_settings_now(obs).await?;
         let mut failed: Vec<String> = Vec::new();
-        let mut result = |nodes: &Nodes<K, C>, part: &str, r: Result<String, String>| match r {
-            Ok(s) => nodes.note(format!("{part}: pass, {s}")),
-            Err(s) => {
-                nodes.note(format!("{part}: FAIL, {s}"));
-                failed.push(format!("{part}: {s}"));
-            }
-        };
 
         // Load the ordinary bench channel on both companions and keep the slots.
         let Some(mk_slot) =
@@ -1087,8 +1098,7 @@ impl Compat {
         // Meshkeep response or push code.
         let stock_frames = {
             let name = nodes.nodes[mk].spec.name.clone();
-            let t = nodes.comp(mk)?.transport_mut();
-            let mut s = LinkSession::new(t, clock.clone());
+            let mut s = LinkSession::new(nodes, mk, clock.clone())?;
             let mut seen = Vec::new();
             match s
                 .stock_exchange(
@@ -1097,7 +1107,7 @@ impl Compat {
                 )
                 .await
             {
-                Ok(_) => seen.extend(s.last_frames.clone()),
+                Ok(_) => seen.extend(s.last_frames()),
                 Err(e) => {
                     return Ok(Verdict::Inconclusive(format!(
                         "{name}: stock device query: {e}"
@@ -1116,7 +1126,7 @@ impl Compat {
             ];
             app.extend_from_slice(b"mkhost-bench");
             match s.stock_exchange(&app, resp::SELF_INFO).await {
-                Ok(_) => seen.extend(s.last_frames.clone()),
+                Ok(_) => seen.extend(s.last_frames()),
                 Err(e) => {
                     return Ok(Verdict::Inconclusive(format!(
                         "{name}: stock app start: {e}"
@@ -1130,6 +1140,14 @@ impl Compat {
                 Ok(frames) => seen.extend(frames),
                 Err(e) => return Ok(Verdict::Inconclusive(format!("{name}: contact sync: {e}"))),
             }
+            match s.stock_listen(MK_STOCK_TAIL_MS).await {
+                Ok(frames) => seen.extend(frames),
+                Err(e) => {
+                    return Ok(Verdict::Inconclusive(format!(
+                        "{name}: after contact sync: {e}"
+                    )));
+                }
+            }
             seen
         };
         let leaked: Vec<u8> = stock_frames
@@ -1137,8 +1155,9 @@ impl Compat {
             .filter_map(|f| f.first().copied())
             .filter(|c| *c == 0x50 || *c == 0xD0)
             .collect();
-        result(
+        record_result(
             nodes,
+            &mut failed,
             "stock handshake and contact sync see no Meshkeep frame",
             if leaked.is_empty() {
                 Ok(format!(
@@ -1162,6 +1181,7 @@ impl Compat {
         let same_name = "mkcompat";
         let orig_mk_name = mk_report.me.name.clone();
         let orig_obs_name = obs_report.me.name.clone();
+        let outcome: Result<Verdict, BenchError> = async {
         stock_exchange_on(nodes, mk, clock, &set_name_frame(same_name), resp::OK).await?;
         stock_exchange_on(nodes, obs, clock, &set_name_frame(same_name), resp::OK).await?;
         stock_exchange_on(
@@ -1212,7 +1232,7 @@ impl Compat {
                 Err("stock observer heard no flood advert from the companion under test".into())
             }
         };
-        result(nodes, "flood adverts match stock, both ways", advert_part);
+        record_result(nodes, &mut failed, "flood adverts match stock, both ways", advert_part);
 
         // 2. Channel messages, both ways, byte-compared.
         let ts = self.run;
@@ -1258,7 +1278,7 @@ impl Compat {
                 Err("stock observer heard no channel message from the companion under test".into())
             }
         };
-        result(nodes, "channel messages match stock, both ways", chan_part);
+        record_result(nodes, &mut failed, "channel messages match stock, both ways", chan_part);
 
         // 3. Direct messages, both ways.
         let dm_text = format!("mk-compat dm {}", self.run);
@@ -1303,7 +1323,7 @@ impl Compat {
                 Err("stock observer heard no direct message from the companion under test".into())
             }
         };
-        result(nodes, "direct messages match stock, both ways", dm_part);
+        record_result(nodes, &mut failed, "direct messages match stock, both ways", dm_part);
 
         // 4. Path discovery by trace through the stock repeater, both ways.
         let tag_a = self.run.wrapping_add(0x11);
@@ -1382,8 +1402,8 @@ impl Compat {
                 }
             }
         }
-        result(
-            nodes,
+        record_result(nodes, &mut failed,
+
             "path discovery matches stock, both ways",
             match trace_problem {
                 None => Ok(
@@ -1405,8 +1425,7 @@ impl Compat {
         let mesh_channel = self.invite_keys.channel_hash;
         {
             let name = nodes.nodes[mk].spec.name.clone();
-            let t = nodes.comp(mk)?.transport_mut();
-            let mut s = LinkSession::new(t, clock.clone());
+            let mut s = LinkSession::new(nodes, mk, clock.clone())?;
             if let Err(e) = s.hello().await {
                 return Ok(Verdict::Inconclusive(format!("{name}: HELLO: {e}")));
             }
@@ -1461,22 +1480,24 @@ impl Compat {
                 }
             }
         };
-        result(
-            nodes,
+        record_result(nodes, &mut failed,
+
             "Meshkeep flood from our companion passes the stock repeater",
             mesh_part,
         );
 
-        // Restore the bench names.
+            Ok(if failed.is_empty() {
+                Verdict::Pass
+            } else {
+                Verdict::Fail(failed.join("; "))
+            })
+        }
+        .await;
+        // Restore the bench names on every exit path.
         let _ = stock_exchange_on(nodes, mk, clock, &set_name_frame(&orig_mk_name), resp::OK).await;
         let _ =
             stock_exchange_on(nodes, obs, clock, &set_name_frame(&orig_obs_name), resp::OK).await;
-
-        Ok(if failed.is_empty() {
-            Verdict::Pass
-        } else {
-            Verdict::Fail(failed.join("; "))
-        })
+        outcome
     }
 }
 
@@ -1503,6 +1524,20 @@ impl Scenario for Compat {
         match self.under_test {
             UnderTest::Depot => &[REPEATER, DEPOT],
             UnderTest::Companion => &[REPEATER],
+        }
+    }
+
+    fn admin_roles(&self) -> &'static [&'static str] {
+        match self.under_test {
+            UnderTest::Depot => &[],
+            UnderTest::Companion => &[MKCOMPANION, COMPANION],
+        }
+    }
+
+    fn meshkeep_roles(&self) -> &'static [&'static str] {
+        match self.under_test {
+            UnderTest::Depot => &[],
+            UnderTest::Companion => &[MKCOMPANION],
         }
     }
 
