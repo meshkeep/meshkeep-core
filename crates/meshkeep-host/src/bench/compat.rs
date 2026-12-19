@@ -1059,6 +1059,29 @@ fn find_origin(heard: &[Heard], ptype: u8, flood: bool) -> Option<&RawPacket> {
     })
 }
 
+fn find_direct_origin(heard: &[Heard], ptype: u8) -> Result<Option<&RawPacket>, String> {
+    let mut nonzero = None;
+    for p in heard.iter().filter_map(|h| h.pkt.as_ref()) {
+        if p.payload_type != ptype || p.route != Route::Direct {
+            continue;
+        }
+        if p.path.hops() == 0 {
+            return Ok(Some(p));
+        }
+        if nonzero.is_none() {
+            nonzero = Some(p);
+        }
+    }
+    match nonzero {
+        Some(p) => Err(format!(
+            "Direct packet has {} hop(s) and path [{}], want zero hops",
+            p.path.hops(),
+            hex(p.path.bytes())
+        )),
+        None => Ok(None),
+    }
+}
+
 fn record_result<K: Connector, C: HostClock>(
     nodes: &Nodes<K, C>,
     failed: &mut Vec<String>,
@@ -1388,7 +1411,7 @@ impl Compat {
         )
         .await?;
         let _ = listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?;
-        let obs_direct = find_origin(&mk_heard[mk_mark..], PT_TXT_MSG, false).cloned();
+        let obs_direct = find_direct_origin(&mk_heard[mk_mark..], PT_TXT_MSG);
         let obs_mark = obs_heard.len();
         stock_exchange_on(
             nodes,
@@ -1399,9 +1422,15 @@ impl Compat {
         )
         .await?;
         let _ = listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?;
-        let mk_direct = find_origin(&obs_heard[obs_mark..], PT_TXT_MSG, false).cloned();
+        let mk_direct = find_direct_origin(&obs_heard[obs_mark..], PT_TXT_MSG);
         let direct_part = match (&obs_direct, &mk_direct) {
-            (Some(a), Some(b)) => {
+            (Err(e), _) => Err(format!(
+                "companion under test heard a Direct packet with a non-zero hop count: {e}"
+            )),
+            (_, Err(e)) => Err(format!(
+                "stock observer heard a Direct packet with a non-zero hop count: {e}"
+            )),
+            (Ok(Some(a)), Ok(Some(b))) => {
                 let d = compare_direct_swapped(a, b);
                 if d.is_empty() {
                     Ok(format!(
@@ -1412,12 +1441,12 @@ impl Compat {
                     Err(d.join(", "))
                 }
             }
-            (None, _) => Err(
-                "companion under test heard no direct-routed message from the stock observer"
+            (Ok(None), _) => Err(
+                "companion under test heard no zero-hop Direct message from the stock observer"
                     .into(),
             ),
-            (_, None) => Err(
-                "stock observer heard no direct-routed message from the companion under test"
+            (_, Ok(None)) => Err(
+                "stock observer heard no zero-hop Direct message from the companion under test"
                     .into(),
             ),
         };
@@ -1801,6 +1830,32 @@ mod tests {
         assert!(!compare_direct_swapped(&a, &wrong_byte).is_empty());
         let wrong_len = packet(Route::Flood, 0x98, 0x26, &[1, 2]);
         assert!(!compare_direct_swapped(&a, &wrong_len).is_empty());
+    }
+
+    #[test]
+    fn direct_packet_with_a_non_zero_hop_count_is_reported_distinctly() {
+        let payload = heapless::Vec::from_slice(&[0x26, 0x98, 1, 2]).unwrap();
+        let one_hop = RawPacket {
+            route: Route::Direct,
+            payload_type: PT_TXT_MSG,
+            path: Path::from_wire(1, &[0x21]).unwrap(),
+            payload: payload.clone(),
+        };
+        let heard = vec![Heard::new(0, one_hop.encode().unwrap().to_vec())];
+        let err = find_direct_origin(&heard, PT_TXT_MSG).unwrap_err();
+        assert!(
+            err.contains("Direct packet has 1 hop") && err.contains("want zero hops"),
+            "{err}"
+        );
+        assert!(find_direct_origin(&[], PT_TXT_MSG).unwrap().is_none());
+        let zero_hop = RawPacket {
+            route: Route::Direct,
+            payload_type: PT_TXT_MSG,
+            path: Path::empty(1),
+            payload,
+        };
+        let heard = vec![Heard::new(0, zero_hop.encode().unwrap().to_vec())];
+        assert!(find_direct_origin(&heard, PT_TXT_MSG).unwrap().is_some());
     }
 
     #[test]

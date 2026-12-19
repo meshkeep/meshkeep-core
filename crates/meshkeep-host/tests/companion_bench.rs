@@ -303,17 +303,78 @@ async fn compat_companion_passes_on_a_good_fake() {
 
 #[tokio::test]
 async fn compat_companion_resets_both_paths_before_each_flood_direct_message() {
+    use meshkeep_host::bench::{CMD_RESET_PATH, CMD_SEND_TXT_MSG};
     let air = compat_air();
     let (r, notes) = go_compat(&air, "ccompatreset").await;
     assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
-    for name in ["heltec", "wio1"] {
-        let resets = air
+    for (name, want) in [
+        (
+            "wio1",
+            vec![
+                CMD_RESET_PATH,
+                CMD_SEND_TXT_MSG,
+                CMD_RESET_PATH,
+                CMD_SEND_TXT_MSG,
+            ],
+        ),
+        (
+            "heltec",
+            vec![
+                CMD_RESET_PATH,
+                CMD_RESET_PATH,
+                CMD_SEND_TXT_MSG,
+                CMD_SEND_TXT_MSG,
+            ],
+        ),
+    ] {
+        let codes: Vec<u8> = air
             .sent(name)
             .iter()
-            .filter(|f| f.first() == Some(&meshkeep_host::bench::CMD_RESET_PATH))
-            .count();
-        assert_eq!(resets, 2, "{name}: {resets}\n{notes}");
+            .filter_map(|f| f.first().copied())
+            .filter(|c| *c == CMD_RESET_PATH || *c == CMD_SEND_TXT_MSG)
+            .collect();
+        assert_eq!(codes, want, "{name}\n{notes}");
+        let resets: Vec<usize> = codes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (*c == CMD_RESET_PATH).then_some(i))
+            .collect();
+        let sends: Vec<usize> = codes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (*c == CMD_SEND_TXT_MSG).then_some(i))
+            .collect();
+        assert_eq!(resets.len(), 2, "{name}\n{notes}");
+        assert_eq!(sends.len(), 2, "{name}\n{notes}");
+        for (reset, send) in resets.iter().zip(sends.iter()) {
+            assert!(
+                reset < send,
+                "{name}: resets {resets:?}, sends {sends:?}\n{notes}"
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn compat_companion_fails_when_the_companion_floods_on_the_learned_path() {
+    let air = compat_air();
+    air.flood_on_learned_path();
+    let (r, notes) = go_compat(&air, "ccompatflood").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("direct messages match stock along the learned path, both ways"),
+        "{why}\n{notes}"
+    );
+    assert!(
+        notes.contains("direct messages match stock, both ways: pass"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("direct messages match stock along the learned path, both ways: FAIL"),
+        "{notes}"
+    );
 }
 
 #[tokio::test]

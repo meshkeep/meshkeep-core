@@ -81,6 +81,8 @@ pub struct FakeFaults {
     pub ignore_reset_path: bool,
     /// Make each stock direct message's last payload byte sender-dependent.
     pub corrupt_direct: bool,
+    /// Make the Meshkeep companion flood even when it has a learned path.
+    pub flood_on_learned_path: bool,
 }
 
 /// The two journal files and the keyed record map shared across a fake reboot.
@@ -1483,7 +1485,7 @@ fn stock_handle(r: &mut Radio, frame: &[u8], faults: FakeFaults, now_ms: u64) ->
             {
                 *last ^= r.pubkey[0];
             }
-            let flood = c.out_path_len == 0xff;
+            let flood = c.out_path_len == 0xff || (faults.flood_on_learned_path && r.mk.is_some());
             let route = if flood { Route::Flood } else { Route::Direct };
             let path = if flood {
                 Path::empty(1)
@@ -2168,6 +2170,11 @@ impl FakeAir {
     /// Makes the two directions of a stock direct message differ in the payload.
     pub fn corrupt_direct(&self) {
         self.state.lock().unwrap().faults.corrupt_direct = true;
+    }
+
+    /// Makes the Meshkeep companion flood even with a learned path.
+    pub fn flood_on_learned_path(&self) {
+        self.state.lock().unwrap().faults.flood_on_learned_path = true;
     }
 
     /// Holds the Meshkeep radio `name`'s packets `ms` in its transmit queue,
