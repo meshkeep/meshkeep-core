@@ -192,3 +192,194 @@ const TYPICAL_PEAK_LIMIT: usize = 263_182;
 // 222432 bytes all features (169808 bytes with --no-default-features
 // --features alloc). The limit is that measurement plus 25%.
 const WORST_CASE_PEAK_LIMIT: usize = 278_040;
+
+// ---------------------------------------------------------------------------
+// The nRF52840 companion profile (spec #343). The Wio Tracker L1 companion has
+// about 31 KB of heap budget; with the 32-message radio profile the core ran
+// out and panicked as its tables filled. Here one member with eight pinned
+// depots (an invite's most) has every table at its `radio_small` limit and is
+// sent three times its outbox capacity, with nothing Stored for the first
+// sends, so sends are refused and then Stored copies give way. Nothing may
+// panic and the peak must stay under the limit below.
+
+fn small_depots() -> Vec<DepotId> {
+    (0..8u8).map(|i| DepotId([0xe1 + i, 0, 0, 0x43])).collect()
+}
+
+struct SmallSession {
+    // Boxed, so the member itself is counted as on a radio, where the node
+    // holding it lives on the heap.
+    m: Box<Member>,
+    rng: Xorshift,
+    mono: Millis,
+    depots: Vec<(DepotId, StoreEpoch, u32)>,
+    refused: usize,
+    stored: usize,
+}
+
+impl SmallSession {
+    fn new() -> Self {
+        let ids = small_depots();
+        let mut cfg = MemberConfig::new(keys(), PREFIX, MemberTerms::open(&ids));
+        cfg.limits = MemberLimits::radio_small();
+        let mut s = Self {
+            m: Box::new(Member::new(cfg)),
+            rng: Xorshift(SESSION_SEED_A),
+            mono: 1000,
+            depots: ids
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (*d, StoreEpoch(0x2100 + i as u16), 0))
+                .collect(),
+            refused: 0,
+            stored: 0,
+        };
+        let now = s.now();
+        s.m.start(now, &mut s.rng).unwrap();
+        s.drain(None);
+        s
+    }
+
+    fn now(&self) -> Now {
+        Now::new(self.mono, Some(WALL0 + (self.mono / 1000) as u32))
+    }
+
+    fn step(&mut self) {
+        self.mono += 1000;
+        let now = self.now();
+        self.m.tick(now, &mut self.rng);
+    }
+
+    /// Outputs and transmits; a list request is answered with `store` when
+    /// given.
+    fn drain(&mut self, store: Option<&[Prefix]>) {
+        for _ in 0..10_000 {
+            let mut any = false;
+            while let Some(o) = self.m.poll_output() {
+                any = true;
+                match o {
+                    MemberOutput::Persist { .. } => self.m.persist_done(self.now(), true),
+                    MemberOutput::Event(MemberEvent::Refused { .. }) => self.refused += 1,
+                    MemberOutput::Event(MemberEvent::State {
+                        state: OutboxState::Stored(_),
+                        ..
+                    }) => self.stored += 1,
+                    MemberOutput::Event(_) => {}
+                }
+            }
+            let now = self.now();
+            if let Some(t) = self.m.poll_transmit(now) {
+                any = true;
+                if let Some(h) = t.handle {
+                    self.m.transmitted(now, h, &mut self.rng);
+                }
+                let raw = RawPacket::decode(&t.raw).unwrap();
+                if raw.payload_type == PT_RAW_CUSTOM
+                    && let Some(store) = store
+                    && let Some((id, hdr, req)) = decode_session_request(&raw)
+                    && let Op::List { since, max } = req.op
+                    && let Some(&(d, e, _)) = self.depots.iter().find(|x| x.0 == id)
+                {
+                    let reply = depot_list_reply(d, e, hdr.n, store, since, max);
+                    let bytes = reply.encode().unwrap();
+                    let now = self.now();
+                    self.m.on_rx(now, &bytes, &mut self.rng);
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
+    fn announce(&mut self, k: usize, newest: u32, prefixes: &[Prefix], via: &Path) {
+        self.depots[k].2 += 1;
+        let (d, e, n) = self.depots[k];
+        let ann = depot_announce_with_via(d, e, n, newest, prefixes, via, &empty_path());
+        let bytes = ann.encode().unwrap();
+        let now = self.now();
+        self.m.on_rx(now, &bytes, &mut self.rng);
+    }
+
+    fn run(&mut self, inputs: &WorstInputs) {
+        // Heard and gap tables: 300 distinct channel packets.
+        for bytes in &inputs.regular {
+            self.step();
+            let now = self.now();
+            self.m.on_rx(now, bytes, &mut self.rng);
+            self.drain(None);
+        }
+        // Three times the outbox capacity, nothing Stored yet: the sends
+        // past 8 are refused.
+        let own = |k: u32| {
+            let mut text = alloc::format!("own {k:02} ");
+            while text.len() < 101 {
+                text.push('z');
+            }
+            text
+        };
+        for k in 0..24u32 {
+            self.step();
+            let now = self.now();
+            let _ = self.m.send(now, &own(k), &mut self.rng).unwrap();
+            self.drain(None);
+        }
+        // Every depot: confirm its epoch by a list of 300 held, then
+        // announce new prefixes and paths until every table is full.
+        let prefixes = inputs.prefixes.clone();
+        for k in 0..8 {
+            self.announce(k, 300, &prefixes[284..300], &empty_path());
+            for _ in 0..300 {
+                self.drain(Some(&prefixes));
+                self.step();
+            }
+            for p in 0..8u8 {
+                let via = Path::from_wire(0x01, &[p + 1]).unwrap();
+                self.announce(k, 300, &[], &via);
+                self.drain(None);
+            }
+            for n in 0..6u8 {
+                let pre: Vec<Prefix> = (0..16u8)
+                    .map(|j| Prefix([0xa0 | k as u8, n, j, 0x5a]))
+                    .collect();
+                self.announce(k, 300, &pre, &empty_path());
+                self.drain(None);
+            }
+        }
+        // More sends once copies may be Stored: each takes a Stored copy's
+        // room or is refused, and never grows the outbox.
+        for k in 24..48u32 {
+            self.step();
+            let now = self.now();
+            let _ = self.m.send(now, &own(k), &mut self.rng).unwrap();
+            self.drain(Some(&prefixes));
+        }
+    }
+}
+
+#[test]
+fn small_radio_profile_with_eight_depots_fills_every_table_without_panic() {
+    let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let inputs = WorstInputs::build();
+    let baseline = CURRENT.load(Ordering::SeqCst);
+    PEAK.store(baseline, Ordering::SeqCst);
+    let mut s = SmallSession::new();
+    s.run(&inputs);
+    let peak = PEAK.load(Ordering::SeqCst).saturating_sub(baseline);
+    println!(
+        "radio_small worst case, one member with eight depots: peak {peak} bytes, {} refused, {} Stored events, outbox {}",
+        s.refused,
+        s.stored,
+        s.m.status().outbox_messages
+    );
+    assert!(s.refused > 0, "the outbox refused nothing");
+    assert!(s.m.status().outbox_messages as usize <= MemberLimits::radio_small().outbox);
+    assert!(s.m.status().started);
+    // The constant is for firmware builds, which link no RaptorQ.
+    #[cfg(not(feature = "raptorq"))]
+    assert!(
+        peak <= meshkeep_core::member::RADIO_SMALL_WORST_HEAP,
+        "peak {peak} > RADIO_SMALL_WORST_HEAP"
+    );
+    drop(s);
+}

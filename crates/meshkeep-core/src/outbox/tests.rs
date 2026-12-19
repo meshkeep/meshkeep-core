@@ -2696,3 +2696,88 @@ fn an_announcement_heard_before_its_epoch_is_confirmed_counts_once_it_is() {
     h.confirm(D1, E2);
     assert_ne!(h.ob.state(&id), Some(OutboxState::Stored(1)));
 }
+
+// ---- a smaller capacity (spec #343: the nRF52 companions hold 4) ----
+
+#[test]
+fn a_small_capacity_gives_way_and_refuses_as_the_full_outbox_does() {
+    let mut h = H::new(&[D1]);
+    h.ob.set_capacity(4);
+    assert_eq!(h.ob.capacity(), 4);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let (id, out) = h.send(&alloc::format!("m{i}"));
+        d.store(&out);
+        ids.push(id);
+        h.now += 1000;
+    }
+    // Nothing Stored yet: the fifth is refused and nothing is dropped.
+    let out = h.input(OutboxInput::Send { text: "five" });
+    assert!(out.contains(&OutboxOutput::Refused {
+        reason: Refusal::Full
+    }));
+    assert_eq!(h.ob.len(), 4);
+    // Stored: the oldest Stored copy gives way, and the outbox never grows
+    // past its capacity.
+    let p: Vec<Prefix> = d.held.iter().map(|x| x.prefix()).collect();
+    h.heard(&d.announce_via(&empty_path(), &empty_path(), &p));
+    assert_eq!(h.ob.state(&ids[0]), Some(OutboxState::Stored(1)));
+    let out = h.input(OutboxInput::Send { text: "five again" });
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, OutboxOutput::Refused { .. }))
+    );
+    assert_eq!(h.ob.state(&ids[0]), None);
+    assert_eq!(h.ob.len(), 4);
+}
+
+#[test]
+fn restore_past_a_smaller_capacity_keeps_unstored_and_drops_stored_copies() {
+    // A board whose capacity shrank: 4 records, room for 2.
+    let mut h = H::new(&[D1]);
+    let mut d = Depot::new(D1, E1);
+    h.confirm(D1, E1);
+    let mut ids = Vec::new();
+    // The newest record of each message, as the host keeps it.
+    let mut latest: Vec<(MessageId, Vec<u8>)> = Vec::new();
+    let mut keep = |out: &[OutboxOutput]| {
+        for o in out {
+            if let OutboxOutput::Persist { message, value } = o {
+                latest.retain(|(m, _)| m != message);
+                latest.push((*message, value.clone()));
+            }
+        }
+    };
+    for i in 0..4 {
+        let (id, out) = h.send(&alloc::format!("m{i}"));
+        keep(&out);
+        d.store(&out);
+        ids.push(id);
+        h.now += 1000;
+    }
+    // The first two Stored, the last two not.
+    let p: Vec<Prefix> = d.held[..2].iter().map(|x| x.prefix()).collect();
+    let out = h.heard(&d.announce_via(&empty_path(), &empty_path(), &p));
+    keep(&out);
+    assert_eq!(h.ob.state(&ids[0]), Some(OutboxState::Stored(1)));
+    assert_ne!(h.ob.state(&ids[3]), Some(OutboxState::Stored(1)));
+    let records: Vec<Vec<u8>> = ids
+        .iter()
+        .map(|id| latest.iter().find(|(m, _)| m == id).unwrap().1.clone())
+        .collect();
+    let mut small = H::new(&[D1]);
+    small.ob.set_capacity(2);
+    let mut dropped = Vec::new();
+    let mut kept = Vec::new();
+    for r in &records {
+        let (k, g) = small.ob.restore_bounded(r).unwrap();
+        kept.extend(k);
+        dropped.extend(g);
+    }
+    assert_eq!(small.ob.len(), 2);
+    // The unstored ones are kept; both Stored copies gave way.
+    assert!(kept.contains(&ids[2]) && kept.contains(&ids[3]));
+    assert!(dropped.contains(&ids[0]) && dropped.contains(&ids[1]));
+}

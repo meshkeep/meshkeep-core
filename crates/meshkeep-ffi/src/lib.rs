@@ -394,6 +394,9 @@ pub struct mk_platform {
     /// takes a member op; companion images pass 2. More than 4 is
     /// `MK_ERR_ARG`. A join past the limit, or whose channel hash clashes
     /// with a held channel's and has a different secret, is `MK_ERR_FULL`.
+    /// With a `heap_budget`, each channel needs the worst case of this
+    /// build's member profile (`MEMBER_WORST_HEAP`: about 30 KB on 32-bit
+    /// ARM, 85 KB elsewhere), else `mk_init` is `MK_ERR_ARG` (spec #343).
     pub max_member_channels: u32,
     /// Optional, added in ABI 0.9. The event journal over two files; NULL
     /// without one, and then `READ_EVENTS` answers `UNKNOWN_OP`. With it set
@@ -667,6 +670,14 @@ pub unsafe extern "C" fn mk_init(
         return MK_ERR_ARG;
     }
     if max_member_channels > 4 {
+        return MK_ERR_ARG;
+    }
+    // Every member channel at its worst case must fit the budget: a member
+    // role the budget cannot hold is refused here rather than running out of
+    // heap later (spec #343).
+    if budget != 0
+        && (max_member_channels as usize).saturating_mul(node::MEMBER_WORST_HEAP) > budget
+    {
         return MK_ERR_ARG;
     }
     // SAFETY: the platform pointer and `size` were validated above.

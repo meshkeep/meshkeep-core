@@ -128,6 +128,23 @@ pub struct Counters {
     pub last_error: i32,
 }
 
+/// The memory profile each member channel gets in this build: the small
+/// profile on 32-bit ARM (the nRF52840 companions, about 31 KB of heap
+/// budget), the radio profile elsewhere (spec #343). Fixed per platform at
+/// compile time; there is no setting.
+#[cfg(target_arch = "arm")]
+pub const MEMBER_LIMITS: MemberLimits = MemberLimits::radio_small();
+#[cfg(not(target_arch = "arm"))]
+pub const MEMBER_LIMITS: MemberLimits = MemberLimits::radio();
+
+/// The most heap one member channel takes under [`MEMBER_LIMITS`]. `mk_init`
+/// refuses a member role the heap budget cannot hold, so a full table never
+/// exhausts the heap.
+#[cfg(target_arch = "arm")]
+pub const MEMBER_WORST_HEAP: usize = meshkeep_core::member::RADIO_SMALL_WORST_HEAP;
+#[cfg(not(target_arch = "arm"))]
+pub const MEMBER_WORST_HEAP: usize = meshkeep_core::member::RADIO_WORST_HEAP;
+
 pub struct Node<R: RngCore> {
     rng: R,
     own_prefix: [u8; 4],
@@ -842,7 +859,7 @@ impl<R: RngCore> Node<R> {
     #[inline(never)]
     fn build_member_for(&mut self, hash: u8, invite: &Invite, terms: MemberTerms) -> Box<Member> {
         let mut cfg = MemberConfig::new(MemberKeys::derive(&invite.secret), self.own_prefix, terms);
-        cfg.limits = MemberLimits::radio();
+        cfg.limits = MEMBER_LIMITS;
         let mut m = new_member(cfg);
         let mut rejected = 0u32;
         for (k, v) in &self.member_records {

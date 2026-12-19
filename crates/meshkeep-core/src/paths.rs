@@ -41,6 +41,8 @@ struct Depot {
 pub struct PathBook {
     depots: Vec<Depot>,
     counter: u64,
+    /// Most paths kept per depot; 0 means [`MAX_PATHS_PER_DEPOT`].
+    per_depot: usize,
 }
 
 /// The path to the depot for a member that heard the announcement, or `None` if the
@@ -75,6 +77,15 @@ fn path_to_depot(via: &Path, remaining: &Path) -> Option<Path> {
 impl PathBook {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A path book keeping at most `per_depot` paths to each depot (1 to
+    /// [`MAX_PATHS_PER_DEPOT`]), worst ranked evicted first.
+    pub fn with_per_depot(per_depot: usize) -> Self {
+        Self {
+            per_depot: per_depot.clamp(1, MAX_PATHS_PER_DEPOT),
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
@@ -121,6 +132,11 @@ impl PathBook {
 
     fn insert(&mut self, now: Millis, depot: DepotId, path: Path, confirmed: bool) {
         let seq = self.tick();
+        let limit = if self.per_depot == 0 {
+            MAX_PATHS_PER_DEPOT
+        } else {
+            self.per_depot
+        };
         let d = self.depot_mut(depot);
         d.exhausted = false;
         d.last = None;
@@ -133,7 +149,7 @@ impl PathBook {
             }
             return;
         }
-        if d.entries.len() >= MAX_PATHS_PER_DEPOT {
+        if d.entries.len() >= limit {
             let worst = d
                 .entries
                 .iter()
