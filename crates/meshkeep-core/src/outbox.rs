@@ -79,6 +79,9 @@ const MAX_SINGLE_TEXT: usize = 101;
 const MAX_TEXT: usize = crate::fec::coded::MAX_LONG_TEXT;
 #[cfg(not(feature = "raptorq"))]
 const MAX_TEXT: usize = MAX_SINGLE_TEXT;
+/// Longest text a `Send` command accepts on this build: 101 bytes, or 359
+/// with the `raptorq` feature. A longer one is `MK_ERR_INPUT`.
+pub const MAX_SEND_TEXT: usize = MAX_TEXT;
 /// Floods and zero-hop sends carry 2-byte path hashes (ADR 0009).
 const HASH_SIZE: u8 = 2;
 const RECORD_VERSION: u8 = 2;

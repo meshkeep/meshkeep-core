@@ -6197,8 +6197,11 @@ fn command_send_one_part_and_seven_parts_at_f64() {
         assert_eq!(r, [0x50, 0x05, 0x40, 0x00]);
 
         // Longest text a long message carries: with the format 2 header
-        // the command is 374 bytes, seven parts at F = 64.
+        // the command is 374 bytes, seven parts at F = 64. With raptorq it
+        // queues; without it the build refuses it rather than answering OK
+        // and dropping it.
         let text = "x".repeat(359);
+        let long_supported = meshkeep_core::outbox::MAX_SEND_TEXT >= text.len();
         let cmd = send_cmd(Some(ha), FORMAT_2, &text);
         assert_eq!(cmd.len(), 374);
         let parts = cmd_parts(&cmd, 0x41, 64);
@@ -6208,8 +6211,10 @@ fn command_send_one_part_and_seven_parts_at_f64() {
             let r = ask(c, &mut recs, 20 + i as u64, 1, ser, part);
             if i + 1 < parts.len() {
                 assert_eq!(r, [0x50, 0x05, 0x41, 1, i as u8]);
-            } else {
+            } else if long_supported {
                 assert_eq!(r, [0x50, 0x05, 0x41, 0x00]);
+            } else {
+                assert_eq!(r, [0x50, 0x05, 0x41, 0x85]);
             }
         }
         let mut st = mk_status {
@@ -6217,8 +6222,8 @@ fn command_send_one_part_and_seven_parts_at_f64() {
             ..Default::default()
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
-        assert_eq!(st.outbox_messages, 2);
-        assert_eq!(st.last_error, 0);
+        assert_eq!(st.outbox_messages, if long_supported { 2 } else { 1 });
+        assert_eq!(st.last_error, if long_supported { 0 } else { MK_ERR_INPUT });
     }
 }
 

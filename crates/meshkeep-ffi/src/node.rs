@@ -991,7 +991,13 @@ impl<R: RngCore> Node<R> {
                 Err(c) => return Err(self.fail(c)),
             };
             let r = match c {
-                Command::Send { text, .. } => m.send(now, text, &mut self.rng).map(|_| ()),
+                Command::Send { text, .. } => {
+                    if text.len() > meshkeep_core::outbox::MAX_SEND_TEXT {
+                        Err(Error::TooLong)
+                    } else {
+                        m.send(now, text, &mut self.rng).map(|_| ())
+                    }
+                }
                 Command::Discard { id, .. } => m.discard(now, id, &mut self.rng),
                 Command::TryAgain { id, .. } => m.retry(now, id, &mut self.rng),
                 Command::FetchHistory { depot, .. } => m.fetch_older(now, depot, &mut self.rng),
@@ -1042,6 +1048,9 @@ impl<R: RngCore> Node<R> {
             Command::Send {
                 text, reference, ..
             } => {
+                if text.len() > meshkeep_core::outbox::MAX_SEND_TEXT {
+                    return Err(self.fail(MK_ERR_INPUT));
+                }
                 if reference != [0; 12]
                     && let Some(entry) = self
                         .aux_for(hash)
@@ -1859,6 +1868,11 @@ impl<R: RngCore> Node<R> {
 
     /// True while any record write this node or a member queued is not yet
     /// durable: queued, in flight or waiting for a retry.
+    ///
+    /// Node-wide on purpose for now: a member op's reply waits for every
+    /// unsaved node or member record, not only those its call queued. That
+    /// is safe but conservative when another channel has a record stuck in
+    /// retry; exact per-call generations are a later change.
     pub fn records_unsaved(&self) -> bool {
         if self.inflight.is_some()
             || !self.node_failed.is_empty()
