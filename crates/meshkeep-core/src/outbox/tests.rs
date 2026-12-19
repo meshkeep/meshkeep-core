@@ -1453,12 +1453,205 @@ fn outside_validity_window_nothing_is_flooded() {
     assert_eq!(floods(&out).len(), 1);
     assert_eq!(persists(&out).len(), 1);
     assert!(h.ob.state(&id).is_some());
-    // After the window: queued, never flooded.
+    // After the window: held, never flooded.
     h.run_until(7300 * S);
-    let (_, out) = h.send("late");
+    let (late, out) = h.send("late");
     assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&late), Some(OutboxState::Held));
     assert!(floods(&h.advance(24 * 60 * MIN)).is_empty());
     assert!(h.input(OutboxInput::CompanionConnected).is_empty());
+}
+
+#[test]
+fn window_ended_before_the_flood_holds() {
+    let mut h = H::new(&[D1]);
+    h.invite(&[D1], WALL0 + 3600, WALL0 + 7200);
+    let (id, out) = h.send("early");
+    assert!(floods(&out).is_empty());
+    // The normal window timer is armed for valid_from. At that timer the
+    // clock reads past valid_until: the waiting message is held instead of
+    // flooding or staying queued.
+    let timer = h.ob.next_deadline().expect("window timer");
+    let out = h.ob.handle(
+        timer,
+        WALL0 + 7300,
+        OutboxInput::Tick,
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // A correction back inside the window returns it to Queued and floods.
+    let out = h.ob.handle(
+        timer + 1_000,
+        WALL0 + 3600,
+        OutboxInput::Tick,
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(states(&out).contains(&OutboxState::Queued));
+    assert_eq!(floods(&out).len(), 1);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+}
+
+#[test]
+fn window_end_holds_restored_reflood_then_correction_floods() {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    assert_eq!(floods(&out).len(), 1);
+    let recs = persists(&out);
+    let terms = InviteTerms {
+        depots: &[D1],
+        valid_from: WALL0 + 1,
+        valid_until: WALL0 + 5,
+        region: None,
+    };
+    // H::restart_with advances now by 5 s: wall WALL0 + 6, past valid_until.
+    // The restored flood was never confirmed, so it is due its second flood.
+    let out = h.restart_with(&recs, terms, &[]);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // Clock correction back inside the window: Held goes back to Queued and
+    // floods once more.
+    let out = h.ob.handle(
+        h.now,
+        WALL0 + 2,
+        OutboxInput::Tick,
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(states(&out).contains(&OutboxState::Queued));
+    assert_eq!(floods(&out).len(), 1);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+}
+
+/// Holds a never-flooded message past the window end (window 3600 to 7200 s
+/// after WALL0). Returns the harness, the id and the timer instant.
+fn held_never_flooded() -> (H, MessageId, Millis) {
+    let mut h = H::new(&[D1]);
+    h.invite(&[D1], WALL0 + 3600, WALL0 + 7200);
+    let (id, _) = h.send("early");
+    let at = h.now;
+    let out = h.ob.handle(
+        at,
+        WALL0 + 7300,
+        OutboxInput::Tick,
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    (h, id, at)
+}
+
+fn tick_at(h: &mut H, now: Millis, wall: u32) -> Vec<OutboxOutput> {
+    let out =
+        h.ob.handle(now, wall, OutboxInput::Tick, &mut h.paths, &mut h.rng);
+    h.observe(&out);
+    out
+}
+
+#[test]
+fn held_never_flooded_corrected_before_window_start_arms_the_window_timer() {
+    let (mut h, id, at) = held_never_flooded();
+    // Clock corrected to 100 s before the window start: Queued, no flood,
+    // and the window-open timer is armed.
+    let out = tick_at(&mut h, at + 1_000, WALL0 + 3500);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    assert_eq!(h.ob.next_deadline(), Some(at + 1_000 + 100 * S));
+    // Just before the timer: nothing. At the timer: the flood.
+    let out = tick_at(&mut h, at + 1_000 + 100 * S - 1, WALL0 + 3600 - 1);
+    assert!(floods(&out).is_empty());
+    let out = tick_at(&mut h, at + 1_000 + 100 * S, WALL0 + 3600);
+    assert_eq!(floods(&out).len(), 1);
+}
+
+#[test]
+fn try_again_never_flooded_past_window_end_stays_held() {
+    let (mut h, id, at) = held_never_flooded();
+    let wall = WALL0 + 7300;
+    let out = h.ob.handle(
+        at + 1_000,
+        wall,
+        OutboxInput::UserRetry { message: id },
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Held));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    // Nothing later holds or releases it on its own, past the window end.
+    assert!(h.ob.next_deadline().is_none());
+    // A correction back inside the window floods it at once.
+    let out = tick_at(&mut h, at + 2_000, WALL0 + 3600);
+    assert_eq!(floods(&out).len(), 1);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+}
+
+#[test]
+fn try_again_never_flooded_before_window_start_waits_queued_for_the_window() {
+    let (mut h, id, at) = held_never_flooded();
+    let out = h.ob.handle(
+        at + 1_000,
+        WALL0 + 3500,
+        OutboxInput::UserRetry { message: id },
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+    assert_eq!(h.ob.next_deadline(), Some(at + 1_000 + 100 * S));
+    let out = tick_at(&mut h, at + 1_000 + 100 * S, WALL0 + 3600);
+    assert_eq!(floods(&out).len(), 1);
+}
+
+#[test]
+fn restored_never_flooded_message_follows_the_window() {
+    // Window not yet open at restore: Queued with the timer armed.
+    let mut h = H::new(&[D1]);
+    h.invite(&[D1], WALL0 + 3600, WALL0 + 7200);
+    let (id, out) = h.send("early");
+    let recs = persists(&out);
+    let terms = InviteTerms {
+        depots: &[D1],
+        valid_from: WALL0 + 3600,
+        valid_until: WALL0 + 7200,
+        region: None,
+    };
+    let out = h.restart_with(&recs, terms, &[]);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    let t = h.ob.next_deadline().expect("window timer after restore");
+    let out = tick_at(&mut h, t, WALL0 + 3600);
+    assert_eq!(floods(&out).len(), 1);
+    // Window ended at restore: Held; a correction back before the start
+    // returns it to Queued with the timer armed.
+    let mut h = H::new(&[D1]);
+    h.invite(&[D1], WALL0 + 3600, WALL0 + 7200);
+    let (id, out) = h.send("early");
+    let recs = persists(&out);
+    let terms = InviteTerms {
+        depots: &[D1],
+        valid_from: WALL0 + 1,
+        valid_until: WALL0 + 5,
+        region: None,
+    };
+    let out = h.restart_with(&recs, terms, &[]);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    let now = h.now;
+    let out = tick_at(&mut h, now, WALL0);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    assert_eq!(h.ob.next_deadline(), Some(now + S));
+    let out = tick_at(&mut h, now + S, WALL0 + 1);
+    assert_eq!(floods(&out).len(), 1);
 }
 
 #[test]

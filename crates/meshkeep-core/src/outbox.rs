@@ -1067,6 +1067,19 @@ impl Outbox {
         if self.messages[i].phase != Phase::Held {
             return;
         }
+        let m = &self.messages[i];
+        if !m.flooded {
+            // Never flooded: governed only by the send window. Past the end
+            // it stays Held; before the start or inside it goes to Queued.
+            if !self.window_ended(wall) {
+                self.requeue(i, now, wall, out);
+            }
+            return;
+        }
+        if m.reflood && self.in_window(wall) {
+            self.requeue_and_flood(i, now, out);
+            return;
+        }
         self.enter_waiting(i, now, true, out);
         if self.in_window(wall) {
             self.zero_hop(i, now, out);
@@ -1778,6 +1791,10 @@ impl Outbox {
         match m.phase {
             Phase::Queued => {
                 if !m.flooded || m.reflood {
+                    if self.window_ended(wall) {
+                        self.enter_held(i, out);
+                        return true;
+                    }
                     if self.in_window(wall) {
                         self.flood(i, now, out);
                         return true;
@@ -1816,6 +1833,14 @@ impl Outbox {
                 }
             }
             Phase::Held => {
+                if !m.flooded && !self.window_ended(wall) {
+                    self.requeue(i, now, wall, out);
+                    return true;
+                }
+                if m.flooded && m.reflood && self.in_window(wall) {
+                    self.requeue_and_flood(i, now, out);
+                    return true;
+                }
                 if learned
                     && !self.window_ended(wall)
                     && !m.keep_reached(now, wall, self.timers.keep_max)
@@ -2395,6 +2420,26 @@ impl Outbox {
         m.phase = Phase::Held;
         m.timer = None;
         emit_state(m, out);
+    }
+
+    /// A held message that never flooded goes back to Queued; it floods
+    /// now if the clock is inside the window, else the window-open timer
+    /// (armed in `run`) floods it when the window opens.
+    fn requeue(&mut self, i: usize, now: Millis, wall: u32, out: &mut Vec<OutboxOutput>) {
+        if self.in_window(wall) {
+            self.requeue_and_flood(i, now, out);
+        } else {
+            self.messages[i].phase = Phase::Queued;
+            emit_state(&mut self.messages[i], out);
+        }
+    }
+
+    /// A held message that still owes its flood goes back to Queued and
+    /// floods as a new message would.
+    fn requeue_and_flood(&mut self, i: usize, now: Millis, out: &mut Vec<OutboxOutput>) {
+        self.messages[i].phase = Phase::Queued;
+        emit_state(&mut self.messages[i], out);
+        self.flood(i, now, out);
     }
 
     fn enter_stored(&mut self, i: usize, out: &mut Vec<OutboxOutput>) {
