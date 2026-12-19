@@ -502,7 +502,7 @@ impl DepotState {
         self.time.learn(now, t, refresh);
     }
 
-    fn stamp(&self, now: Millis) -> u32 {
+    fn stamp(&mut self, now: Millis) -> u32 {
         self.time.stamp(now)
     }
 }

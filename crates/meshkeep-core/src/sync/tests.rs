@@ -1234,8 +1234,8 @@ fn requests_stamp_exactly_the_largest_depot_time_and_0_after_2_hours() {
     // A larger one in the current epoch raises it, even replayed.
     h.heard(&d.announce_raw(E1, 1, 9500, 5, &[]));
     assert_eq!(h.ms.stamp(h.now), 9500);
-    // Not extrapolated; 0 once learned over 2 hours ago.
-    h.now += 2 * 3_600_000;
+    // Not extrapolated; 0 once learned over 23 hours ago.
+    h.now += 23 * 3_600_000;
     assert_eq!(h.ms.stamp(h.now), 9500);
     h.now += 1;
     assert_eq!(h.ms.stamp(h.now), 0);
@@ -2585,4 +2585,18 @@ fn a_replay_lost_on_air_never_counts_towards_giving_up() {
         }
         assert_eq!(h.ms.lacking().count(), 2, "round {round}: neither given up");
     }
+}
+
+#[test]
+fn a_held_time_over_2_hours_old_is_tried_once_then_0_until_learned_afresh() {
+    let mut t = DepotTime::default();
+    t.learn(0, 7000, true);
+    assert_eq!(t.stamp(2 * 3_600_000), 7000);
+    let late = 3 * 3_600_000;
+    assert_eq!(t.peek(late), 7000);
+    assert_eq!(t.stamp(late), 7000);
+    assert_eq!(t.stamp(late + 1), 0);
+    assert_eq!(t.peek(late + 2), 0);
+    t.learn(late + 3, 7001, true);
+    assert_eq!(t.stamp(late + 4), 7001);
 }
