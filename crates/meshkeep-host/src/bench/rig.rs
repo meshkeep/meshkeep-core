@@ -685,7 +685,9 @@ pub fn open_host_depot(
                 &meshkeep_core::MemberKeys::derive(&meshkeep_core::ChannelSecret(secret)),
                 depot,
             );
-            d.join(format!("{}-{}", hex(&depot.0), hex(&keys.depot[..4])))
+            // A hash of the key, so no key bytes are in a path.
+            let fp = meshkeep_core::content_hash(&keys.depot);
+            d.join(format!("{}-{}", hex(&depot.0), hex(&fp.0[..4])))
         }
         None => {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

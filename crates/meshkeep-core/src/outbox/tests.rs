@@ -1321,18 +1321,18 @@ fn checks_stamp_exactly_the_largest_depot_time_learned() {
 }
 
 #[test]
-fn a_depot_time_learned_over_two_hours_ago_stamps_zero() {
+fn a_depot_time_learned_over_23_hours_ago_stamps_zero() {
     let (mut h, d, mut out) = timed_setup(5000);
     let learned = h.now - h.timers.check0;
     let mut stamps = Vec::new();
-    while h.now < learned + 3 * 3_600_000 {
+    while h.now < learned + 25 * 3_600_000 {
         stamps.push((h.now - learned, d.check_in(&out).unwrap().0.depot_time));
         over_limit_at_zero(&mut h, &out);
         out = next_check(&mut h, &d);
     }
-    assert!(stamps.iter().any(|&(age, _)| age > 2 * 3_600_000));
+    assert!(stamps.iter().any(|&(age, _)| age > 23 * 3_600_000));
     for (age, stamp) in stamps {
-        let want = if age <= 2 * 3_600_000 { 5000 } else { 0 };
+        let want = if age <= 23 * 3_600_000 { 5000 } else { 0 };
         assert_eq!(stamp, want, "age {age}");
     }
 }

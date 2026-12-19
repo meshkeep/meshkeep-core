@@ -1234,8 +1234,8 @@ fn requests_stamp_exactly_the_largest_depot_time_and_0_after_2_hours() {
     // A larger one in the current epoch raises it, even replayed.
     h.heard(&d.announce_raw(E1, 1, 9500, 5, &[]));
     assert_eq!(h.ms.stamp(h.now), 9500);
-    // Not extrapolated; 0 once learned over 2 hours ago.
-    h.now += 2 * 3_600_000;
+    // Not extrapolated; 0 once learned over 23 hours ago.
+    h.now += 23 * 3_600_000;
     assert_eq!(h.ms.stamp(h.now), 9500);
     h.now += 1;
     assert_eq!(h.ms.stamp(h.now), 0);

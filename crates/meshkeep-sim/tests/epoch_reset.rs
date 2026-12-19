@@ -269,3 +269,41 @@ fn recorded_announcements_do_not_move_a_member_after_the_depot_went_back() {
     assert_eq!(news, 0, "recorded announcements changed a message");
     assert_eq!(epoch_of(&w), Some(new), "and the depot is not moved");
 }
+
+#[test]
+fn restored_after_a_three_hour_outage_the_depot_still_takes_a_new_epoch() {
+    // Members held the depot's time for hours; the stamp is the held value
+    // while it is under 24 h old, so a restore after a long outage is seen.
+    let mut w = world();
+    let a = say(&mut w, "one");
+    w.sim.run_for(HOUR).unwrap();
+    assert!(stored(&w, a));
+    let (image, record) = snapshot(&w);
+    let before = epoch_of(&w).unwrap();
+    let b = say(&mut w, "two");
+    w.sim.run_for(HOUR).unwrap();
+    assert!(stored(&w, b));
+
+    // The depot is off the air for 3 hours, then comes back from the snapshot.
+    w.sim.link_both(w.alice, w.depot, LinkCfg::lossy(1.0));
+    w.sim.run_for(3 * HOUR).unwrap();
+    w.sim.link_both(w.alice, w.depot, LinkCfg::perfect());
+    replace_depot(&mut w, depot_node(Some(image), record));
+    reaches_stored(&mut w, "after the outage and restore");
+    assert_ne!(epoch_of(&w).unwrap(), before);
+}
+
+#[test]
+fn rebooting_a_live_depot_never_changes_its_epoch() {
+    // No wall clock anywhere: only the store's ceilings carry time across a
+    // restart.
+    let mut w = world();
+    history(&mut w);
+    let epoch = epoch_of(&w).unwrap();
+    for k in 0..5 {
+        let (image, record) = snapshot(&w);
+        replace_depot(&mut w, depot_node(Some(image), record));
+        reaches_stored(&mut w, &format!("after reboot {k}"));
+        assert_eq!(epoch_of(&w), Some(epoch), "reboot {k}");
+    }
+}

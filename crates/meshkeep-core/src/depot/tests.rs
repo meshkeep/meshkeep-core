@@ -1401,14 +1401,72 @@ fn persist_record_round_trip_and_newer_version() {
         slot: 3,
         epoch: StoreEpoch(0xbeef),
         earlier: heapless::Vec::from_slice(&[StoreEpoch(1), StoreEpoch(2)]).unwrap(),
+        rollback_at: 4242,
     };
     let b = p.to_bytes();
-    assert_eq!(b.len(), 9);
+    assert_eq!(b.len(), 13);
     assert_eq!(DepotPersist::from_bytes(&b).unwrap(), p);
     let mut newer = b.clone();
-    newer[0] = 2;
+    newer[0] = 3;
     assert_eq!(DepotPersist::from_bytes(&newer), Err(Error::UnknownVersion));
-    assert_eq!(DepotPersist::from_bytes(&b[..8]), Err(Error::BadLength));
+    assert_eq!(DepotPersist::from_bytes(&b[..12]), Err(Error::BadLength));
+    // A version 1 record has no rollback time.
+    let v1 = [1u8, 3, 0xef, 0xbe, 2, 1, 0, 2, 0];
+    let old = DepotPersist::from_bytes(&v1).unwrap();
+    assert_eq!(
+        (old.slot, old.epoch, old.rollback_at),
+        (3, StoreEpoch(0xbeef), 0)
+    );
+    assert_eq!(old.earlier.len(), 2);
+}
+
+#[test]
+fn the_hourly_limit_is_saved_with_the_epoch_and_survives_a_restart() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let list = Op::List { since: 0, max: 4 };
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let ahead = stamp(now) + 3 * 3600;
+    let first = d.epoch().unwrap();
+    d.on_raw(
+        now,
+        &request(1, ahead, first, list.clone(), &reply),
+        &mut rng,
+    );
+    // Not counted until the epoch is in use: the record offered carries it.
+    assert!(d.persist().unwrap().rollback_at > 0);
+    d.persist_done(now, true, &mut rng);
+    let second = d.epoch().unwrap();
+
+    // Power cycle ten minutes later: the limit is still in force.
+    let (mut store, persisted) = d.into_parts();
+    let persisted = DepotPersist::from_bytes(&persisted.unwrap().to_bytes()).unwrap();
+    assert!(persisted.rollback_at > 0);
+    assert_eq!(store.restart(), Recovery::Intact);
+    let mut d = Depot::new(keys(), vec![], store, Some(persisted)).unpaced();
+    let t = 10 * MIN;
+    d.on_tick(t, &mut rng);
+    let ahead = d.running_secs() + 3 * 3600;
+    let out = d.on_raw(t, &request(2, ahead, second, list, &reply), &mut rng);
+    assert!(!out.contains(&DepotOutput::Persist), "{out:?}");
+    assert_eq!(d.epoch(), Some(second));
+}
+
+#[test]
+fn a_failed_epoch_write_does_not_start_the_hourly_limit() {
+    let mut rng = rng();
+    let (mut d, _) = with_three(&mut rng);
+    let list = Op::List { since: 0, max: 4 };
+    let reply = path(&[1, 2]);
+    let now = 10 * S;
+    let ahead = stamp(now) + 3 * 3600;
+    let first = d.epoch().unwrap();
+    d.on_raw(now, &request(1, ahead, first, list, &reply), &mut rng);
+    // The write fails: the depot has no epoch in use yet, and no limit.
+    d.persist_done(now, false, &mut rng);
+    assert_eq!(d.epoch(), None);
+    assert_eq!(d.rollback_at, 0);
 }
 
 // ----- area push -----

@@ -93,7 +93,7 @@ pub const MAX_BATCHES: usize = 4;
 pub const MAX_NEED_ROUNDS: u8 = 3;
 
 /// Keyed record format version.
-const PERSIST_VERSION: u8 = 1;
+const PERSIST_VERSION: u8 = 2;
 /// Longest stored payload, so that it can be replayed.
 const MAX_STORED: usize = link::replay::MAX_PAYLOAD;
 /// Most announcements one announcer round makes: zero-hop plus one per
@@ -168,11 +168,16 @@ pub struct DepotPersist {
     pub slot: Slot,
     pub epoch: StoreEpoch,
     pub earlier: heapless::Vec<StoreEpoch, MAX_EARLIER_EPOCHS>,
+    /// Running time in seconds of the last change of epoch forced by a
+    /// request from the future, written with that epoch; 0 for none. Version
+    /// 1 records have none.
+    pub rollback_at: u32,
 }
 
 impl DepotPersist {
-    /// `version (1) || slot (1) || epoch (2) || n (1) || earlier (2n)`.
-    pub fn to_bytes(&self) -> heapless::Vec<u8, { 5 + 2 * MAX_EARLIER_EPOCHS }> {
+    /// `version (1) || slot (1) || epoch (2) || n (1) || earlier (2n) ||
+    /// rollback_at (4)`; version 1 has no `rollback_at`.
+    pub fn to_bytes(&self) -> heapless::Vec<u8, { 9 + 2 * MAX_EARLIER_EPOCHS }> {
         let mut out = heapless::Vec::new();
         // The capacity covers the longest record.
         let _ = out.push(PERSIST_VERSION);
@@ -182,6 +187,7 @@ impl DepotPersist {
         for e in &self.earlier {
             let _ = out.extend_from_slice(&e.0.to_le_bytes());
         }
+        let _ = out.extend_from_slice(&self.rollback_at.to_le_bytes());
         out
     }
 
@@ -201,17 +207,25 @@ impl DepotPersist {
         if n > MAX_EARLIER_EPOCHS {
             return Err(Error::TooLong);
         }
-        if rest.len() != 4 + 2 * n {
+        let tail = if version >= 2 { 4 } else { 0 };
+        if rest.len() != 4 + 2 * n + tail {
             return Err(Error::BadLength);
         }
+        let rollback_at = if version >= 2 {
+            let t = &rest[4 + 2 * n..];
+            u32::from_le_bytes([t[0], t[1], t[2], t[3]])
+        } else {
+            0
+        };
         let mut earlier = heapless::Vec::new();
-        for c in rest[4..].chunks_exact(2) {
+        for c in rest[4..4 + 2 * n].chunks_exact(2) {
             let _ = earlier.push(StoreEpoch(u16::from_le_bytes([c[0], c[1]])));
         }
         Ok(Self {
             slot: rest[0],
             epoch: StoreEpoch(u16::from_le_bytes([rest[1], rest[2]])),
             earlier,
+            rollback_at,
         })
     }
 }
@@ -271,8 +285,10 @@ pub struct Depot<S: Store> {
     persist_failures: u8,
     persist_retry_at: Option<Millis>,
     /// Running time of the last change of epoch forced by a request from the
-    /// future. RAM only.
-    rollback_at: Option<u32>,
+    /// future, 0 for none: durable, written with that epoch.
+    rollback_at: u32,
+    /// The same, for the pending epoch, until it is in use.
+    pending_rollback_at: Option<u32>,
     /// The last send counter value used or skipped in this epoch.
     send: u32,
     state: DepotState,
@@ -316,6 +332,7 @@ impl<S: Store> Depot<S> {
         let mut d = Self::with_slot(keys, area_paths, store, slot);
         if let Some(p) = &persisted {
             d.earlier = p.earlier.clone();
+            d.rollback_at = p.rollback_at;
         }
         d.restored = persisted;
         d
@@ -345,7 +362,8 @@ impl<S: Store> Depot<S> {
             persist_stale: false,
             persist_failures: 0,
             persist_retry_at: None,
-            rollback_at: None,
+            rollback_at: 0,
+            pending_rollback_at: None,
             send: 0,
             state: DepotState::Running,
             stuck_retry_at: None,
@@ -484,6 +502,7 @@ impl<S: Store> Depot<S> {
             slot: self.slot,
             epoch,
             earlier: self.earlier.clone(),
+            rollback_at: self.pending_rollback_at.unwrap_or(self.rollback_at),
         })
     }
 
@@ -721,6 +740,9 @@ impl<S: Store> Depot<S> {
                 self.pending = None;
                 self.pending_saved = false;
                 self.epoch = Some(e);
+                if let Some(t) = self.pending_rollback_at.take() {
+                    self.rollback_at = t;
+                }
                 // Arm the idle timer now, so a quiet depot has a deadline.
                 if self.announcer.next_deadline().is_none() {
                     let _ = self.announcer.poll(now, |_| Vec::new());
@@ -1130,14 +1152,12 @@ impl<S: Store> Depot<S> {
         if self.pending.is_some() || self.state == DepotState::Stuck {
             return;
         }
-        if self
-            .rollback_at
-            .is_some_and(|t| now_s.saturating_sub(t) < ROLLBACK_GAP_S)
-        {
+        if self.rollback_at != 0 && now_s.saturating_sub(self.rollback_at) < ROLLBACK_GAP_S {
             return;
         }
-        self.rollback_at = Some(now_s);
         self.new_epoch(rng, out);
+        // Written with the new epoch; counted only once that is in use.
+        self.pending_rollback_at = Some(now_s.max(1));
     }
 
     /// Answers a fresh request. True if it was answered in a way that

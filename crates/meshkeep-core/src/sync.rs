@@ -26,7 +26,7 @@
 //! **Depot time.** Requests are stamped with exactly the largest depot time
 //! learned from MAC-verified announcements in the current confirmed epoch and
 //! from statuses answering this member's tags, or 0 when none is held or it
-//! was learned over 2 hours ago by the local clock. A confirmed new epoch
+//! was learned over 23 hours ago by the local clock. A confirmed new epoch
 //! replaces the value with the reply's. A list carries no depot time, so a
 //! list that confirms an epoch replaces it with the time the confirming list
 //! was stamped with, which that depot reported and has now answered.
@@ -76,8 +76,11 @@ use crate::time::{Millis, jitter};
 use crate::types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
 
 /// A depot time learned longer ago than this, by the local clock, is not
-/// used: requests are stamped 0 (wire format, Request freshness).
-pub const DEPOT_TIME_TTL: Millis = 2 * 3_600_000;
+/// used: requests are stamped 0 (wire format, Request freshness). Under 24 h
+/// because a depot drops a stamp over 24 h old without a status; a held value
+/// older than 2 h is answered with a code 1 status like a stamp of 0, and one
+/// ahead of the depot's clock shows the depot went back.
+pub const DEPOT_TIME_TTL: Millis = 23 * 3_600_000;
 /// Confirmed epochs remembered per depot, current last.
 pub const MAX_EPOCHS: usize = 8;
 /// Held packet prefixes remembered (the packet heard and its attempt 0).
@@ -239,7 +242,7 @@ impl DepotTime {
     }
 
     /// What to stamp a request with: exactly the value held, never
-    /// extrapolated, or 0 if there is none or it was learned over 2 hours
+    /// extrapolated, or 0 if there is none or it was learned over 23 hours
     /// ago.
     pub fn stamp(&self, now: Millis) -> u32 {
         match self.value {
