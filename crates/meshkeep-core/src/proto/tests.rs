@@ -2512,6 +2512,33 @@ fn event_reader_duplicates_part_zero_and_resync() {
 }
 
 #[test]
+fn event_reader_later_sequence_sets_resync_without_yielding() {
+    let mut r = EventReader::new(3);
+    let later = frames_for(4, b"later", 165);
+    let mut got = Vec::new();
+    for f in &later {
+        if let Some(ev) = r.on_frame(f) {
+            got.push(ev);
+        }
+    }
+    assert!(got.is_empty());
+    assert!(r.needs_resync());
+    assert_eq!(r.next_sequence(), 3);
+    // Restarting at the cursor clears the flag and accepts the expected event.
+    r.reset(3);
+    assert!(!r.needs_resync());
+    let expected = frames_for(3, b"current", 165);
+    let mut out = None;
+    for f in &expected {
+        if let Some(ev) = r.on_frame(f) {
+            out = Some(ev);
+        }
+    }
+    assert_eq!(out, Some((3, b"current".to_vec())));
+    assert_eq!(r.next_sequence(), 4);
+}
+
+#[test]
 fn event_reader_gap_restarts_at_new_journal_first_sequence() {
     let first_events = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
     let j1 = journal(64 * 1024, 0x5eed_0318_0000_0011);
@@ -2595,6 +2622,44 @@ fn event_reader_torn_event_never_skips_the_next_one() {
         collect_pushes(&mut h)
     };
     let got = feed_pushes(&frames2, &mut reader);
+    assert_eq!(got, vec![(0, first), (1, second)]);
+    assert_eq!(reader.next_sequence(), 2);
+}
+
+#[test]
+fn event_reader_dropped_event_never_yields_the_next_one() {
+    let first = vec![0x5A; 200];
+    let second = vec![0x6B; 150];
+    let j = journal(64 * 1024, 0x5eed_0318_0000_0015);
+    j.append(&first).unwrap();
+    j.append(&second).unwrap();
+    let info = j.info();
+    let mut h = member_server();
+    h.s.set_journal(j);
+    h.hello(0, 1, Transport::Serial, 64);
+    let mut c = Client::new(64, 0x68);
+    let (status, reply) = read_events_reply(&mut h, &mut c, info.id, 0);
+    assert_eq!(status, OK);
+    let frames = collect_pushes(&mut h);
+    // Sequence 0 has four parts at F 64; sequence 1 has three.
+    assert_eq!(frames.len(), 7);
+    assert!(frames[..4].iter().all(|f| push_parts(f).0 == 0));
+    assert!(frames[4..].iter().all(|f| push_parts(f).0 == 1));
+
+    let mut reader = EventReader::new(0);
+    reader.restart(status, &reply);
+    // Every part of event 0 is lost; event 1 arrives whole.
+    let got = feed_pushes(&frames[4..], &mut reader);
+    assert!(got.is_empty());
+    assert!(reader.needs_resync());
+    assert_eq!(reader.next_sequence(), 0);
+
+    // Resync from next_sequence() replays both events in order.
+    let (status2, reply2) = read_events_reply(&mut h, &mut c, info.id, reader.next_sequence());
+    assert_eq!(status2, OK);
+    reader.restart(status2, &reply2);
+    assert!(!reader.needs_resync());
+    let got = feed_pushes(&collect_pushes(&mut h), &mut reader);
     assert_eq!(got, vec![(0, first), (1, second)]);
     assert_eq!(reader.next_sequence(), 2);
 }
