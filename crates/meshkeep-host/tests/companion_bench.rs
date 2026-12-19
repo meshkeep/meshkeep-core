@@ -76,14 +76,25 @@ fn air() -> FakeAir {
     air
 }
 
-async fn go<S: Scenario>(mut scn: S, air: &FakeAir, tag: &str) -> (Outcome, String) {
-    let clock = FakeClock::new();
+async fn go<S: Scenario>(scn: S, air: &FakeAir, tag: &str) -> (Outcome, String) {
+    go_clocked(scn, &bench(), air, &FakeClock::new(), tag).await
+}
+
+/// One scenario run on `bench` and `air`, on a clock that later runs on the
+/// same boards share, as the host clock does on the real bench.
+async fn go_clocked<S: Scenario>(
+    mut scn: S,
+    bench: &BenchFile,
+    air: &FakeAir,
+    clock: &FakeClock,
+    tag: &str,
+) -> (Outcome, String) {
     let dir = temp_dir(tag);
     let r = drive(
-        &clock,
+        clock,
         run(
             &mut scn,
-            &bench(),
+            bench,
             air.clone(),
             clock.clone(),
             true,
@@ -351,26 +362,8 @@ fn host_depot_air() -> FakeAir {
     air
 }
 
-async fn go_host<S: Scenario>(mut scn: S, air: &FakeAir, tag: &str) -> (Outcome, String) {
-    let clock = FakeClock::new();
-    let dir = temp_dir(tag);
-    let r = drive(
-        &clock,
-        run(
-            &mut scn,
-            &host_depot_bench(),
-            air.clone(),
-            clock.clone(),
-            true,
-            &dir,
-            &mut Vec::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
-    let _ = fs::remove_dir_all(&dir);
-    (r, notes)
+async fn go_host<S: Scenario>(scn: S, air: &FakeAir, tag: &str) -> (Outcome, String) {
+    go_clocked(scn, &host_depot_bench(), air, &FakeClock::new(), tag).await
 }
 
 #[tokio::test]
@@ -729,4 +722,86 @@ async fn c2_refuses_to_reconnect_after_reset_off_the_bench_settings() {
         after.iter().all(|c| matches!(*c, 1 | 22)),
         "frames after reset: {after:?}\n{notes}"
     );
+}
+
+// Spec #343: runs repeated on the same boards without reflashing, on one
+// host clock. Each run builds a new host depot; the companion keeps its
+// member state from the run before.
+
+#[tokio::test]
+async fn c1_repeated_passes_with_a_host_depot() {
+    let air = host_depot_air();
+    let clock = FakeClock::new();
+    let data = temp_dir("c1hostrepdata");
+    for k in 0..3u32 {
+        let (r, notes) = go_clocked(
+            C1::new(RUN + 100 * k, invite()).with_host_depot_dir(data.clone()),
+            &host_depot_bench(),
+            &air,
+            &clock,
+            "c1hostrep",
+        )
+        .await;
+        assert_eq!(r, Outcome::Ran(Verdict::Pass), "run {k}\n{notes}");
+    }
+}
+
+#[tokio::test]
+async fn c1_after_c2_passes_with_a_host_depot() {
+    let air = host_depot_air();
+    let clock = FakeClock::new();
+    let bench = host_depot_bench();
+    let data = temp_dir("c2hostrepdata");
+    let (r, notes) = go_clocked(
+        C2::new(RUN, invite()).with_host_depot_dir(data.clone()),
+        &bench,
+        &air,
+        &clock,
+        "c2hostrep",
+    )
+    .await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let (r, notes) = go_clocked(
+        C1::new(RUN + 300, invite()),
+        &bench,
+        &air,
+        &clock,
+        "c1hostrep2",
+    )
+    .await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+}
+
+#[tokio::test]
+async fn c1_repeated_passes_with_a_cli_depot() {
+    let air = air();
+    let clock = FakeClock::new();
+    for k in 0..3u32 {
+        let (r, notes) = go_clocked(
+            C1::new(RUN + 100 * k, invite()),
+            &bench(),
+            &air,
+            &clock,
+            "c1rep",
+        )
+        .await;
+        assert_eq!(r, Outcome::Ran(Verdict::Pass), "run {k}\n{notes}");
+    }
+}
+
+#[tokio::test]
+async fn c2_repeated_passes_with_a_cli_depot() {
+    let air = air();
+    let clock = FakeClock::new();
+    for k in 0..5u32 {
+        let (r, notes) = go_clocked(
+            C2::new(RUN + 300 * k, invite()),
+            &bench(),
+            &air,
+            &clock,
+            "c2rep",
+        )
+        .await;
+        assert_eq!(r, Outcome::Ran(Verdict::Pass), "run {k}\n{notes}");
+    }
 }

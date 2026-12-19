@@ -9,6 +9,8 @@
 //! Nothing here transmits except through [`Nodes::send_raw`], which re-reads the sender's radio
 //! settings and refuses off the bench settings.
 
+use std::io;
+
 use meshkeep_companion::Event;
 use meshkeep_core::record::{self, Content, RecordHeader};
 use meshkeep_core::{ChannelSecret, MemberKeys, RawPacket};
@@ -531,25 +533,78 @@ impl<K: Connector, C: HostClock> Drop for LinkSession<'_, K, C> {
     }
 }
 
+/// Files of the host depot's state in its data directory: the store log,
+/// its keyed record and the channel record, as `mkhost depot` keeps them.
+const HOST_DEPOT_STORE: &str = "store.img";
+const HOST_DEPOT_KEYED: &str = "store.keyed";
+const HOST_DEPOT_PERSIST: &str = "channel.persist";
+/// 16 segments of 64 KB: plenty for bench runs.
+const HOST_DEPOT_BLOCKS: u32 = 16;
+
 /// A host depot machine driven over a stock companion by a scenario.
+///
+/// Its store, keyed record and channel record live in a data directory that
+/// later runs reopen, as a real depot keeps them across restarts: the same
+/// store epoch, send counters above the last run's, and the packets held.
+/// A depot rebuilt empty for each run would be a depot that lost its store
+/// (spec #343): a companion that accepted its announcements before ignores
+/// the new ones as replays, or, in a new epoch, waits up to 10 minutes to
+/// confirm it.
 pub struct HostDepot {
-    depot: meshkeep_core::depot::Depot<meshkeep_core::depot::store::MemStore>,
-    record: Option<meshkeep_core::depot::DepotPersist>,
+    depot: meshkeep_core::depot::Depot<crate::filestore::FileStore>,
+    persist_path: std::path::PathBuf,
     rng: super::fake::TestRng,
 }
 
 impl HostDepot {
-    pub fn new(secret: [u8; 16], depot: meshkeep_core::DepotId) -> Self {
+    /// Opens (or creates) the depot's state in `data`. `seed` seeds its
+    /// random source; the run's time keeps every run's draws apart.
+    pub fn open(
+        secret: [u8; 16],
+        depot: meshkeep_core::DepotId,
+        data: &std::path::Path,
+        seed: u64,
+    ) -> Result<Self, BenchError> {
+        std::fs::create_dir_all(data)?;
         let keys = meshkeep_core::DepotChannelKeys::for_depot(
             &meshkeep_core::MemberKeys::derive(&meshkeep_core::ChannelSecret(secret)),
             depot,
         );
-        let store = meshkeep_core::depot::store::MemStore::new(40, 4096).expect("host depot store");
-        Self {
-            depot: meshkeep_core::depot::Depot::new(keys, Vec::new(), store, None),
-            record: None,
-            rng: super::fake::TestRng(0x51a7_c0de_0000_0018),
-        }
+        let mut rng = super::fake::TestRng(0x51a7_c0de_0000_0018 ^ (seed << 16));
+        let ids = {
+            let mut x = rand_core::RngCore::next_u64(&mut rng) | 1;
+            move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 16) as u32
+            }
+        };
+        let (store, _) = crate::filestore::FileStore::open_keyed(
+            &data.join(HOST_DEPOT_STORE),
+            &data.join(HOST_DEPOT_KEYED),
+            crate::filestore::Config::host(HOST_DEPOT_BLOCKS),
+            Box::new(ids),
+        )?;
+        let persist_path = data.join(HOST_DEPOT_PERSIST);
+        let persisted = match std::fs::read(&persist_path) {
+            Ok(b) => Some(
+                meshkeep_core::depot::DepotPersist::from_bytes(&b).map_err(|_| {
+                    BenchError::Config(format!(
+                        "host depot record {} is unreadable: delete {} and run again",
+                        persist_path.display(),
+                        data.display()
+                    ))
+                })?,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            depot: meshkeep_core::depot::Depot::new(keys, Vec::new(), store, persisted),
+            persist_path,
+            rng,
+        })
     }
 
     fn apply(
@@ -563,8 +618,11 @@ impl HostDepot {
             for o in std::mem::take(&mut work) {
                 match o {
                     meshkeep_core::depot::DepotOutput::Persist => {
-                        self.record = self.depot.persist();
-                        next.extend(self.depot.persist_done(now, true, &mut self.rng));
+                        let ok = self.depot.persist().is_some_and(|rec| {
+                            crate::depot_cmd::write_atomic(&self.persist_path, &rec.to_bytes())
+                                .is_ok()
+                        });
+                        next.extend(self.depot.persist_done(now, ok, &mut self.rng));
                     }
                     meshkeep_core::depot::DepotOutput::Transmit { raw, .. } => {
                         out.push(raw.to_vec())
@@ -596,6 +654,32 @@ impl HostDepot {
     pub fn next_deadline(&self) -> Option<u64> {
         self.depot.next_deadline()
     }
+}
+
+/// Opens the host depot in its depot ID's directory under `dir`, or in a new
+/// directory for this run under the system temporary directory when none is
+/// given.
+pub fn open_host_depot(
+    dir: Option<&std::path::Path>,
+    secret: [u8; 16],
+    depot: meshkeep_core::DepotId,
+    run: u32,
+) -> Result<HostDepot, BenchError> {
+    let dir = match dir {
+        Some(d) => d.join(hex(&depot.0)),
+        None => {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let fresh = std::env::temp_dir().join(format!(
+                "mkhost-depot-{}-{}-{run}-{}",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                hex(&depot.0)
+            ));
+            let _ = std::fs::remove_dir_all(&fresh);
+            fresh
+        }
+    };
+    HostDepot::open(secret, depot, &dir, u64::from(run))
 }
 
 /// Raw bytes of a message id (18 bytes).

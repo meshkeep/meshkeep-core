@@ -351,6 +351,35 @@ impl Backend for MkBackend<'_> {
                         return Err(-8);
                     }
                 }
+                // Joining a channel already joined keeps its member, as the
+                // firmware does (invite_changed): sync and outbox state,
+                // RAM-only counters included, carry over.
+                if let Some(m) = self.member.as_mut() {
+                    m.invite_changed(now, invite_terms(&invite), &mut *self.rng)
+                        .map_err(|e| core_error_code(&e))?;
+                    self.storage
+                        .lock()
+                        .unwrap()
+                        .records
+                        .insert(invite_record_key(hash), {
+                            let mut v = vec![1u8];
+                            v.extend_from_slice(invite.to_text().as_bytes());
+                            v
+                        });
+                    append_event(
+                        &self.journal,
+                        &ApiEvent::Channel {
+                            channel: Some(hash),
+                            invite_version: invite.version,
+                            valid_from: invite.valid_from,
+                            valid_until: invite.valid_until,
+                            depots: invite.depots.to_vec(),
+                            name: String::from(invite.event_name.as_str()),
+                        },
+                    );
+                    *self.invite = Some(invite);
+                    return Ok(());
+                }
                 let mut cfg = MemberConfig::new(
                     MemberKeys::derive(&invite.secret),
                     [
