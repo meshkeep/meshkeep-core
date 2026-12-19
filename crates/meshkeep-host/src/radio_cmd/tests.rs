@@ -16,8 +16,8 @@ use meshkeep_core::outbox::OutboxState;
 use meshkeep_core::proto::journal::JournalStore;
 use meshkeep_core::proto::{
     Backend, CFG_INVITE, CFG_REMOVE_CHANNEL, CMD_APP_START, CMD_DEVICE_QUERY, CMD_MESHKEEP, Config,
-    DepotInfo, HelloInfo, JournalHandle, OP_COMMAND, OP_HELLO, OP_SET_CLOCK, PUSH_CODE_MESHKEEP,
-    PUSH_EVENT, Rx, Server, StatusInfo, Transport as CoreTransport,
+    DepotInfo, HelloInfo, JournalHandle, OP_COMMAND, OP_HELLO, OP_READ_EVENTS, OP_SET_CLOCK,
+    PUSH_CODE_MESHKEEP, PUSH_EVENT, Rx, Server, StatusInfo, Transport as CoreTransport,
 };
 use meshkeep_core::{ChannelSecret, DepotId, Invite};
 use rand_core::{CryptoRng, RngCore};
@@ -238,6 +238,9 @@ struct Shared {
     heard_during_hello: bool,
     drop_push: Option<(u32, u8)>,
     eof_when_empty: bool,
+    drop_reply_op: Option<u8>,
+    read_events_calls: u32,
+    gap_on_read_events: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -279,6 +282,9 @@ impl FakeRadio {
             heard_during_hello: false,
             drop_push: None,
             eof_when_empty: false,
+            drop_reply_op: None,
+            read_events_calls: 0,
+            gap_on_read_events: None,
         })))
     }
 
@@ -322,6 +328,14 @@ impl FakeRadio {
         self.0.lock().unwrap().eof_when_empty = v;
     }
 
+    fn drop_replies_for_op(&self, op: u8) {
+        self.0.lock().unwrap().drop_reply_op = Some(op);
+    }
+
+    fn gap_on_read_events_call(&self, call: u32) {
+        self.0.lock().unwrap().gap_on_read_events = Some(call);
+    }
+
     fn member_calls(&self) -> Vec<(u8, Vec<u8>)> {
         self.0.lock().unwrap().node.member_calls.clone()
     }
@@ -360,11 +374,27 @@ impl Transport for FakeRadio {
             let shared = &mut *s;
             shared.mono += 1000;
             let now = meshkeep_core::Now::new(shared.mono, None);
+            let owned: Vec<u8>;
+            let dispatch =
+                if frame.len() >= 2 && frame[0] == CMD_MESHKEEP && frame[1] == OP_READ_EVENTS {
+                    shared.read_events_calls += 1;
+                    if shared.gap_on_read_events == Some(shared.read_events_calls) {
+                        let id = shared.node.journal.info().id;
+                        let mut v = frame.to_vec();
+                        v[3..7].copy_from_slice(&id.wrapping_add(1).to_le_bytes());
+                        owned = v;
+                        &owned
+                    } else {
+                        frame
+                    }
+                } else {
+                    frame
+                };
             let rx = shared.server.rx(
                 now,
                 CoreTransport::Serial,
                 1,
-                frame,
+                dispatch,
                 &mut shared.node,
                 &mut shared.rng,
             );
@@ -398,10 +428,10 @@ impl Transport for FakeRadio {
             }
             while let Some(r) = shared.server.poll() {
                 let rframe = r.frame;
-                if shared.drop_command_replies
-                    && rframe.len() >= 2
+                if rframe.len() >= 2
                     && rframe[0] == RESP_CODE_MESHKEEP
-                    && rframe[1] == OP_COMMAND
+                    && (shared.drop_reply_op == Some(rframe[1])
+                        || (shared.drop_command_replies && rframe[1] == OP_COMMAND))
                 {
                     continue;
                 }
@@ -1138,6 +1168,65 @@ async fn watch_prints_cursor_on_cancel() {
     let text = String::from_utf8(buf).unwrap();
     let lines: Vec<String> = text.lines().map(String::from).collect();
     assert_eq!(lines, vec![format!("cursor {:08x}:{}", info.id, info.next)]);
+}
+
+#[tokio::test]
+async fn watch_first_read_events_error_prints_from_journal_cursor() {
+    let radio = FakeRadio::new_radio();
+    radio.drop_replies_for_op(OP_READ_EVENTS);
+    let (result, lines) = run(
+        &["watch", "--port", "test", "--from", "abcd1234:7"],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(lines, vec!["cursor abcd1234:7"]);
+}
+
+#[tokio::test]
+async fn watch_gap_during_resync_prints_gap_line() {
+    let radio = FakeRadio::new_radio();
+    let journal = radio.journal();
+    journal
+        .append(
+            &Event::ChannelRemoved {
+                channel: Some(0xa3),
+            }
+            .encode(),
+        )
+        .unwrap();
+    let big = Event::Heard {
+        channel: Some(0xa3),
+        received: WALL0,
+        payload: vec![0x5a; 300],
+    };
+    assert!(big.encode().len() > 165);
+    journal.append(&big.encode()).unwrap();
+    radio.drop_push_part(1, 0);
+    radio.gap_on_read_events_call(2);
+    let info = journal.info();
+    let from_arg = format!("{:08x}:0", info.id);
+    let (code, lines) = run(
+        &["watch", "--port", "test", "--from", &from_arg, "--for", "1"],
+        &radio,
+        AutoClock::new(),
+        SEED_SEND,
+    )
+    .await;
+    assert_eq!(code.unwrap(), 0);
+    assert_ascii(&lines);
+    assert_eq!(lines[0], "seq 0 ch a3 channel removed");
+    assert_eq!(
+        lines[1],
+        format!("gap: journal {:08x} from {}", info.id, info.first)
+    );
+    assert!(lines.iter().skip(2).any(|l| l.starts_with("seq 1 ")));
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!("cursor {:08x}:{}", info.id, info.next)
+    );
 }
 
 #[tokio::test]

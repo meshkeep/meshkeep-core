@@ -30,7 +30,8 @@ use crate::client_cmd::clean;
 use crate::clock::{MonotonicClock, Time};
 use crate::depot_cmd::{CmdError, Link, OsRng, hex, unhex};
 
-/// How long `report` waits between frames before giving up on `ReportDone`.
+/// Whole-report limit: how long `report` waits in total for `ReportDone`
+/// after sending `ReportState`. Not a per-frame timeout.
 const REPORT_TIMEOUT_MS: Millis = 5_000;
 
 /// `mkhost radio --help`.
@@ -782,12 +783,11 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         out: &mut dyn Write,
         cancel: F,
     ) -> Result<i32, Fail> {
-        let hello_id = self.hello.journal_id;
-        let (jid, cursor) = from.unwrap_or((hello_id, self.hello.next_sequence));
+        let (jid, cursor) = from.unwrap_or((self.hello.journal_id, self.hello.next_sequence));
         let (status, reply) = match self.read_events_status(jid, cursor).await {
             Ok(v) => v,
             Err(e) => {
-                let _ = writeln!(out, "cursor {hello_id:08x}:{cursor}");
+                let _ = writeln!(out, "cursor {jid:08x}:{cursor}");
                 return Err(e);
             }
         };
@@ -897,6 +897,7 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         self.require_ok(ex).await?;
 
         let clock = self.clock.clone();
+        // One deadline for the whole report, not reset by earlier events.
         let mut sleep = pin!(clock.sleep_ms(REPORT_TIMEOUT_MS));
         loop {
             let frame = if let Some(f) = self.pushes.pop_front() {
