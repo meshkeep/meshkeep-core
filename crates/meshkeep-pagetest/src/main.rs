@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex};
 
 use meshkeep_core::Now;
 use meshkeep_core::depot::DepotChannelRecord;
-use meshkeep_core::proto::{Backend, ChannelRead, Config, DepotInfo, HelloInfo, Server, Transport};
+use meshkeep_core::proto::{
+    Backend, ChannelRead, Config, DepotInfo, HelloInfo, Server, StatusInfo, Transport,
+};
 use rand_core::{CryptoRng, RngCore};
 use tungstenite::protocol::{Role, WebSocket};
 use tungstenite::{Message, handshake::derive_accept_key};
@@ -94,6 +96,10 @@ impl Backend for Node {
             event_version: 1,
             ..HelloInfo::default()
         }
+    }
+
+    fn status(&self) -> StatusInfo {
+        StatusInfo::default()
     }
 
     fn depot_info(&self) -> DepotInfo {

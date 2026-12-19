@@ -781,6 +781,12 @@ int32_t mk_proto_poll(mk_core *c,
 int32_t mk_proto_session_end(mk_core *c, uint8_t transport, uint8_t client);
 
 /*
+ Takes the Meshkeep wall clock time set by `SET_CLOCK`, once after each
+ `SET_CLOCK`: returns 1 and writes Unix seconds, or 0 when none is waiting.
+ */
+int32_t mk_clock_take(mk_core *c, uint32_t *unix_s);
+
+/*
  The depot settings in effect: ESP-NOW 0 off or 1 on, and its channel 1 to
  13; both 0 without `MK_FEATURE_ESPNOW`. Read again after each
  `DEPOT_SETTINGS` reply: they take effect at once.

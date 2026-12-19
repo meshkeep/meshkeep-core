@@ -42,6 +42,7 @@ impl CryptoRng for Xorshift {}
 #[derive(Default)]
 struct Fake {
     chans: Vec<Vec<u8>>,
+    status: StatusInfo,
 }
 
 impl Backend for Fake {
@@ -58,6 +59,9 @@ impl Backend for Fake {
             first_sequence: 5,
             next_sequence: 9,
         }
+    }
+    fn status(&self) -> StatusInfo {
+        self.status
     }
     fn depot_info(&self) -> DepotInfo {
         DepotInfo {
@@ -139,8 +143,12 @@ impl H {
     }
 
     fn rx(&mut self, t: Millis, client: u8, tr: Transport, frame: &[u8]) -> Rx {
+        self.rx_at(at(t), client, tr, frame)
+    }
+
+    fn rx_at(&mut self, now: Now, client: u8, tr: Transport, frame: &[u8]) -> Rx {
         self.s
-            .rx(at(t), tr, client, frame, &mut self.b, &mut self.rng)
+            .rx(now, tr, client, frame, &mut self.b, &mut self.rng)
     }
 
     /// Answers every record write `ok`; returns how many.
@@ -158,8 +166,12 @@ impl H {
 
     /// Sends one frame, writes what it asks, and returns the reply.
     fn ask(&mut self, t: Millis, client: u8, tr: Transport, frame: &[u8]) -> Vec<u8> {
-        assert_eq!(self.rx(t, client, tr, frame), Rx::Meshkeep);
-        self.persist(t, true);
+        self.ask_at(at(t), client, tr, frame)
+    }
+
+    fn ask_at(&mut self, now: Now, client: u8, tr: Transport, frame: &[u8]) -> Vec<u8> {
+        assert_eq!(self.rx_at(now, client, tr, frame), Rx::Meshkeep);
+        self.persist(now.mono, true);
         let r = self.s.poll().expect("a reply");
         assert_eq!(r.client, client);
         assert!(self.s.poll().is_none(), "one reply per frame");
@@ -409,6 +421,7 @@ fn allowed_table_on_each_transport() {
         // No session: everything but HELLO.
         for op in [
             OP_STATUS,
+            OP_SET_CLOCK,
             OP_CONFIGURE,
             OP_DEPOT_INFO,
             OP_UNLOCK,
@@ -1029,6 +1042,200 @@ fn depot_reset() {
 }
 
 #[test]
+fn status_body_byte_for_byte() {
+    let mut h = depot();
+    let t = Transport::Ble;
+    h.b.status = StatusInfo {
+        store_state: 1,
+        store_epoch: 0xBEEF,
+        held_packets: 0x1122_3344,
+        oldest_held_s: 0x5566_7788,
+        outbox_messages: 0x0102_0304,
+        rx_taken: 0x0506_0708,
+        rx_ignored: 0x090A_0B0C,
+        heap_budget: 0x0D0E_0F10,
+        heap_used: 0x1112_1314,
+        heap_peak: 0x1516_1718,
+        last_error: -5,
+        faults: 2,
+    };
+    h.hello(0, 1, t, 173);
+    let r = h.ask(0, 1, t, &cmd(OP_STATUS, 0x21, &[]));
+    let want = [
+        0x50, OP_STATUS, 0x21, OK, 1, 0xEF, 0xBE, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55,
+        0x04, 0x03, 0x02, 0x01, 0x08, 0x07, 0x06, 0x05, 0x0C, 0x0B, 0x0A, 0x09, 0x10, 0x0F, 0x0E,
+        0x0D, 0x14, 0x13, 0x12, 0x11, 0x18, 0x17, 0x16, 0x15, 0xFB, 0xFF, 0xFF, 0xFF, 2,
+    ];
+    assert_eq!(r, want);
+    assert_eq!(r.len(), 4 + 40);
+    // Not empty.
+    assert_eq!(h.status(0, 1, t, &cmd(OP_STATUS, 0x22, &[0])), BAD_FRAME);
+}
+
+#[test]
+fn set_clock_unix_and_take() {
+    let mut h = depot();
+    let t = Transport::Serial;
+    h.hello(0, 1, t, 173);
+    assert_eq!(h.s.unix(at(5_000)), None);
+    assert_eq!(h.s.clock_take(), None);
+    // 3-byte and 5-byte bodies are BAD_FRAME.
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_SET_CLOCK, 1, &[1, 2, 3])),
+        BAD_FRAME
+    );
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_SET_CLOCK, 1, &[1, 2, 3, 4, 5])),
+        BAD_FRAME
+    );
+    // Unix time 0 is not a clock.
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_SET_CLOCK, 1, &[0, 0, 0, 0])),
+        BAD_FRAME
+    );
+    assert_eq!(h.s.unix(at(5_000)), None);
+    assert_eq!(h.s.clock_take(), None);
+    // Forward: set 1_800_000_000 at mono 10_000 ms, whatever unix_s says.
+    let r = h.ask_at(
+        Now::new(10_000, Some(42)),
+        1,
+        t,
+        &cmd(OP_SET_CLOCK, 2, &1_800_000_000u32.to_le_bytes()),
+    );
+    assert_eq!(r, [0x50, OP_SET_CLOCK, 2, OK]);
+    assert_eq!(h.s.unix(Now::new(10_000, None)), Some(1_800_000_000));
+    assert_eq!(h.s.unix(Now::new(11_999, Some(1))), Some(1_800_000_001));
+    assert_eq!(h.s.clock_take(), Some(1_800_000_000));
+    assert_eq!(h.s.clock_take(), None);
+    // Backwards: the new offset replaces the old one.
+    h.ask_at(
+        Now::new(20_000, None),
+        1,
+        t,
+        &cmd(OP_SET_CLOCK, 3, &1_700_000_000u32.to_le_bytes()),
+    );
+    assert_eq!(h.s.unix(Now::new(20_000, None)), Some(1_700_000_000));
+    assert_eq!(h.s.unix(Now::new(22_500, None)), Some(1_700_000_002));
+    // A second set still arms the take once.
+    assert_eq!(h.s.clock_take(), Some(1_700_000_000));
+    assert_eq!(h.s.clock_take(), None);
+    // A zero SET_CLOCK is BAD_FRAME and changes neither clock nor pending.
+    h.ask_at(
+        Now::new(25_000, None),
+        1,
+        t,
+        &cmd(OP_SET_CLOCK, 4, &1_650_000_000u32.to_le_bytes()),
+    );
+    assert_eq!(
+        h.status(0, 1, t, &cmd(OP_SET_CLOCK, 5, &[0, 0, 0, 0])),
+        BAD_FRAME
+    );
+    assert_eq!(h.s.unix(Now::new(25_000, None)), Some(1_650_000_000));
+    assert_eq!(h.s.clock_take(), Some(1_650_000_000));
+    assert_eq!(h.s.clock_take(), None);
+    // Two sets before any take keep only the latest, once.
+    h.ask_at(
+        Now::new(30_000, None),
+        1,
+        t,
+        &cmd(OP_SET_CLOCK, 6, &1_600_000_000u32.to_le_bytes()),
+    );
+    h.ask_at(
+        Now::new(40_000, None),
+        1,
+        t,
+        &cmd(OP_SET_CLOCK, 7, &1_550_000_000u32.to_le_bytes()),
+    );
+    assert_eq!(h.s.unix(Now::new(40_000, None)), Some(1_550_000_000));
+    assert_eq!(h.s.clock_take(), Some(1_550_000_000));
+    assert_eq!(h.s.clock_take(), None);
+}
+
+#[test]
+fn many_set_clock_frames_without_take_stay_bounded() {
+    let mut h = depot();
+    let t = Transport::Station;
+    h.hello(0, 1, t, 173);
+    let mut last = 0;
+    for i in 1..=2000u32 {
+        let unix = 1_800_000_000 + i;
+        last = unix;
+        let r = h.ask(
+            0,
+            1,
+            t,
+            &cmd(OP_SET_CLOCK, (i & 0x7f) as u8, &unix.to_le_bytes()),
+        );
+        assert_eq!(r[3], OK);
+    }
+    assert_eq!(h.s.unix(at(0)), Some(last));
+    assert_eq!(h.s.clock_take(), Some(last));
+    assert_eq!(h.s.clock_take(), None);
+}
+
+#[test]
+fn hello_clock_reads_0_1_2() {
+    let t = Transport::Serial;
+    let mut h = H::new(Config::default());
+    let clock = |r: &[u8]| r[4 + 27];
+    // 0: no SET_CLOCK and the last unix_s was 0.
+    let r = h.ask_at(Now::new(0, None), 1, t, &hello(1, 173));
+    assert_eq!(r[3], OK);
+    assert_eq!(clock(&r), 0);
+    // 1: no SET_CLOCK and the last unix_s was not 0.
+    let r = h.ask_at(Now::new(1_000, Some(1_800_000_000)), 1, t, &hello(1, 173));
+    assert_eq!(r[3], OK);
+    assert_eq!(clock(&r), 1);
+    // The last unix_s goes back to 0 before any SET_CLOCK.
+    let r = h.ask_at(Now::new(2_000, None), 1, t, &hello(1, 173));
+    assert_eq!(clock(&r), 0);
+    // 2: after SET_CLOCK, whatever the last unix_s says.
+    let r = h.ask_at(
+        Now::new(3_000, Some(1_800_000_000)),
+        1,
+        t,
+        &cmd(OP_SET_CLOCK, 2, &1_700_000_000u32.to_le_bytes()),
+    );
+    assert_eq!(r[3], OK);
+    let r = h.ask_at(Now::new(4_000, None), 1, t, &hello(1, 173));
+    assert_eq!(clock(&r), 2);
+    let r = h.ask_at(Now::new(5_000, Some(1_800_000_000)), 1, t, &hello(1, 173));
+    assert_eq!(clock(&r), 2);
+}
+
+#[test]
+fn status_and_set_clock_no_session_or_any_transport() {
+    for tr in ALL {
+        let mut h = depot();
+        assert_eq!(h.status(0, 1, tr, &cmd(OP_STATUS, 1, &[])), NO_SESSION);
+        assert_eq!(
+            h.status(
+                0,
+                1,
+                tr,
+                &cmd(OP_SET_CLOCK, 1, &1_800_000_000u32.to_le_bytes())
+            ),
+            NO_SESSION
+        );
+        h.hello(0, 1, tr, 173);
+        let st = h.ask(0, 1, tr, &cmd(OP_STATUS, 2, &[]));
+        assert_eq!((st[3], st.len()), (OK, 4 + 40));
+        let r = h.ask(
+            0,
+            1,
+            tr,
+            &cmd(OP_SET_CLOCK, 3, &1_800_000_000u32.to_le_bytes()),
+        );
+        assert_eq!(r, [0x50, OP_SET_CLOCK, 3, OK]);
+        assert_eq!(h.s.unix(at(0)), Some(1_800_000_000));
+        assert_eq!(
+            h.status(0, 1, tr, &cmd(OP_SET_CLOCK, 4, &[0, 0, 0])),
+            BAD_FRAME
+        );
+    }
+}
+
+#[test]
 fn frames_and_hello() {
     let mut h = depot();
     let t = Transport::Serial;
@@ -1052,14 +1259,7 @@ fn frames_and_hello() {
     assert_eq!(h.status(0, 1, t, &cmd(OP_DEPOT_INFO, 1, &[])), NO_SESSION);
     h.hello(0, 1, t, 64);
     // Ops of #75 and unknown ops.
-    for op in [
-        OP_STATUS,
-        OP_SET_CLOCK,
-        OP_COMMAND,
-        OP_READ_EVENTS,
-        0x0E,
-        0xFF,
-    ] {
+    for op in [OP_COMMAND, OP_READ_EVENTS, 0x0E, 0xFF] {
         assert_eq!(h.status(0, 1, t, &cmd(op, 1, &[0, 1, 1])), UNKNOWN_OP);
     }
     // A depot without ESP-NOW reports 0 and 0 and refuses settings.

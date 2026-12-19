@@ -225,6 +225,23 @@ pub struct HelloInfo {
     pub next_sequence: u32,
 }
 
+/// `STATUS` fields: the matching `mk_status` fields, in wire order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatusInfo {
+    pub store_state: u8,
+    pub store_epoch: u16,
+    pub held_packets: u32,
+    pub oldest_held_s: u32,
+    pub outbox_messages: u32,
+    pub rx_taken: u32,
+    pub rx_ignored: u32,
+    pub heap_budget: u32,
+    pub heap_used: u32,
+    pub heap_peak: u32,
+    pub last_error: i32,
+    pub faults: u8,
+}
+
 /// `DEPOT_INFO` fields the node knows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DepotInfo {
@@ -251,6 +268,7 @@ pub struct ChannelRead {
 /// The node the depot ops act on.
 pub trait Backend {
     fn hello(&self) -> HelloInfo;
+    fn status(&self) -> StatusInfo;
     fn depot_info(&self) -> DepotInfo;
     /// `mk_configure` for kinds 1 and 4; an error is a negative ABI code.
     fn configure(&mut self, now: Now, kind: u8, bytes: &[u8]) -> Result<(), i32>;
@@ -335,6 +353,12 @@ pub struct Server {
     /// A `DEPOT_RESET` was answered: nothing more until the reboot.
     wiping: bool,
     pbkdf2_runs: u32,
+    /// Meshkeep wall clock offset over `mono` milliseconds, once `SET_CLOCK`.
+    clock_offset_ms: Option<i64>,
+    /// The latest Unix time set by `SET_CLOCK`, until `clock_take`.
+    clock_pending: Option<u32>,
+    /// The last `Now` seen had a non-zero `unix_s`.
+    saw_unix: bool,
 }
 
 /// A session's key: the transport and the host's client ID on it.
@@ -386,7 +410,26 @@ impl Server {
             out: VecDeque::new(),
             wiping: false,
             pbkdf2_runs: 0,
+            clock_offset_ms: None,
+            clock_pending: None,
+            saw_unix: false,
         }
+    }
+
+    /// The Meshkeep wall clock at `now`, once `SET_CLOCK` has set it.
+    pub fn unix(&self, now: Now) -> Option<u32> {
+        let offset = self.clock_offset_ms?;
+        let mono = i64::try_from(now.mono).unwrap_or(i64::MAX);
+        let ms = offset.saturating_add(mono);
+        if ms <= 0 {
+            return Some(0);
+        }
+        Some((ms / 1000).min(i64::from(u32::MAX)) as u32)
+    }
+
+    /// Takes the latest time set by `SET_CLOCK`, once.
+    pub fn clock_take(&mut self) -> Option<u32> {
+        self.clock_pending.take()
     }
 
     /// How many times a password has been through PBKDF2 since `new`.
@@ -469,6 +512,7 @@ impl Server {
     /// Arms the hold-off: a depot that starts with 5 or more failures in a
     /// row takes no guess for 60 s.
     pub fn start(&mut self, now: Now) {
+        self.saw_unix = now.unix.is_some();
         if self.failures >= MAX_FAILURES {
             self.last_failure = Some(now.mono);
         }
@@ -556,10 +600,12 @@ impl Server {
     /// `ok` only once the record is durable. A failed write is offered again
     /// after 1 s, 10 s, 60 s, then every 10 minutes.
     pub fn persist_done(&mut self, now: Now, ok: bool) {
+        self.saw_unix = now.unix.is_some();
         self.writer.done(now.mono, ok);
     }
 
     pub fn tick(&mut self, now: Now) {
+        self.saw_unix = now.unix.is_some();
         self.writer.tick(now.mono);
     }
 
@@ -597,6 +643,7 @@ impl Server {
         backend: &mut B,
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Rx {
+        self.saw_unix = now.unix.is_some();
         let client: Peer = (transport, client);
         let Some((&code, rest)) = frame.split_first() else {
             return Rx::Stock;
@@ -647,6 +694,44 @@ impl Server {
         }
         let f = s.f;
         let status = match op {
+            OP_STATUS => {
+                if frame.len() != 3 {
+                    Some(BAD_FRAME)
+                } else {
+                    let st = backend.status();
+                    let mut b = Vec::with_capacity(40);
+                    b.push(st.store_state);
+                    b.extend_from_slice(&st.store_epoch.to_le_bytes());
+                    b.extend_from_slice(&st.held_packets.to_le_bytes());
+                    b.extend_from_slice(&st.oldest_held_s.to_le_bytes());
+                    b.extend_from_slice(&st.outbox_messages.to_le_bytes());
+                    b.extend_from_slice(&st.rx_taken.to_le_bytes());
+                    b.extend_from_slice(&st.rx_ignored.to_le_bytes());
+                    b.extend_from_slice(&st.heap_budget.to_le_bytes());
+                    b.extend_from_slice(&st.heap_used.to_le_bytes());
+                    b.extend_from_slice(&st.heap_peak.to_le_bytes());
+                    b.extend_from_slice(&st.last_error.to_le_bytes());
+                    b.push(st.faults | self.faults());
+                    self.reply(client, OP_STATUS, tag, OK, &b, None);
+                    None
+                }
+            }
+            OP_SET_CLOCK => {
+                if frame.len() != 7 {
+                    Some(BAD_FRAME)
+                } else {
+                    let unix = u32::from_le_bytes([frame[3], frame[4], frame[5], frame[6]]);
+                    if unix == 0 {
+                        Some(BAD_FRAME)
+                    } else {
+                        let mono = i64::try_from(now.mono).unwrap_or(i64::MAX);
+                        self.clock_offset_ms = Some((i64::from(unix) * 1000).saturating_sub(mono));
+                        self.clock_pending = Some(unix);
+                        self.reply(client, OP_SET_CLOCK, tag, OK, &[], None);
+                        None
+                    }
+                }
+            }
             OP_DEPOT_INFO
             | OP_UNLOCK
             | OP_SET_PASSWORD
@@ -700,7 +785,8 @@ impl Server {
                     None
                 }
             }
-            // STATUS to READ_EVENTS come with #75; anything else is unknown.
+            // CONFIGURE kinds 2 and 3, COMMAND and READ_EVENTS come with #75;
+            // anything else is unknown.
             _ => Some(UNKNOWN_OP),
         };
         if let Some(st) = status {
@@ -756,7 +842,14 @@ impl Server {
         b.extend_from_slice(&MAX_TRANSFER.to_le_bytes());
         b.push(roles);
         b.push(h.faults | self.faults());
-        b.push(h.clock);
+        let clock = if self.clock_offset_ms.is_some() {
+            2
+        } else if self.saw_unix {
+            1
+        } else {
+            0
+        };
+        b.push(clock);
         b.extend_from_slice(&h.journal_id.to_le_bytes());
         b.extend_from_slice(&h.first_sequence.to_le_bytes());
         b.extend_from_slice(&h.next_sequence.to_le_bytes());

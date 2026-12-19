@@ -13,7 +13,9 @@ use meshkeep_core::depot::DepotChannelRecord;
 use meshkeep_core::proto::client::{
     Build, REPLY_TIMEOUT_MS, RESET_RECONNECT_INTERVAL_MS, RESET_RECONNECT_TRIES,
 };
-use meshkeep_core::proto::{Backend, ChannelRead, Config, DepotInfo, HelloInfo, Server, Transport};
+use meshkeep_core::proto::{
+    Backend, ChannelRead, Config, DepotInfo, HelloInfo, Server, StatusInfo, Transport,
+};
 use meshkeep_core::{ChannelSecret, DepotId, Invite, Now, channel_hash, depot::depot_record};
 use meshkeep_host::depot_cmd::CmdError;
 use meshkeep_host::depot_prov::{Password, Session, cmd_depot_prov, is_prov_command, reset};
@@ -111,6 +113,9 @@ impl Backend for Node {
             event_version: 0x81,
             ..HelloInfo::default()
         }
+    }
+    fn status(&self) -> StatusInfo {
+        StatusInfo::default()
     }
     fn depot_info(&self) -> DepotInfo {
         DepotInfo {
