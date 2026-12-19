@@ -32,7 +32,7 @@ use rt::{Hooks, PlatformRng, Racy, Slot};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 8;
+pub const MK_ABI_MINOR: u32 = 9;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -176,7 +176,8 @@ pub const MK_FORMAT: u8 = 0x81;
 
 /// The first format byte of the format 2 command and event encoding. A
 /// format 2 member command and event carry the channel hash after the kind.
-/// The node still emits format 1 events until it takes the member role.
+/// A node with `max_member_channels` 0 emits format 1 events; with the
+/// member role it emits format 2 events.
 pub const MK_FORMAT_2: u8 = 0x82;
 
 const _: () = assert!(
@@ -352,6 +353,12 @@ pub struct mk_platform {
     /// needs; NULL on NOR flash and without a depot role. All three
     /// callbacks or none.
     pub ceiling: *const mk_ceiling_ops,
+    /// Added in ABI 0.9. Most member channels the radio holds, 0 to 4. 0
+    /// means no member role and exact ABI 0.8 behaviour, so a depot never
+    /// takes a member op; companion images pass 2. More than 4 is
+    /// `MK_ERR_ARG`. A join past the limit, or whose channel hash clashes
+    /// with a held channel's and has a different secret, is `MK_ERR_FULL`.
+    pub max_member_channels: u32,
 }
 
 /// Counters and flags. Fields only ever append; `size` is set by the caller
@@ -547,7 +554,11 @@ pub unsafe extern "C" fn mk_init(
     let features = field!(platform, size, features, u32).unwrap_or(0);
     let realloc = field!(platform, size, realloc, *const u8).flatten();
     let max_channels = field!(platform, size, max_channels, u32).unwrap_or(0);
+    let max_member_channels = field!(platform, size, max_member_channels, u32).unwrap_or(0);
     if random.is_none() || alloc.is_none() || free.is_none() || panic.is_none() {
+        return MK_ERR_ARG;
+    }
+    if max_member_channels > 4 {
         return MK_ERR_ARG;
     }
     let mut copies = None;
@@ -616,6 +627,7 @@ pub unsafe extern "C" fn mk_init(
         0 => meshkeep_core::depot::store::MAX_CHANNELS,
         n => n.min(meshkeep_core::depot::store::MAX_CHANNELS),
     };
+    node.max_member_channels = max_member_channels as usize;
     if geometry.is_some()
         && let Err(e) = node.open_log(device, copies)
     {
@@ -935,7 +947,7 @@ pub unsafe extern "C" fn mk_status_read(c: *const mk_core, out: *mut mk_status) 
             rx_taken: node.counters.rx_taken,
             rx_ignored: node.counters.rx_ignored,
             capabilities: caps,
-            command_version: codec::FORMAT,
+            command_version: node.format(),
             faults: u8::from(m.storage_fault) | core.server.faults(),
             heap_budget: budget as u32,
             heap_used: used as u32,

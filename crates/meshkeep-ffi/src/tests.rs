@@ -5,7 +5,9 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
+use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_1, FORMAT_2};
 use meshkeep_core::depot::Provisioning;
+use meshkeep_core::outbox::OutboxState;
 use meshkeep_core::raw::{PT_GRP_DATA, PT_RAW_CUSTOM};
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, Invite, MemberKeys, Now, Path, RawPacket, Route,
@@ -339,6 +341,7 @@ fn platform_copy(p: &mk_platform) -> mk_platform {
         realloc: p.realloc,
         max_channels: p.max_channels,
         ceiling: p.ceiling,
+        max_member_channels: p.max_member_channels,
     }
 }
 
@@ -390,10 +393,11 @@ fn the_c_entry_points_drive_a_depot() {
         realloc: None,
         max_channels: 0,
         ceiling: core::ptr::null(),
+        max_member_channels: 0,
     };
     let mut c: *mut mk_core = core::ptr::null_mut();
     unsafe {
-        assert_eq!(mk_init(0, 9, &platform, &mut c), MK_ERR_ABI);
+        assert_eq!(mk_init(0, 8, &platform, &mut c), MK_ERR_ABI);
         assert_eq!(mk_init(1, 2, &platform, &mut c), MK_ERR_ABI);
         assert_eq!(
             mk_init(0, MK_ABI_MINOR, core::ptr::null(), &mut c),
@@ -444,7 +448,7 @@ fn the_c_entry_points_drive_a_depot() {
         };
         assert_eq!(mk_status_read(c, &mut st), MK_OK);
         assert_eq!((st.roles, st.held_packets, st.rx_taken), (2, 1, 1));
-        assert_eq!(st.abi_version, 8);
+        assert_eq!(st.abi_version, MK_ABI_MINOR);
         assert_eq!(st.capabilities, MK_CAP_DEPOT);
         let t2 = mk_now {
             mono_ms: 25_000,
@@ -459,7 +463,7 @@ fn the_c_entry_points_drive_a_depot() {
         );
         assert_eq!(class, MK_TX_ANNOUNCE);
         assert_ne!(mk_next_deadline(c), MK_NO_DEADLINE);
-        assert_eq!(mk_abi_version(), 8);
+        assert_eq!(mk_abi_version(), MK_ABI_MINOR);
     }
 }
 
@@ -653,6 +657,7 @@ fn a_callback_that_calls_back_in_gets_an_error() {
         realloc: None,
         max_channels: 0,
         ceiling: core::ptr::null(),
+        max_member_channels: 0,
     };
     let t = mk_now {
         mono_ms: 0,
@@ -990,6 +995,13 @@ struct Records(Vec<([u8; MK_KEY_LEN], Vec<u8>)>);
 impl Records {
     /// Answers every persist `ok`, keeping or deleting the record.
     unsafe fn drain(&mut self, c: *mut mk_core, t: u64) -> usize {
+        let mut events = Vec::new();
+        // SAFETY: `c` is the node.
+        unsafe { self.drain_into(c, t, &mut events) }
+    }
+
+    /// Like [`Self::drain`], collecting every event too.
+    unsafe fn drain_into(&mut self, c: *mut mk_core, t: u64, events: &mut Vec<Vec<u8>>) -> usize {
         let (mut kind, mut key, mut len) = (0u8, [0u8; MK_KEY_LEN], 0usize);
         let mut buf = [0u8; MK_RECORD_MAX];
         let mut n = 0;
@@ -1009,9 +1021,11 @@ impl Records {
             if r == 0 {
                 return n;
             }
-            if kind != MK_OUT_PERSIST {
+            if kind == MK_OUT_EVENT {
+                events.push(buf[..len].to_vec());
                 continue;
             }
+            assert_eq!(kind, MK_OUT_PERSIST);
             n += 1;
             self.0.retain(|(k, _)| *k != key);
             if len > 0 {
@@ -1025,6 +1039,81 @@ impl Records {
     fn get(&self, class: u8) -> Option<&Vec<u8>> {
         self.0.iter().find(|(k, _)| k[0] == class).map(|(_, v)| v)
     }
+}
+
+fn role_platform(seed: &mut Xorshift, max_member_channels: u32) -> mk_platform {
+    mk_platform {
+        size: core::mem::size_of::<mk_platform>() as u32,
+        ctx: (seed as *mut Xorshift).cast(),
+        random: Some(c_random),
+        alloc: Some(c_alloc),
+        free: Some(c_free),
+        heap_budget: 0,
+        log: None,
+        panic: Some(c_panic),
+        store: core::ptr::null(),
+        own_prefix: PREFIX,
+        features: 0,
+        realloc: None,
+        max_channels: 0,
+        ceiling: core::ptr::null(),
+        max_member_channels,
+    }
+}
+
+fn invite_for(secret: [u8; 16]) -> alloc::string::String {
+    Invite {
+        version: 1,
+        secret: ChannelSecret(secret),
+        valid_from: 0,
+        valid_until: u32::MAX,
+        depots: heapless::Vec::from_slice(&[DEPOT]).unwrap(),
+        region: heapless::String::new(),
+        event_name: heapless::String::try_from("Test").unwrap(),
+        espnow_channel: None,
+    }
+    .to_text()
+}
+
+fn hash_of(secret: u8) -> u8 {
+    meshkeep_core::channel_hash(&ChannelSecret([secret; 16]))
+}
+
+fn send_cmd(channel: Option<u8>, format: u8, text: &str) -> Vec<u8> {
+    ApiCommand::Send {
+        channel,
+        reference: [0; 12],
+        text,
+    }
+    .encode(format)
+    .unwrap()
+}
+
+fn transmitted_cmd(handle: u32, format: u8) -> Vec<u8> {
+    ApiCommand::Transmitted { handle }.encode(format).unwrap()
+}
+
+/// The next outbox transmit from `mk_poll_tx`, with its handle if any.
+unsafe fn next_member_tx(c: *mut mk_core, t: u64) -> Option<(Vec<u8>, u8, Option<u32>)> {
+    let mut buf = [0u8; MK_TX_MAX];
+    let mut len = 0usize;
+    let mut class = 0u8;
+    // SAFETY: `c` is the node; buffers are valid.
+    let r = unsafe { mk_poll_tx(c, ms(t), buf.as_mut_ptr(), buf.len(), &mut len, &mut class) };
+    if r == 0 {
+        return None;
+    }
+    assert_eq!(r, 1);
+    let mut handle = 0u32;
+    // SAFETY: `c` is the node.
+    let has = unsafe { mk_last_tx_handle(c, &mut handle) };
+    Some((buf[..len].to_vec(), class, (has == 1).then_some(handle)))
+}
+
+fn decode_event(bytes: &[u8]) -> ApiEvent {
+    ApiEvent::decode(bytes)
+        .unwrap()
+        .unwrap_or_else(|| panic!("unknown event: {bytes:?}"))
 }
 
 /// Sends a frame; returns the reply once every write is answered.
@@ -1073,6 +1162,7 @@ fn depot_platform(seed: &mut Xorshift, ops: &mk_storage_ops) -> mk_platform {
         realloc: None,
         max_channels: 0,
         ceiling: core::ptr::null(),
+        max_member_channels: 0,
     }
 }
 
@@ -1111,7 +1201,19 @@ fn the_c_entry_points_claim_and_add_byte_for_byte() {
         // The stock handshake is not Meshkeep.
         assert_eq!(mk_proto_rx(c, ms(0), ser, 1, [22u8, 3].as_ptr(), 2), 0);
 
-        let mut want = alloc::vec![0x50, 0x01, 0x10, 0x00, b'M', b'K', 1, 8, 0, 0, 0];
+        let mut want = alloc::vec![
+            0x50,
+            0x01,
+            0x10,
+            0x00,
+            b'M',
+            b'K',
+            1,
+            MK_ABI_MINOR as u8,
+            0,
+            0,
+            0
+        ];
         for v in meshkeep_core::proto::CORE_VERSION_NUMBERS {
             want.extend_from_slice(&v.to_le_bytes());
         }
@@ -1319,6 +1421,7 @@ struct FakeDev {
     progs: u32,
     syncs: u32,
     fail_reads: bool,
+    fail_progs: bool,
     /// A card: erase does nothing, a program overwrites, blank is always true.
     card: bool,
 }
@@ -1332,6 +1435,7 @@ impl FakeDev {
             progs: 0,
             syncs: 0,
             fail_reads: false,
+            fail_progs: false,
             card: false,
         }
     }
@@ -1375,6 +1479,9 @@ unsafe extern "C" fn dev_prog(
 ) -> i32 {
     // SAFETY: as above.
     let d = unsafe { &mut *(ctx as *mut FakeDev) };
+    if d.fail_progs {
+        return -1;
+    }
     let at = b as usize * d.block + off as usize;
     let src = unsafe { core::slice::from_raw_parts(data, len) };
     // NOR rule: a program only clears bits. A card overwrites.
@@ -1829,6 +1936,800 @@ fn a_block_device_depot_uses_the_platforms_ceiling_copies() {
         half.save = None;
         platform.ceiling = &half;
         assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_ERR_ARG);
+    }
+}
+
+// ---- several member channels (ABI 0.9, spec #311) ----
+
+#[test]
+fn two_member_channels_keep_records_apart_and_restore_their_states() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0001);
+    let platform = role_platform(&mut seed, 2);
+    let invite_a = invite_for([7; 16]);
+    let invite_b = invite_for([8; 16]);
+    let invite_c = invite_for([9; 16]);
+    // Same channel hash as [7; 16], different secret (D2).
+    let clash_bytes = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0xc0];
+    let invite_clash = invite_for(clash_bytes);
+    let ha = hash_of(7);
+    let hb = hash_of(8);
+    assert_ne!(ha, hb);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        let five = role_platform(&mut seed, 5);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &five, &mut c), MK_ERR_ARG);
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_a.as_ptr(), invite_a.len()),
+            MK_OK
+        );
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_b.as_ptr(), invite_b.len()),
+            MK_OK
+        );
+        assert_eq!(
+            mk_configure(
+                c,
+                ms(0),
+                MK_CFG_INVITE,
+                invite_clash.as_ptr(),
+                invite_clash.len()
+            ),
+            MK_ERR_FULL
+        );
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_c.as_ptr(), invite_c.len()),
+            MK_ERR_FULL
+        );
+        // The same secret updates a held channel without taking a slot.
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_b.as_ptr(), invite_b.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 0, &mut events);
+        let stream_keys: Vec<[u8; MK_KEY_LEN]> = recs
+            .0
+            .iter()
+            .filter(|(k, _)| k[0] == 1)
+            .map(|(k, _)| *k)
+            .collect();
+        assert!(stream_keys.iter().any(|k| k[16] == ha));
+        assert!(stream_keys.iter().any(|k| k[16] == hb));
+        assert!(
+            recs.0
+                .iter()
+                .filter(|(k, _)| (1..=3).contains(&k[0]))
+                .all(|(k, _)| k[16] == ha || k[16] == hb)
+        );
+
+        // Two sends on A, one on B: distinct stream positions and states.
+        let mut ids_a = Vec::new();
+        for (i, text) in ["alpha", "bravo"].iter().enumerate() {
+            let t = 1_000 + i as u64;
+            let cmd = send_cmd(Some(ha), FORMAT_2, text);
+            assert_eq!(mk_command(c, ms(t), cmd.as_ptr(), cmd.len()), MK_OK);
+            let mut ev = Vec::new();
+            recs.drain_into(c, t, &mut ev);
+            for e in &ev {
+                assert_eq!(e[0], FORMAT_2);
+                match decode_event(e) {
+                    ApiEvent::Queued {
+                        channel,
+                        id,
+                        reference,
+                        ..
+                    } => {
+                        assert_eq!((channel, reference), (Some(ha), [0; 12]));
+                        ids_a.push(id);
+                    }
+                    ApiEvent::State { channel, id, state } => {
+                        assert_eq!(channel, Some(ha));
+                        assert_eq!(state, OutboxState::Queued);
+                        assert!(ids_a.contains(&id));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(ids_a.len(), 2);
+        assert_eq!(ids_a[1].sequence, ids_a[0].sequence + 1);
+
+        let cmd_b = send_cmd(Some(hb), FORMAT_2, "beta");
+        assert_eq!(mk_command(c, ms(1_002), cmd_b.as_ptr(), cmd_b.len()), MK_OK);
+        let mut ev_b = Vec::new();
+        recs.drain_into(c, 1_002, &mut ev_b);
+        let mut id_b = None;
+        for e in &ev_b {
+            assert_eq!(e[0], FORMAT_2);
+            match decode_event(e) {
+                ApiEvent::Queued { channel, id, .. } => {
+                    assert_eq!(channel, Some(hb));
+                    id_b = Some(id);
+                }
+                ApiEvent::State { channel, id, state } => {
+                    assert_eq!(channel, Some(hb));
+                    assert_eq!(state, OutboxState::Queued);
+                    if id_b.is_none() {
+                        id_b = Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let id_b = id_b.expect("queued on B");
+        assert!(!ids_a.contains(&id_b));
+
+        // Report B's flood transmitted so B shows Sent while A stays Queued.
+        let mut handle_b = None;
+        for _ in 0..3 {
+            let (raw, class, handle) = next_member_tx(c, 1_003).expect("member transmit");
+            assert_eq!(class, MK_TX_MEMBER);
+            assert_eq!(RawPacket::decode(&raw).unwrap().payload_type, PT_GRP_DATA);
+            let h = handle.expect("flood handle");
+            if h >> 30 == 1 {
+                handle_b = Some(h);
+                break;
+            }
+        }
+        let handle_b = handle_b.expect("B's handle");
+        let trans = transmitted_cmd(handle_b, FORMAT_2);
+        assert_eq!(mk_command(c, ms(1_004), trans.as_ptr(), trans.len()), MK_OK);
+        let mut ev_trans = Vec::new();
+        recs.drain_into(c, 1_004, &mut ev_trans);
+        let mut b_sent = false;
+        for e in &ev_trans {
+            assert_eq!(e[0], FORMAT_2);
+            if let ApiEvent::State { channel, id, state } = decode_event(e) {
+                assert!(
+                    !(state == OutboxState::Sent && channel == Some(ha) && ids_a.contains(&id))
+                );
+                if channel == Some(hb) && id == id_b && state == OutboxState::Sent {
+                    b_sent = true;
+                }
+            }
+        }
+        assert!(b_sent, "B moved to Sent");
+
+        for cls in 1..=3u8 {
+            let a: Vec<[u8; MK_KEY_LEN]> = recs
+                .0
+                .iter()
+                .filter(|(k, _)| k[0] == cls && k[16] == ha)
+                .map(|(k, _)| *k)
+                .collect();
+            let b: Vec<[u8; MK_KEY_LEN]> = recs
+                .0
+                .iter()
+                .filter(|(k, _)| k[0] == cls && k[16] == hb)
+                .map(|(k, _)| *k)
+                .collect();
+            assert!(a.iter().all(|k| !b.contains(k)));
+        }
+        assert!(recs.0.iter().any(|(k, _)| k[0] == 2 && k[16] == ha));
+        assert!(recs.0.iter().any(|(k, _)| k[0] == 2 && k[16] == hb));
+
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 3, "outbox messages sum the channels");
+        assert_eq!(st.roles, 1);
+        assert_eq!(
+            st.capabilities & (MK_CAP_OUTBOX | MK_CAP_MEMBER_SYNC),
+            MK_CAP_OUTBOX | MK_CAP_MEMBER_SYNC
+        );
+
+        // A reboot from both sets of records, both orderings.
+        let stored = recs.0.clone();
+        for after_invites in [false, true] {
+            assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+            recs.0.clear();
+            if after_invites {
+                assert_eq!(
+                    mk_configure(c, ms(0), MK_CFG_INVITE, invite_a.as_ptr(), invite_a.len()),
+                    MK_OK
+                );
+                assert_eq!(
+                    mk_configure(c, ms(0), MK_CFG_INVITE, invite_b.as_ptr(), invite_b.len()),
+                    MK_OK
+                );
+                for (k, v) in &stored {
+                    assert_eq!(
+                        mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()),
+                        MK_OK,
+                        "restore key {k:02x?}"
+                    );
+                }
+            } else {
+                for (k, v) in &stored {
+                    assert_eq!(
+                        mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()),
+                        MK_OK,
+                        "restore key {k:02x?}"
+                    );
+                }
+                assert_eq!(
+                    mk_configure(c, ms(0), MK_CFG_INVITE, invite_a.as_ptr(), invite_a.len()),
+                    MK_OK
+                );
+                assert_eq!(
+                    mk_configure(c, ms(0), MK_CFG_INVITE, invite_b.as_ptr(), invite_b.len()),
+                    MK_OK
+                );
+            }
+            assert_eq!(
+                mk_configure(c, ms(0), MK_CFG_INVITE, invite_c.as_ptr(), invite_c.len()),
+                MK_ERR_FULL
+            );
+            assert_eq!(mk_start(c, ms(0)), MK_OK);
+            let mut ev2 = Vec::new();
+            recs.drain_into(c, 0, &mut ev2);
+            let mut st2 = mk_status {
+                size: core::mem::size_of::<mk_status>() as u32,
+                ..Default::default()
+            };
+            assert_eq!(mk_status_read(c, &mut st2), MK_OK);
+            assert_eq!(st2.outbox_messages, 3);
+            let mut states2 = Vec::new();
+            for e in &ev2 {
+                assert_eq!(e[0], FORMAT_2);
+                if let ApiEvent::State { channel, id, state } = decode_event(e)
+                    && (channel == Some(ha) || channel == Some(hb))
+                {
+                    states2.push((channel.unwrap(), id, state));
+                }
+            }
+            for id in &ids_a {
+                assert!(
+                    states2.contains(&(ha, *id, OutboxState::Queued)),
+                    "{after_invites}: {states2:?}"
+                );
+            }
+            assert!(
+                states2.contains(&(hb, id_b, OutboxState::Sent)),
+                "{after_invites}: {states2:?}"
+            );
+
+            // Each channel's next send continues its own stream.
+            let cmd_na = send_cmd(Some(ha), FORMAT_2, "charlie");
+            assert_eq!(
+                mk_command(c, ms(5_000), cmd_na.as_ptr(), cmd_na.len()),
+                MK_OK
+            );
+            let mut ev_na = Vec::new();
+            recs.drain_into(c, 5_000, &mut ev_na);
+            let id_na = ev_na
+                .iter()
+                .find_map(|e| match decode_event(e) {
+                    ApiEvent::Queued {
+                        channel: Some(ch),
+                        id,
+                        ..
+                    } if ch == ha => Some(id),
+                    _ => None,
+                })
+                .expect("queued on A after reboot");
+            assert_eq!(id_na.sequence, ids_a[1].sequence + 1);
+            assert_eq!(id_na.sender_epoch, ids_a[1].sender_epoch);
+
+            let cmd_nb = send_cmd(Some(hb), FORMAT_2, "delta");
+            assert_eq!(
+                mk_command(c, ms(5_001), cmd_nb.as_ptr(), cmd_nb.len()),
+                MK_OK
+            );
+            let mut ev_nb = Vec::new();
+            recs.drain_into(c, 5_001, &mut ev_nb);
+            let id_nb = ev_nb
+                .iter()
+                .find_map(|e| match decode_event(e) {
+                    ApiEvent::Queued {
+                        channel: Some(ch),
+                        id,
+                        ..
+                    } if ch == hb => Some(id),
+                    _ => None,
+                })
+                .expect("queued on B after reboot");
+            assert_eq!(id_nb.sequence, id_b.sequence + 1);
+            assert_eq!(id_nb.sender_epoch, id_b.sender_epoch);
+        }
+    }
+}
+
+#[test]
+fn max_member_channels_zero_emits_format_1_events_byte_for_byte() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0002);
+    let platform = role_platform(&mut seed, 0);
+    let invite = invite_for([7; 16]);
+    let now = mk_now {
+        mono_ms: 1_000,
+        unix_s: 1_800_000_000,
+    };
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let cmd = send_cmd(None, FORMAT_1, "hello");
+        assert_eq!(mk_command(c, now, cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_000, &mut events);
+        for e in &events {
+            assert_eq!(e[0], MK_FORMAT, "{e:02x?}");
+        }
+        let queued = events
+            .iter()
+            .find(|e| e[0] == MK_FORMAT && e[1] == MK_EV_QUEUED)
+            .expect("a format 1 queued event");
+        // Captured from the ABI 0.8 node at origin/main with this seed.
+        assert_eq!(
+            queued.as_slice(),
+            [
+                0x81, 0x01, 0xa1, 0xb2, 0xc3, 0xd4, 0x12, 0x52, 0x00, 0x00, 0x00, 0x00, 0xb4, 0x6e,
+                0x5c, 0xda, 0x09, 0xff, 0x0e, 0xf5, 0x00, 0xd2, 0x49, 0x6b, b'h', b'e', b'l', b'l',
+                b'o'
+            ]
+        );
+        let state = events
+            .iter()
+            .find(|e| e[0] == MK_FORMAT && e[1] == MK_EV_STATE)
+            .expect("a format 1 state event");
+        assert_eq!(
+            state.as_slice(),
+            [
+                0x81, 0x02, 0xa1, 0xb2, 0xc3, 0xd4, 0x12, 0x52, 0x00, 0x00, 0x00, 0x00, 0xb4, 0x6e,
+                0x5c, 0xda, 0x09, 0xff, 0x0e, 0xf5, 0x00, 0x00
+            ]
+        );
+    }
+
+    // Depot state events stay format 1 too.
+    let mut seed_dep = Xorshift(0x5eed_0311_0000_0003);
+    let mut dev = FakeDev::new(16, 4096);
+    let ops = dev.ops(true);
+    let mut dep_platform = depot_platform(&mut seed_dep, &ops);
+    dep_platform.max_member_channels = 0;
+    let prov = provisioning();
+    let grp = sealed_grp();
+    let mut c2: *mut mk_core = core::ptr::null_mut();
+    let mut recs2 = Records::default();
+    // SAFETY: valid platform, node, device and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &dep_platform, &mut c2), MK_OK);
+        assert_eq!(
+            mk_configure(c2, ms(0), MK_CFG_DEPOT_CHANNEL, prov.as_ptr(), prov.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c2, ms(0)), MK_OK);
+        recs2.drain(c2, 0);
+        dev.fail_progs = true;
+        assert_eq!(
+            mk_rx(
+                c2,
+                mk_now {
+                    mono_ms: 1_000,
+                    unix_s: 0
+                },
+                grp.as_ptr(),
+                grp.len(),
+                20,
+                -90
+            ),
+            MK_RX_TAKEN
+        );
+        let mut events = Vec::new();
+        recs2.drain_into(c2, 1_000, &mut events);
+        let want = [MK_FORMAT, MK_EV_DEPOT_STATE, hash_of(7), 2];
+        assert!(events.iter().any(|e| e[..] == want), "{events:02x?}");
+    }
+}
+
+#[test]
+fn format_2_send_routes_and_floods_with_the_channels_hash() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0004);
+    let platform = role_platform(&mut seed, 2);
+    let invite_a = invite_for([7; 16]);
+    let invite_b = invite_for([8; 16]);
+    let ha = hash_of(7);
+    let hb = hash_of(8);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_a.as_ptr(), invite_a.len()),
+            MK_OK
+        );
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_b.as_ptr(), invite_b.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+
+        for (hash, secret, text, slot, t) in [
+            (ha, 7u8, "alpha", 0u32, 1_000u64),
+            (hb, 8u8, "beta", 1u32, 1_001u64),
+        ] {
+            let cmd = send_cmd(Some(hash), FORMAT_2, text);
+            assert_eq!(mk_command(c, ms(t), cmd.as_ptr(), cmd.len()), MK_OK);
+            let mut events = Vec::new();
+            recs.drain_into(c, t, &mut events);
+            assert!(!events.is_empty());
+            for e in &events {
+                assert_eq!(e[0], FORMAT_2, "{e:02x?}");
+            }
+            assert!(events.iter().any(|e| {
+                matches!(
+                    decode_event(e),
+                    ApiEvent::Queued { channel: Some(ch), .. } if ch == hash
+                )
+            }));
+            assert!(events.iter().any(|e| {
+                matches!(
+                    decode_event(e),
+                    ApiEvent::State { channel: Some(ch), .. } if ch == hash
+                )
+            }));
+            let (raw, class, handle) = next_member_tx(c, t).expect("the flood");
+            assert_eq!(class, MK_TX_MEMBER);
+            assert_eq!(handle.unwrap() >> 30, slot);
+            let pkt = RawPacket::decode(&raw).unwrap();
+            assert_eq!(pkt.payload_type, PT_GRP_DATA);
+            assert_eq!(pkt.route, Route::Flood);
+            assert_eq!(pkt.payload[0], hash);
+            let keys = MemberKeys::derive(&ChannelSecret([secret; 16]));
+            assert!(channel::open(&keys, &pkt.payload).is_ok());
+        }
+
+        // An unknown channel in format 2 is refused.
+        let bad = send_cmd(Some(0x55), FORMAT_2, "nope");
+        assert_eq!(
+            mk_command(c, ms(2_000), bad.as_ptr(), bad.len()),
+            MK_ERR_INPUT
+        );
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 2);
+    }
+}
+
+#[test]
+fn format_1_send_works_with_one_channel_and_is_refused_with_two() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0005);
+    let platform = role_platform(&mut seed, 2);
+    let invite_a = invite_for([7; 16]);
+    let invite_b = invite_for([8; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_a.as_ptr(), invite_a.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let cmd = send_cmd(None, FORMAT_1, "one");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_000, &mut events);
+        assert!(events.iter().any(|e| {
+            matches!(
+                decode_event(e),
+                ApiEvent::Queued { channel: Some(ch), .. } if ch == ha
+            )
+        }));
+        let (raw, _, _) = next_member_tx(c, 1_000).expect("the flood");
+        let pkt = RawPacket::decode(&raw).unwrap();
+        assert_eq!(pkt.payload[0], ha);
+
+        assert_eq!(
+            mk_configure(
+                c,
+                ms(2_000),
+                MK_CFG_INVITE,
+                invite_b.as_ptr(),
+                invite_b.len()
+            ),
+            MK_OK
+        );
+        recs.drain(c, 2_000);
+        let refused = send_cmd(None, FORMAT_1, "two");
+        assert_eq!(
+            mk_command(c, ms(3_000), refused.as_ptr(), refused.len()),
+            MK_ERR_INPUT
+        );
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.outbox_messages, 1);
+    }
+}
+
+#[test]
+fn transmitted_command_moves_only_the_right_member_message_to_sent() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0006);
+    let platform = role_platform(&mut seed, 2);
+    let invite_a = invite_for([7; 16]);
+    let invite_b = invite_for([8; 16]);
+    let ha = hash_of(7);
+    let hb = hash_of(8);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_a.as_ptr(), invite_a.len()),
+            MK_OK
+        );
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_b.as_ptr(), invite_b.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+
+        let cmd_a = send_cmd(Some(ha), FORMAT_2, "alpha");
+        assert_eq!(mk_command(c, ms(1_000), cmd_a.as_ptr(), cmd_a.len()), MK_OK);
+        let mut ev_a = Vec::new();
+        recs.drain_into(c, 1_000, &mut ev_a);
+        let id_a = ev_a
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued A");
+
+        let cmd_b = send_cmd(Some(hb), FORMAT_2, "beta");
+        assert_eq!(mk_command(c, ms(1_001), cmd_b.as_ptr(), cmd_b.len()), MK_OK);
+        let mut ev_b = Vec::new();
+        recs.drain_into(c, 1_001, &mut ev_b);
+        let id_b = ev_b
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == hb => Some(id),
+                _ => None,
+            })
+            .expect("queued B");
+
+        // Both floods go out; round-robin takes A then B.
+        let (raw_a, class_a, handle_a) = next_member_tx(c, 1_100).expect("A flood");
+        let (raw_b, class_b, handle_b) = next_member_tx(c, 1_100).expect("B flood");
+        assert_eq!((class_a, class_b), (MK_TX_MEMBER, MK_TX_MEMBER));
+        assert_eq!(raw_a[0] >> 2 & 0x0f, PT_GRP_DATA);
+        assert_eq!(raw_b[0] >> 2 & 0x0f, PT_GRP_DATA);
+        let handle_a = handle_a.expect("handle A");
+        let handle_b = handle_b.expect("handle B");
+        assert_eq!(handle_a >> 30, 0);
+        assert_eq!(handle_b >> 30, 1);
+
+        let trans = transmitted_cmd(handle_b, FORMAT_2);
+        assert_eq!(mk_command(c, ms(1_200), trans.as_ptr(), trans.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_200, &mut events);
+        let mut sent_b = false;
+        for e in &events {
+            assert_eq!(e[0], FORMAT_2);
+            if let ApiEvent::State { channel, id, state } = decode_event(e) {
+                if channel == Some(hb) && id == id_b && state == OutboxState::Sent {
+                    sent_b = true;
+                }
+                assert!(
+                    !(channel == Some(ha) && id == id_a && state == OutboxState::Sent),
+                    "message A must not move to Sent"
+                );
+            }
+        }
+        assert!(sent_b, "message B moved to Sent");
+
+        // A slot past the last member is refused.
+        for slot in [2u32, 3u32] {
+            let past = transmitted_cmd(slot << 30, FORMAT_2);
+            assert_eq!(
+                mk_command(c, ms(1_300), past.as_ptr(), past.len()),
+                MK_ERR_INPUT
+            );
+        }
+    }
+}
+
+#[test]
+fn member_role_reports_format_2_in_hello_and_status() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0008);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let mut st = mk_status {
+            size: core::mem::size_of::<mk_status>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(mk_status_read(c, &mut st), MK_OK);
+        assert_eq!(st.command_version, MK_FORMAT_2);
+        assert_eq!(st.roles, 1);
+
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, MK_FORMAT_2, 173];
+        let r = ask(c, &mut recs, 0, 1, MK_TRANSPORT_SERIAL, &hello);
+        assert_eq!(r.len(), 44);
+        let caps = u64::from_le_bytes(r[17..25].try_into().unwrap());
+        assert_eq!(
+            caps & (MK_CAP_OUTBOX | MK_CAP_MEMBER_SYNC),
+            MK_CAP_OUTBOX | MK_CAP_MEMBER_SYNC
+        );
+        assert_eq!(r[25], MK_FORMAT_2);
+        assert_eq!(r[26], MK_FORMAT_2);
+        assert_eq!(r[29] & 1, 1, "member role");
+    }
+}
+
+#[test]
+fn member_transmits_round_robin_across_channels() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0009);
+    let platform = role_platform(&mut seed, 2);
+    let invite_a = invite_for([7; 16]);
+    let invite_b = invite_for([8; 16]);
+    let ha = hash_of(7);
+    let hb = hash_of(8);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_a.as_ptr(), invite_a.len()),
+            MK_OK
+        );
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite_b.as_ptr(), invite_b.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        for (ch, text, t) in [(ha, "a1", 1_000u64), (ha, "a2", 1_001), (hb, "b1", 1_002)] {
+            let cmd = send_cmd(Some(ch), FORMAT_2, text);
+            assert_eq!(mk_command(c, ms(t), cmd.as_ptr(), cmd.len()), MK_OK);
+            let mut events = Vec::new();
+            recs.drain_into(c, t, &mut events);
+        }
+        let mut slots = Vec::new();
+        for _ in 0..3 {
+            let (raw, class, handle) = next_member_tx(c, 1_100).expect("a member transmit");
+            assert_eq!(class, MK_TX_MEMBER);
+            assert_eq!(RawPacket::decode(&raw).unwrap().payload_type, PT_GRP_DATA);
+            slots.push(handle.expect("handle") >> 30);
+        }
+        assert_eq!(slots, [0, 1, 0]);
+        assert!(next_member_tx(c, 1_100).is_none());
+    }
+}
+
+#[test]
+fn after_restart_a_waiting_message_resends_zero_hop() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0311_0000_0007);
+    let platform = role_platform(&mut seed, 2);
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "stuck");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_000, &mut events);
+        let (raw, _, handle) = next_member_tx(c, 1_000).expect("the flood");
+        let pkt = RawPacket::decode(&raw).unwrap();
+        assert_eq!(pkt.route, Route::Flood);
+        let handle = handle.expect("flood handle");
+        let trans = transmitted_cmd(handle, FORMAT_2);
+        assert_eq!(mk_command(c, ms(1_100), trans.as_ptr(), trans.len()), MK_OK);
+        recs.drain(c, 1_100);
+        // CHECK0 with no path puts the message in WAITING.
+        let t_wait = 1_100 + 180_000;
+        assert_eq!(mk_tick(c, ms(t_wait)), MK_OK);
+        let mut ev_wait = Vec::new();
+        recs.drain_into(c, t_wait, &mut ev_wait);
+        assert!(ev_wait.iter().any(|e| matches!(
+            decode_event(e),
+            ApiEvent::State {
+                state: OutboxState::Waiting,
+                ..
+            }
+        )));
+
+        // Reboot from the records.
+        let stored = recs.0.clone();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        recs.0.clear();
+        for (k, v) in &stored {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+
+        // Run the fake clock to the first zero-hop resend.
+        let mut now = 0u64;
+        let mut zero_hop = None;
+        for _ in 0..200 {
+            let d = mk_next_deadline(c);
+            if d == MK_NO_DEADLINE {
+                break;
+            }
+            now = now.max(d);
+            assert_eq!(mk_tick(c, ms(now)), MK_OK);
+            recs.drain(c, now);
+            while let Some((raw, class, _)) = next_member_tx(c, now) {
+                assert_eq!(class, MK_TX_MEMBER);
+                let p = RawPacket::decode(&raw).unwrap();
+                if p.payload_type == PT_GRP_DATA && p.route == Route::Direct && p.path.hops() == 0 {
+                    zero_hop = Some((raw, p));
+                    break;
+                }
+            }
+            if zero_hop.is_some() {
+                break;
+            }
+        }
+        let (_, p) = zero_hop.expect("a zero-hop resend after the reboot");
+        assert_eq!(p.payload[0], ha);
     }
 }
 

@@ -101,11 +101,27 @@ static void test_abi_checks(void) {
     mk_platform p = platform(NULL);
     mk_core *c = NULL;
     CHECK(mk_abi_version() == ((MK_ABI_MAJOR << 16) | MK_ABI_MINOR));
-    CHECK(MK_ABI_MINOR == 8);
+    CHECK(MK_ABI_MINOR == 9);
     CHECK(MK_EV_EARLIER_ON_DEPOT == 14);
     CHECK(mk_init(MK_ABI_MAJOR + 1, 0, &p, &c) == MK_ERR_ABI);
     CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR + 1, &p, &c) == MK_ERR_ABI);
     CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, NULL, &c) == MK_ERR_ARG);
+    /* Past four member channels is refused. */
+    mk_platform five = platform(NULL);
+    five.max_member_channels = 5;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &five, &c) == MK_ERR_ARG);
+    /* An ABI 0.8-sized struct has no member role, even if the field is set. */
+    mk_platform old = platform(NULL);
+    old.size = (uint32_t)offsetof(mk_platform, max_member_channels);
+    old.max_member_channels = 2;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &old, &c) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    mk_status st;
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    CHECK(mk_status_read(c, &st) == MK_OK);
+    CHECK(st.roles == 0);
+    CHECK(st.command_version == MK_FORMAT);
     CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
     /* Called before mk_start. */
     CHECK(mk_tick(c, at(0)) == MK_ERR_STATE);
@@ -271,6 +287,62 @@ static void test_member(void) {
     /* A bad invite is an input error, not a crash. */
     CHECK(mk_configure(c, at(0), MK_CFG_INVITE, (const uint8_t *)"nope", 4) ==
           MK_ERR_INPUT);
+}
+
+/* Two member channels: two invites, format 2 events carrying the channel hash. */
+static void test_two_member_channels(void) {
+    static const char invite2[] =
+        "MESHKEEP:AEAQACAIBAEAQCAIBAEAQCAIBAEAQCAAAAAAB777777QCEJCGNCAABCUMVZXI";
+    mk_platform p = platform(NULL);
+    p.max_member_channels = 2;
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_configure(c, at(0), MK_CFG_INVITE, (const uint8_t *)FIX_INVITE,
+                       strlen(FIX_INVITE)) == MK_OK);
+    CHECK(mk_configure(c, at(0), MK_CFG_INVITE, (const uint8_t *)invite2,
+                       strlen(invite2)) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+
+    uint8_t kind, key[MK_KEY_LEN], buf[MK_RECORD_MAX];
+    size_t len;
+    for (;;) {
+        int32_t r = mk_poll_output(c, &kind, key, buf, sizeof buf, &len);
+        CHECK(r >= 0);
+        if (r == 0) break;
+        if (kind == MK_OUT_PERSIST) {
+            CHECK(mk_persist_done(c, at(0), true) == MK_OK);
+        } else {
+            CHECK(kind == MK_OUT_EVENT);
+            CHECK(len >= 3 && buf[0] == MK_FORMAT_2);
+        }
+    }
+
+    /* send text "hello" on channel hash 0xd7 (secret [7; 16]) */
+    uint8_t cmd[2 + 1 + 12 + 5] = { MK_FORMAT_2, MK_CMD_SEND, 0xd7 };
+    memcpy(cmd + 15, "hello", 5);
+    CHECK(mk_command(c, at(1000), cmd, sizeof cmd) == MK_OK);
+    int queued = 0, state = 0;
+    for (;;) {
+        int32_t r = mk_poll_output(c, &kind, key, buf, sizeof buf, &len);
+        CHECK(r >= 0);
+        if (r == 0) break;
+        if (kind == MK_OUT_PERSIST) {
+            CHECK(mk_persist_done(c, at(1000), true) == MK_OK);
+        } else {
+            CHECK(kind == MK_OUT_EVENT);
+            CHECK(len >= 3 && buf[0] == MK_FORMAT_2);
+            CHECK(buf[2] == 0xd7);
+            if (buf[1] == MK_EV_QUEUED) queued++;
+            if (buf[1] == MK_EV_STATE) state++;
+        }
+    }
+    CHECK(queued == 1 && state >= 1);
+    mk_status st;
+    memset(&st, 0, sizeof st);
+    st.size = sizeof st;
+    CHECK(mk_status_read(c, &st) == MK_OK);
+    CHECK(st.roles == 1 && st.outbox_messages == 1);
+    CHECK(st.command_version == MK_FORMAT_2);
 }
 
 /* Answers every persist and keeps the epoch from a depot channel's record. */
@@ -635,6 +707,7 @@ int main(void) {
     test_abi_checks();
     test_depot();
     test_member();
+    test_two_member_channels();
     test_proto();
     test_block_depot();
     test_block_depot_blank_callback();
