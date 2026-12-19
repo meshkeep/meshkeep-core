@@ -9,6 +9,7 @@ pub mod cmd {
     pub const SYNC_NEXT_MESSAGE: u8 = 10; // :18
     pub const SET_RADIO_PARAMS: u8 = 11; // :19
     pub const SET_RADIO_TX_POWER: u8 = 12; // :20
+    pub const RESET_PATH: u8 = 13; // :21
     pub const SET_TUNING_PARAMS: u8 = 21; // :29
     pub const DEVICE_QUERY: u8 = 22; // :30
     pub const GET_CHANNEL: u8 = 31; // :39

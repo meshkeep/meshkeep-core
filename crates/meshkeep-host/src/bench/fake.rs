@@ -31,7 +31,7 @@ use meshkeep_core::proto::{
 };
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, Invite, MemberKeys, MessageId, Now, PT_GRP_DATA,
-    PT_RAW_CUSTOM, RawPacket, channel, channel_hash, region_key,
+    PT_RAW_CUSTOM, Path, RawPacket, Route, channel, channel_hash, region_key,
 };
 use rand_core::{CryptoRng, RngCore};
 
@@ -77,6 +77,12 @@ pub struct FakeFaults {
     pub duplicate_messages: bool,
     /// Push a Meshkeep code frame during a stock contact sync.
     pub leak_meshkeep: bool,
+    /// Accept CMD_RESET_PATH without forgetting the learned path.
+    pub ignore_reset_path: bool,
+    /// Make each stock direct message's last payload byte sender-dependent.
+    pub corrupt_direct: bool,
+    /// Make the Meshkeep companion flood even when it has a learned path.
+    pub flood_on_learned_path: bool,
 }
 
 /// The two journal files and the keyed record map shared across a fake reboot.
@@ -1045,6 +1051,7 @@ impl FakeSettings {
 struct Contact {
     pubkey: [u8; 32],
     out_path_len: u8,
+    out_path: Vec<u8>,
     name: String,
 }
 
@@ -1117,6 +1124,8 @@ struct Radio {
     queue: VecDeque<Vec<u8>>,
     channels: Vec<(u8, String, [u8; 16])>,
     contacts: Vec<Contact>,
+    /// Stock path and direct-message payloads already handled.
+    seen: HashSet<Vec<u8>>,
     /// Every frame the host wrote.
     sent: Vec<Vec<u8>>,
     /// Every raw packet put on air.
@@ -1167,6 +1176,8 @@ struct CliState {
     regions: Vec<[u8; 16]>,
 }
 
+const PT_TXT_MSG: u8 = 2;
+const PT_PATH: u8 = 8;
 const PT_ADVERT: u8 = 4;
 const PT_GRP_TXT: u8 = 5;
 const PT_TRACE: u8 = 9;
@@ -1239,7 +1250,9 @@ impl Radio {
         f.push(1);
         f.push(0);
         f.push(c.out_path_len);
-        f.extend_from_slice(&[0u8; 64]);
+        let mut path = c.out_path.clone();
+        path.resize(64, 0);
+        f.extend_from_slice(&path);
         let mut n = c.name.as_bytes().to_vec();
         n.resize(32, 0);
         f.extend_from_slice(&n);
@@ -1255,9 +1268,25 @@ const CMD_SEND_TXT_MSG: u8 = 2;
 const CMD_GET_CONTACTS: u8 = 4;
 const CMD_SET_ADVERT_NAME: u8 = 8;
 const CMD_ADD_UPDATE_CONTACT: u8 = 9;
+const CMD_RESET_PATH: u8 = 13;
 const CMD_REBOOT: u8 = 19;
 const CMD_GET_DEVICE_TIME: u8 = 5;
 const CMD_SET_DEVICE_TIME: u8 = 6;
+
+fn fake_shared_secret(a: &[u8; 32], b: &[u8; 32]) -> [u8; 16] {
+    let mut shared = [0u8; 16];
+    for (i, v) in shared.iter_mut().enumerate() {
+        *v = a[i] ^ b[i] ^ 0x5a;
+    }
+    shared
+}
+
+fn fake_xor(shared: &[u8], data: &[u8]) -> Vec<u8> {
+    data.iter()
+        .enumerate()
+        .map(|(i, b)| b ^ shared[i % shared.len()])
+        .collect()
+}
 
 fn stock_handle(r: &mut Radio, frame: &[u8], faults: FakeFaults, now_ms: u64) -> StockAct {
     let mut act = StockAct {
@@ -1375,15 +1404,38 @@ fn stock_handle(r: &mut Radio, frame: &[u8], faults: FakeFaults, now_ms: u64) ->
             let mut pubkey = [0u8; 32];
             pubkey.copy_from_slice(&frame[1..33]);
             let out_path_len = frame[35];
+            let mut out_path = Vec::new();
+            if out_path_len != 0xff {
+                let hash_size = usize::from(out_path_len >> 6) + 1;
+                let hops = usize::from(out_path_len & 0x3f);
+                let n = hash_size * hops;
+                if hash_size <= 3 && frame.len() >= 36 + n {
+                    out_path.extend_from_slice(&frame[36..36 + n]);
+                }
+            }
             let end = frame[100..132].iter().position(|&b| b == 0).unwrap_or(32);
             let name = String::from_utf8_lossy(&frame[100..100 + end]).into_owned();
             r.contacts.retain(|c| c.pubkey != pubkey);
             r.contacts.push(Contact {
                 pubkey,
                 out_path_len,
+                out_path,
                 name,
             });
             r.reply(vec![resp::OK]);
+        }
+        CMD_RESET_PATH if frame.len() >= 33 => {
+            let mut pubkey = [0u8; 32];
+            pubkey.copy_from_slice(&frame[1..33]);
+            if faults.ignore_reset_path {
+                r.reply(vec![resp::OK]);
+            } else if let Some(c) = r.contacts.iter_mut().find(|c| c.pubkey == pubkey) {
+                c.out_path_len = 0xff;
+                c.out_path.clear();
+                r.reply(vec![resp::OK]);
+            } else {
+                r.reply(vec![resp::ERR, ERR_NOT_FOUND]);
+            }
         }
         CMD_GET_CONTACTS => {
             let mut start = vec![RESP_CONTACTS_START, 0, 0, 0, 0];
@@ -1412,31 +1464,44 @@ fn stock_handle(r: &mut Radio, frame: &[u8], faults: FakeFaults, now_ms: u64) ->
             };
             let text = &frame[13..];
             // Direct message envelope shape: dest hash, src hash, MAC, encrypted body.
+            // The MAC and ciphertext depend only on the shared secret and plaintext, so
+            // both directions match apart from the swapped destination and source hashes.
+            let shared = fake_shared_secret(&c.pubkey, &r.pubkey);
             let mut payload = Vec::new();
             payload.push(c.pubkey[0]);
             payload.push(r.pubkey[0]);
-            payload.extend_from_slice(&[r.pubkey[1] ^ 0x33, r.pubkey[2] ^ 0x44]);
+            payload.extend_from_slice(&[shared[0] ^ 0x33, shared[1] ^ 0x44]);
             let mut plain = Vec::new();
             plain.extend_from_slice(&ts);
             plain.push(attempt);
             plain.extend_from_slice(text);
-            let shared = {
-                let mut v = Vec::new();
-                for i in 0..16 {
-                    v.push(c.pubkey[i] ^ r.pubkey[i] ^ 0x5a);
-                }
-                v
-            };
-            for (i, b) in plain.iter().enumerate() {
-                payload.push(b ^ shared[i % shared.len()]);
-            }
+            payload.extend_from_slice(&fake_xor(&shared, &plain));
             // pad to a 16-byte boundary as upstream does
             while (payload.len() - 2) % 16 != 0 {
                 payload.push(0);
             }
-            let mut raw = vec![0x01 | (PT_TXT_MSG_CONST << 2), 0];
-            raw.extend_from_slice(&payload);
-            let mut f = vec![resp::SENT, 1];
+            if faults.corrupt_direct
+                && let Some(last) = payload.last_mut()
+            {
+                *last ^= r.pubkey[0];
+            }
+            let flood = c.out_path_len == 0xff || (faults.flood_on_learned_path && r.mk.is_some());
+            let route = if flood { Route::Flood } else { Route::Direct };
+            let path = if flood {
+                Path::empty(1)
+            } else {
+                Path::from_wire(c.out_path_len, &c.out_path).unwrap_or_else(|_| Path::empty(1))
+            };
+            let raw = RawPacket {
+                route,
+                payload_type: PT_TXT_MSG,
+                path,
+                payload: heapless::Vec::from_slice(&payload).expect("direct payload fits"),
+            }
+            .encode()
+            .expect("direct packet encodes")
+            .to_vec();
+            let mut f = vec![resp::SENT, u8::from(flood)];
             f.extend_from_slice(&0u32.to_le_bytes());
             f.extend_from_slice(&1000u32.to_le_bytes());
             r.reply(f);
@@ -1460,8 +1525,6 @@ fn stock_handle(r: &mut Radio, frame: &[u8], faults: FakeFaults, now_ms: u64) ->
     }
     act
 }
-
-const PT_TXT_MSG_CONST: u8 = 2;
 
 #[derive(Default)]
 struct State {
@@ -1614,8 +1677,15 @@ impl State {
                     for o in self.mk_air(j, now, air) {
                         new_air.push((j, o));
                     }
+                    for o in receive_stock_paths(&mut self.radios[j], &raw) {
+                        self.radios[j].transmitted.push(o.clone());
+                        new_air.push((j, o));
+                    }
                 } else {
-                    receive(&mut self.radios[j], &raw);
+                    for o in receive(&mut self.radios[j], &raw) {
+                        self.radios[j].transmitted.push(o.clone());
+                        new_air.push((j, o));
+                    }
                 }
             }
             for e in new_air {
@@ -1861,16 +1931,127 @@ fn split(raw: &[u8]) -> Option<(u8, u8, u8, &[u8])> {
     Some((route, (h >> 2) & 15, pl, payload))
 }
 
-fn receive(r: &mut Radio, raw: &[u8]) {
-    let Some((route, ptype, pl, payload)) = split(raw) else {
-        return;
+fn path_packet(
+    r: &Radio,
+    to: &[u8; 32],
+    route: Route,
+    outer_path: Path,
+    payload_path: &Path,
+    extra_type: u8,
+    extra: &[u8],
+) -> Vec<u8> {
+    let shared = fake_shared_secret(to, &r.pubkey);
+    let mut data = Vec::new();
+    data.push(payload_path.path_len_byte());
+    data.extend_from_slice(payload_path.bytes());
+    if extra.is_empty() {
+        data.push(0xFF);
+        data.extend_from_slice(&[0, 0, 0, 0]);
+    } else {
+        data.push(extra_type);
+        data.extend_from_slice(extra);
+    }
+    let mut payload = Vec::new();
+    payload.push(to[0]);
+    payload.push(r.pubkey[0]);
+    payload.extend_from_slice(&[shared[0] ^ 0x33, shared[1] ^ 0x44]);
+    payload.extend_from_slice(&fake_xor(&shared, &data));
+    RawPacket {
+        route,
+        payload_type: PT_PATH,
+        path: outer_path,
+        payload: heapless::Vec::from_slice(&payload).expect("path payload fits"),
+    }
+    .encode()
+    .expect("path packet encodes")
+    .to_vec()
+}
+
+/// Stock direct-message and PATH handling: a flood direct message returns a
+/// flood PATH packet, and a received PATH packet updates the contact's path
+/// and, if it came by flood, answers with a direct reciprocal path.
+fn receive_stock_paths(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(p) = RawPacket::decode(raw) else {
+        return Vec::new();
     };
+    if p.payload_type != PT_TXT_MSG && p.payload_type != PT_PATH {
+        return Vec::new();
+    }
+    let mut key = vec![p.payload_type];
+    key.extend_from_slice(&p.payload);
+    if !r.seen.insert(key) {
+        return Vec::new();
+    }
+    let mut replies = Vec::new();
+    if p.payload_type == PT_TXT_MSG && p.route == Route::Flood && p.payload.len() >= 2 {
+        let dest = p.payload[0];
+        let src = p.payload[1];
+        if dest == r.pubkey[0]
+            && let Some(c) = r.contacts.iter().find(|c| c.pubkey[0] == src).cloned()
+        {
+            replies.push(path_packet(
+                r,
+                &c.pubkey,
+                Route::Flood,
+                Path::empty(1),
+                &p.path,
+                3,
+                &[0u8; 6],
+            ));
+        }
+    } else if p.payload_type == PT_PATH && p.payload.len() >= 4 {
+        let dest = p.payload[0];
+        let src = p.payload[1];
+        if dest == r.pubkey[0]
+            && let Some(idx) = r.contacts.iter().position(|c| c.pubkey[0] == src)
+        {
+            let contact = r.contacts[idx].clone();
+            let shared = fake_shared_secret(&contact.pubkey, &r.pubkey);
+            let data = fake_xor(&shared, &p.payload[4..]);
+            if let Some(path_len) = data.first().copied() {
+                let hash_size = usize::from(path_len >> 6) + 1;
+                let hops = usize::from(path_len & 0x3f);
+                let n = hash_size * hops;
+                if hash_size <= 3
+                    && data.len() > n
+                    && let Ok(learned) = Path::from_wire(path_len, &data[1..1 + n])
+                {
+                    r.contacts[idx].out_path_len = path_len;
+                    r.contacts[idx].out_path = data[1..1 + n].to_vec();
+                    let mut push = vec![0x81];
+                    push.extend_from_slice(&contact.pubkey);
+                    r.deliver(push);
+                    if p.route == Route::Flood {
+                        replies.push(path_packet(
+                            r,
+                            &contact.pubkey,
+                            Route::Direct,
+                            learned,
+                            &p.path,
+                            0xFF,
+                            &[],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    replies
+}
+
+fn receive(r: &mut Radio, raw: &[u8]) -> Vec<Vec<u8>> {
+    let Some((route, ptype, pl, payload)) = split(raw) else {
+        return Vec::new();
+    };
+    if ptype == PT_TXT_MSG || ptype == PT_PATH {
+        return receive_stock_paths(r, raw);
+    }
     let flood = route == 0 || route == 1;
     if ptype == PT_ADVERT && payload.len() >= 32 {
         let mut f = vec![push::ADVERT];
         f.extend_from_slice(&payload[..32]);
         r.deliver(f);
-        return;
+        return Vec::new();
     }
     if ptype == PT_TRACE && !flood && payload.len() > 9 {
         let hashes = &payload[9..];
@@ -1882,10 +2063,10 @@ fn receive(r: &mut Radio, raw: &[u8]) {
             f.push(0x28);
             r.deliver(f);
         }
-        return;
+        return Vec::new();
     }
     if !flood && pl & 63 != 0 {
-        return;
+        return Vec::new();
     }
     if ptype == PT_GRP_DATA {
         for (slot, _, secret) in &r.channels {
@@ -1909,13 +2090,14 @@ fn receive(r: &mut Radio, raw: &[u8]) {
             f.extend_from_slice(&record);
             r.queue.push_back(f);
             r.deliver(vec![push::MSG_WAITING]);
-            return;
+            return Vec::new();
         }
     } else if ptype == PT_RAW_CUSTOM && !flood {
         let mut f = vec![push::RAW_DATA, SNR_X4, RSSI as u8, 0xFF];
         f.extend_from_slice(payload);
         r.deliver(f);
     }
+    Vec::new()
 }
 
 /// A shared fake channel and its radios. Cloning shares the same channel.
@@ -1978,6 +2160,21 @@ impl FakeAir {
     /// Leaks a Meshkeep code frame into a stock contact sync.
     pub fn leak_meshkeep(&self) {
         self.state.lock().unwrap().faults.leak_meshkeep = true;
+    }
+
+    /// Accepts CMD_RESET_PATH without clearing a learned path.
+    pub fn ignore_reset_path(&self) {
+        self.state.lock().unwrap().faults.ignore_reset_path = true;
+    }
+
+    /// Makes the two directions of a stock direct message differ in the payload.
+    pub fn corrupt_direct(&self) {
+        self.state.lock().unwrap().faults.corrupt_direct = true;
+    }
+
+    /// Makes the Meshkeep companion flood even with a learned path.
+    pub fn flood_on_learned_path(&self) {
+        self.state.lock().unwrap().faults.flood_on_learned_path = true;
     }
 
     /// Holds the Meshkeep radio `name`'s packets `ms` in its transmit queue,

@@ -43,8 +43,8 @@ use meshkeep_core::{
 use super::cli::CliReport;
 use super::rig::{LinkSession, MKCOMPANION as MK_ROLE};
 use super::{
-    BenchError, CMD_ADD_UPDATE_CONTACT, CMD_GET_CONTACTS, CMD_SEND_TXT_MSG, CMD_SET_ADVERT_NAME,
-    Connector, Nodes, Planned, Scenario, Verdict,
+    BenchError, CMD_ADD_UPDATE_CONTACT, CMD_GET_CONTACTS, CMD_RESET_PATH, CMD_SEND_TXT_MSG,
+    CMD_SET_ADVERT_NAME, Connector, Nodes, Planned, Scenario, Verdict,
 };
 use crate::clock::HostClock;
 use crate::depot_cmd::hex;
@@ -937,6 +937,25 @@ fn send_txt_frame(recipient: &[u8; 32], ts: u32, text: &str) -> Vec<u8> {
     f
 }
 
+fn reset_path_frame(pubkey: &[u8; 32]) -> Vec<u8> {
+    let mut f = vec![CMD_RESET_PATH];
+    f.extend_from_slice(pubkey);
+    f
+}
+
+async fn reset_paths_on_both<K: Connector, C: HostClock>(
+    nodes: &mut Nodes<K, C>,
+    mk: usize,
+    obs: usize,
+    clock: &C,
+    mk_key: &[u8; 32],
+    obs_key: &[u8; 32],
+) -> Result<(), BenchError> {
+    stock_exchange_on(nodes, obs, clock, &reset_path_frame(mk_key), resp::OK).await?;
+    stock_exchange_on(nodes, mk, clock, &reset_path_frame(obs_key), resp::OK).await?;
+    Ok(())
+}
+
 fn trace_frame(tag: u32, auth: u32, path: &[u8]) -> Vec<u8> {
     let mut f = vec![meshkeep_companion::codes::cmd::SEND_TRACE_PATH];
     f.extend_from_slice(&tag.to_le_bytes());
@@ -984,9 +1003,10 @@ fn compare_exact(a: &RawPacket, b: &RawPacket) -> Vec<String> {
     d
 }
 
-/// What differs between two direct-message packets beyond the allowed key and
-/// ciphertext differences: route, type, path and total length must match.
-fn compare_direct_shape(a: &RawPacket, b: &RawPacket) -> Vec<String> {
+/// What differs between two direct messages: route, type, path and total
+/// length must match, and the payload must match byte for byte once the two
+/// leading hashes (destination and source) are swapped.
+fn compare_direct_swapped(a: &RawPacket, b: &RawPacket) -> Vec<String> {
     let mut d = Vec::new();
     if a.route != b.route {
         d.push(format!("route {:?} vs {:?}", a.route, b.route));
@@ -1001,7 +1021,11 @@ fn compare_direct_shape(a: &RawPacket, b: &RawPacket) -> Vec<String> {
         || a.path.hops() != b.path.hops()
         || a.path.bytes() != b.path.bytes()
     {
-        d.push("path differs".into());
+        d.push(format!(
+            "path [{}] vs [{}]",
+            hex(a.path.bytes()),
+            hex(b.path.bytes())
+        ));
     }
     if a.payload.len() != b.payload.len() {
         d.push(format!(
@@ -1009,6 +1033,22 @@ fn compare_direct_shape(a: &RawPacket, b: &RawPacket) -> Vec<String> {
             a.payload.len(),
             b.payload.len()
         ));
+    } else if a.payload.len() < 2 {
+        d.push("payload shorter than the two hashes".into());
+    } else {
+        let mut swapped = b.payload.clone();
+        swapped.swap(0, 1);
+        if a.payload != swapped {
+            let at = a
+                .payload
+                .iter()
+                .zip(swapped.iter())
+                .position(|(x, y)| x != y);
+            d.push(match at {
+                Some(i) => format!("payload differs at byte {i} beyond the swapped hashes"),
+                None => "payload differs".into(),
+            });
+        }
     }
     d
 }
@@ -1017,6 +1057,29 @@ fn find_origin(heard: &[Heard], ptype: u8, flood: bool) -> Option<&RawPacket> {
     heard.iter().filter_map(|h| h.pkt.as_ref()).find(|p| {
         p.payload_type == ptype && p.path.hops() == 0 && (p.route == Route::Direct) != flood
     })
+}
+
+fn find_direct_origin(heard: &[Heard], ptype: u8) -> Result<Option<&RawPacket>, String> {
+    let mut nonzero = None;
+    for p in heard.iter().filter_map(|h| h.pkt.as_ref()) {
+        if p.payload_type != ptype || p.route != Route::Direct {
+            continue;
+        }
+        if p.path.hops() == 0 {
+            return Ok(Some(p));
+        }
+        if nonzero.is_none() {
+            nonzero = Some(p);
+        }
+    }
+    match nonzero {
+        Some(p) => Err(format!(
+            "Direct packet has {} hop(s) and path [{}], want zero hops",
+            p.path.hops(),
+            hex(p.path.bytes())
+        )),
+        None => Ok(None),
+    }
 }
 
 fn record_result<K: Connector, C: HostClock>(
@@ -1280,8 +1343,10 @@ impl Compat {
         };
         record_result(nodes, &mut failed, "channel messages match stock, both ways", chan_part);
 
-        // 3. Direct messages, both ways.
+        // 3. Direct messages, both ways. Reset both contact paths before each
+        // send so both messages go flood with an empty path and match stock.
         let dm_text = format!("mk-compat dm {}", self.run);
+        reset_paths_on_both(nodes, mk, obs, clock, &mk_key, &obs_key).await?;
         let mk_mark = mk_heard.len();
         stock_exchange_on(
             nodes,
@@ -1293,6 +1358,7 @@ impl Compat {
         .await?;
         let _ = listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?;
         let obs_dm = find_origin(&mk_heard[mk_mark..], PT_TXT_MSG, true).cloned();
+        reset_paths_on_both(nodes, mk, obs, clock, &mk_key, &obs_key).await?;
         let obs_mark = obs_heard.len();
         stock_exchange_on(
             nodes,
@@ -1306,24 +1372,90 @@ impl Compat {
         let mk_dm = find_origin(&obs_heard[obs_mark..], PT_TXT_MSG, true).cloned();
         let dm_part = match (&obs_dm, &mk_dm) {
             (Some(a), Some(b)) => {
-                let d = compare_direct_shape(a, b);
+                let d = compare_direct_swapped(a, b);
                 if d.is_empty() {
                     Ok(format!(
-                        "same header, path and {} payload bytes both ways (key and ciphertext differ)",
+                        "flood, empty path, {} payload bytes identical apart from the swapped hashes",
                         a.payload.len()
                     ))
                 } else {
                     Err(d.join(", "))
                 }
             }
-            (None, _) => {
-                Err("companion under test heard no direct message from the stock observer".into())
-            }
-            (_, None) => {
-                Err("stock observer heard no direct message from the companion under test".into())
-            }
+            (None, _) => Err(
+                "companion under test heard no flood direct message from the stock observer".into(),
+            ),
+            (_, None) => Err(
+                "stock observer heard no flood direct message from the companion under test".into(),
+            ),
         };
-        record_result(nodes, &mut failed, "direct messages match stock, both ways", dm_part);
+        record_result(
+            nodes,
+            &mut failed,
+            "direct messages match stock, both ways",
+            dm_part,
+        );
+
+        // With the path learned by the flood exchange, send one message each
+        // way and require Direct on both, byte-identical apart from the swapped
+        // hashes.
+        let ts_direct = ts.wrapping_add(1);
+        let dm_direct_text = format!("mk-compat dm direct {}", self.run);
+        let mk_mark = mk_heard.len();
+        stock_exchange_on(
+            nodes,
+            obs,
+            clock,
+            &send_txt_frame(&mk_key, ts_direct, &dm_direct_text),
+            resp::SENT,
+        )
+        .await?;
+        let _ = listen_on(nodes, mk, clock, COMPANION_WAIT_MS, &mut mk_heard).await?;
+        let obs_direct = find_direct_origin(&mk_heard[mk_mark..], PT_TXT_MSG);
+        let obs_mark = obs_heard.len();
+        stock_exchange_on(
+            nodes,
+            mk,
+            clock,
+            &send_txt_frame(&obs_key, ts_direct, &dm_direct_text),
+            resp::SENT,
+        )
+        .await?;
+        let _ = listen_on(nodes, obs, clock, COMPANION_WAIT_MS, &mut obs_heard).await?;
+        let mk_direct = find_direct_origin(&obs_heard[obs_mark..], PT_TXT_MSG);
+        let direct_part = match (&obs_direct, &mk_direct) {
+            (Err(e), _) => Err(format!(
+                "companion under test heard a Direct packet with a non-zero hop count: {e}"
+            )),
+            (_, Err(e)) => Err(format!(
+                "stock observer heard a Direct packet with a non-zero hop count: {e}"
+            )),
+            (Ok(Some(a)), Ok(Some(b))) => {
+                let d = compare_direct_swapped(a, b);
+                if d.is_empty() {
+                    Ok(format!(
+                        "route Direct, {} payload bytes identical apart from the swapped hashes",
+                        a.payload.len()
+                    ))
+                } else {
+                    Err(d.join(", "))
+                }
+            }
+            (Ok(None), _) => Err(
+                "companion under test heard no zero-hop Direct message from the stock observer"
+                    .into(),
+            ),
+            (_, Ok(None)) => Err(
+                "stock observer heard no zero-hop Direct message from the companion under test"
+                    .into(),
+            ),
+        };
+        record_result(
+            nodes,
+            &mut failed,
+            "direct messages match stock along the learned path, both ways",
+            direct_part,
+        );
 
         // 4. Path discovery by trace through the stock repeater, both ways.
         let tag_a = self.run.wrapping_add(0x11);
@@ -1675,6 +1807,55 @@ mod tests {
         assert!(!compare_relay_pair(&s, &o2).is_empty());
         let o3 = advert(Route::Flood, &[5], 0x82, "x", 1);
         assert!(!compare_relay_pair(&s, &o3).is_empty());
+    }
+
+    #[test]
+    fn direct_messages_must_match_after_swapping_hashes() {
+        let packet = |route, dest, src, body: &[u8]| {
+            let mut payload = vec![dest, src];
+            payload.extend_from_slice(body);
+            RawPacket {
+                route,
+                payload_type: PT_TXT_MSG,
+                path: Path::empty(1),
+                payload: heapless::Vec::from_slice(&payload).unwrap(),
+            }
+        };
+        let a = packet(Route::Flood, 0x26, 0x98, &[1, 2, 3]);
+        let b = packet(Route::Flood, 0x98, 0x26, &[1, 2, 3]);
+        assert!(compare_direct_swapped(&a, &b).is_empty());
+        let wrong_route = packet(Route::Direct, 0x98, 0x26, &[1, 2, 3]);
+        assert!(!compare_direct_swapped(&a, &wrong_route).is_empty());
+        let wrong_byte = packet(Route::Flood, 0x98, 0x26, &[1, 2, 4]);
+        assert!(!compare_direct_swapped(&a, &wrong_byte).is_empty());
+        let wrong_len = packet(Route::Flood, 0x98, 0x26, &[1, 2]);
+        assert!(!compare_direct_swapped(&a, &wrong_len).is_empty());
+    }
+
+    #[test]
+    fn direct_packet_with_a_non_zero_hop_count_is_reported_distinctly() {
+        let payload = heapless::Vec::from_slice(&[0x26, 0x98, 1, 2]).unwrap();
+        let one_hop = RawPacket {
+            route: Route::Direct,
+            payload_type: PT_TXT_MSG,
+            path: Path::from_wire(1, &[0x21]).unwrap(),
+            payload: payload.clone(),
+        };
+        let heard = vec![Heard::new(0, one_hop.encode().unwrap().to_vec())];
+        let err = find_direct_origin(&heard, PT_TXT_MSG).unwrap_err();
+        assert!(
+            err.contains("Direct packet has 1 hop") && err.contains("want zero hops"),
+            "{err}"
+        );
+        assert!(find_direct_origin(&[], PT_TXT_MSG).unwrap().is_none());
+        let zero_hop = RawPacket {
+            route: Route::Direct,
+            payload_type: PT_TXT_MSG,
+            path: Path::empty(1),
+            payload,
+        };
+        let heard = vec![Heard::new(0, zero_hop.encode().unwrap().to_vec())];
+        assert!(find_direct_origin(&heard, PT_TXT_MSG).unwrap().is_some());
     }
 
     #[test]
