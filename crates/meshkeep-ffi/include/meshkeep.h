@@ -19,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 9
+#define MK_ABI_MINOR 10
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -491,6 +491,43 @@ typedef struct {
 } mk_journal_ops;
 
 /*
+ The event journal on raw NOR flash: `blocks` consecutive erase blocks from
+ `first_block` of a device with `block_size`-byte blocks and a program unit
+ of `prog_size` bytes (1 to 4096, a power of two that divides `block_size`;
+ 16 with flash encryption). The core keeps its own segment headers and
+ records there and recovers after a power cut at any point, so the platform
+ gives plain storage callbacks and no filesystem. `read`, `prog`, `erase`
+ and `sync` return 0 on success or a negative value on failure; `prog`
+ offsets and lengths are multiples of `prog_size`, and `sync` may be a
+ no-op where `prog` and `erase` are durable on return. `blank` is
+ optional, as in `mk_storage_ops`: NULL reads the range and takes all 0xFF
+ as blank. The region needs 2 or more blocks, each at least one header and
+ one largest record. Added in ABI 0.10.
+ */
+typedef struct {
+  void *ctx;
+  uint32_t block_size;
+  uint32_t prog_size;
+  /*
+   First erase block the journal owns, counted from the start of the
+   device the callbacks address.
+   */
+  uint32_t first_block;
+  /*
+   Erase blocks the journal owns, 2 or more.
+   */
+  uint32_t blocks;
+  int32_t (*read)(void*, uint32_t, uint32_t, uint8_t*, size_t);
+  int32_t (*prog)(void*, uint32_t, uint32_t, const uint8_t*, size_t);
+  int32_t (*erase)(void*, uint32_t);
+  /*
+   Durable on return.
+   */
+  int32_t (*sync)(void*);
+  int32_t (*blank)(void*, uint32_t, uint32_t, uint32_t);
+} mk_journal_nor_ops;
+
+/*
  What the platform gives the core. Fields only ever append; `size` tells
  the library which exist.
  */
@@ -583,6 +620,14 @@ typedef struct {
    `MK_ERR_STORAGE` for a store failure.
    */
   const mk_journal_ops *journal;
+  /*
+   Optional, added in ABI 0.10. The event journal on raw NOR flash, which
+   survives a power cut at any point; NULL without one. The same rules as
+   `journal` apply, and the two are exclusive: both set is `MK_ERR_ARG`.
+   A failure to open is `MK_ERR_ARG` for a bad struct and
+   `MK_ERR_STORAGE` for a region the device cannot hold or a device error.
+   */
+  const mk_journal_nor_ops *journal_nor;
 } mk_platform;
 
 /*

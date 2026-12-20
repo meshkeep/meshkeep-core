@@ -249,6 +249,7 @@ impl RadioNode {
                 ceiling: core::ptr::null(),
                 max_member_channels: 2,
                 journal: core::ptr::null(),
+                journal_nor: core::ptr::null(),
             },
             core: core::ptr::null_mut(),
             jstore,

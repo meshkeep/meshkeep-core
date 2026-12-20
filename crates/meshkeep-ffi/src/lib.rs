@@ -35,7 +35,7 @@ use rt::{Hooks, PlatformRng, Racy, Slot};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 9;
+pub const MK_ABI_MINOR: u32 = 10;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -324,6 +324,36 @@ pub struct mk_journal_ops {
     pub reset: Option<unsafe extern "C" fn(*mut c_void, u8) -> i32>,
 }
 
+/// The event journal on raw NOR flash: `blocks` consecutive erase blocks from
+/// `first_block` of a device with `block_size`-byte blocks and a program unit
+/// of `prog_size` bytes (1 to 4096, a power of two that divides `block_size`;
+/// 16 with flash encryption). The core keeps its own segment headers and
+/// records there and recovers after a power cut at any point, so the platform
+/// gives plain storage callbacks and no filesystem. `read`, `prog`, `erase`
+/// and `sync` return 0 on success or a negative value on failure; `prog`
+/// offsets and lengths are multiples of `prog_size`, and `sync` may be a
+/// no-op where `prog` and `erase` are durable on return. `blank` is
+/// optional, as in `mk_storage_ops`: NULL reads the range and takes all 0xFF
+/// as blank. The region needs 2 or more blocks, each at least one header and
+/// one largest record. Added in ABI 0.10.
+#[repr(C)]
+pub struct mk_journal_nor_ops {
+    pub ctx: *mut c_void,
+    pub block_size: u32,
+    pub prog_size: u32,
+    /// First erase block the journal owns, counted from the start of the
+    /// device the callbacks address.
+    pub first_block: u32,
+    /// Erase blocks the journal owns, 2 or more.
+    pub blocks: u32,
+    pub read: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> i32>,
+    pub prog: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *const u8, usize) -> i32>,
+    pub erase: Option<unsafe extern "C" fn(*mut c_void, u32) -> i32>,
+    /// Durable on return.
+    pub sync: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    pub blank: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32>,
+}
+
 /// The keyed copies of the depot's ceilings, for a log on a microSD card
 /// (depot-store.md, Writing): a card may lose a run of trailing synced
 /// records, so each ceiling raise is first saved here, in a keyed record in
@@ -407,6 +437,12 @@ pub struct mk_platform {
     /// failure to open is `MK_ERR_ARG` for a bad struct or size, or
     /// `MK_ERR_STORAGE` for a store failure.
     pub journal: *const mk_journal_ops,
+    /// Optional, added in ABI 0.10. The event journal on raw NOR flash, which
+    /// survives a power cut at any point; NULL without one. The same rules as
+    /// `journal` apply, and the two are exclusive: both set is `MK_ERR_ARG`.
+    /// A failure to open is `MK_ERR_ARG` for a bad struct and
+    /// `MK_ERR_STORAGE` for a region the device cannot hold or a device error.
+    pub journal_nor: *const mk_journal_nor_ops,
 }
 
 /// Counters and flags. Fields only ever append; `size` is set by the caller
@@ -579,14 +615,35 @@ macro_rules! field {
 #[inline(never)]
 unsafe fn check_journal(platform: *const mk_platform, size: usize) -> Result<(), i32> {
     let ops = field!(platform, size, journal, *const mk_journal_ops).unwrap_or(core::ptr::null());
-    if ops.is_null() {
+    let nor =
+        field!(platform, size, journal_nor, *const mk_journal_nor_ops).unwrap_or(core::ptr::null());
+    if ops.is_null() && nor.is_null() {
         return Ok(());
+    }
+    // One journal only.
+    if !ops.is_null() && !nor.is_null() {
+        return Err(MK_ERR_ARG);
     }
     // A journal needs the member role; max_member_channels 0 is exact ABI
     // 0.8 behaviour.
     let max_member_channels = field!(platform, size, max_member_channels, u32).unwrap_or(0);
     if max_member_channels == 0 {
         return Err(MK_ERR_ARG);
+    }
+    if !nor.is_null() {
+        // SAFETY: non-null; the platform promises a valid struct.
+        let j = unsafe { &*nor };
+        let (Some(_), Some(_), Some(_), Some(_)) = (j.read, j.prog, j.erase, j.sync) else {
+            return Err(MK_ERR_ARG);
+        };
+        if j.block_size == 0
+            || j.prog_size == 0
+            || j.blocks < 2
+            || j.first_block.checked_add(j.blocks).is_none()
+        {
+            return Err(MK_ERR_ARG);
+        }
+        return Ok(());
     }
     // SAFETY: non-null; the platform promises a valid struct.
     let j = unsafe { &*ops };
@@ -599,12 +656,18 @@ unsafe fn check_journal(platform: *const mk_platform, size: usize) -> Result<(),
     Ok(())
 }
 
-/// Opens the journal from `mk_platform.journal`, if present.
+/// Opens the journal from `mk_platform.journal` or `journal_nor`, if present.
 #[inline(never)]
 unsafe fn open_journal(
     platform: *const mk_platform,
     size: usize,
 ) -> Result<Option<JournalHandle>, i32> {
+    let nor =
+        field!(platform, size, journal_nor, *const mk_journal_nor_ops).unwrap_or(core::ptr::null());
+    if !nor.is_null() {
+        // SAFETY: non-null and validated by `check_journal`.
+        return unsafe { open_journal_nor(&*nor) }.map(Some);
+    }
     let ops = field!(platform, size, journal, *const mk_journal_ops).unwrap_or(core::ptr::null());
     if ops.is_null() {
         return Ok(None);
@@ -626,6 +689,35 @@ unsafe fn open_journal(
     let journal = JournalHandle::open(alloc::boxed::Box::new(store), j.size_bytes, &mut rng)
         .map_err(|()| MK_ERR_STORAGE)?;
     Ok(Some(journal))
+}
+
+/// Opens the NOR journal over the platform's flash callbacks.
+#[inline(never)]
+fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
+    let (Some(read), Some(prog), Some(erase), Some(sync)) = (j.read, j.prog, j.erase, j.sync)
+    else {
+        return Err(MK_ERR_ARG);
+    };
+    let dev = store::CStorage {
+        ctx: j.ctx,
+        geo: meshkeep_core::depot::blockstore::Geometry {
+            block_size: j.block_size,
+            block_count: j.first_block + j.blocks,
+            prog_size: j.prog_size,
+        },
+        read,
+        prog,
+        erase,
+        sync,
+        blank: j.blank,
+    };
+    let region = meshkeep_core::proto::journal_nor::NorRegion {
+        first_block: j.first_block,
+        blocks: j.blocks,
+    };
+    let mut rng = PlatformRng;
+    JournalHandle::open_nor(alloc::boxed::Box::new(dev), region, &mut rng)
+        .map_err(|()| MK_ERR_STORAGE)
 }
 
 /// Creates the one node. Pass `MK_ABI_MAJOR` and `MK_ABI_MINOR` from the
