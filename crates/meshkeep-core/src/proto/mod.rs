@@ -122,6 +122,15 @@ const TRANSFER_CAP: usize = 1 + MAX_TRANSFER as usize;
 
 /// Failed reads of one event in a row that end a stream's journal.
 const STREAM_READ_TRIES: u8 = 4;
+/// Wait before each retry of a failed stream read, as for failed appends.
+const STREAM_READ_WAIT_MS: [Millis; 3] = [1_000, 10_000, 60_000];
+
+#[derive(Clone, Copy)]
+struct ReadFail {
+    seq: u32,
+    tries: u8,
+    due: Millis,
+}
 
 pub const OP_HELLO: u8 = 0x01;
 pub const OP_STATUS: u8 = 0x02;
@@ -271,6 +280,9 @@ struct JournalInner {
     /// The ID a restart takes: drawn from the injected generator at open,
     /// then stepped.
     spare_id: u32,
+    /// A restart failed part way: the journal holds nothing usable and takes
+    /// no append until a restart succeeds.
+    dead: bool,
 }
 
 /// A shared handle to the event journal: the server reads pushes from it and
@@ -301,6 +313,7 @@ impl JournalHandle {
             inner: Rc::new(RefCell::new(JournalInner {
                 engine: Engine::Files { journal, store },
                 spare_id,
+                dead: false,
             })),
         })
     }
@@ -320,6 +333,7 @@ impl JournalHandle {
             inner: Rc::new(RefCell::new(JournalInner {
                 engine: Engine::Nor { journal, dev },
                 spare_id,
+                dead: false,
             })),
         })
     }
@@ -334,6 +348,9 @@ impl JournalHandle {
     }
 
     pub fn append(&self, event: &[u8]) -> Result<u32, ()> {
+        if self.needs_restart() {
+            self.restart()?;
+        }
         let mut inner = self.inner.borrow_mut();
         match &mut inner.engine {
             Engine::Files { journal, store } => journal.append(store.as_mut(), event),
@@ -349,8 +366,15 @@ impl JournalHandle {
         }
     }
 
+    /// True after a restart failed part way and until one succeeds. The
+    /// journal takes no append meanwhile.
+    pub fn needs_restart(&self) -> bool {
+        self.inner.borrow().dead
+    }
+
     /// Starts a new journal: a new ID and sequences from 0, every held event
-    /// dropped. The server does this when events cannot be read.
+    /// dropped. The server does this when events cannot be read. On failure
+    /// the journal is refused appends until a later restart succeeds.
     pub fn restart(&self) -> Result<(), ()> {
         let mut inner = self.inner.borrow_mut();
         let mut id = inner.spare_id;
@@ -365,6 +389,7 @@ impl JournalHandle {
             Engine::Files { journal, store } => journal.restart(store.as_mut(), id),
             Engine::Nor { journal, dev } => journal.restart(dev.as_mut(), id),
         };
+        inner.dead = r.is_err();
         if r.is_ok() {
             inner.spare_id = id.wrapping_mul(0x9e37_79b9).wrapping_add(1);
         }
@@ -539,10 +564,11 @@ pub struct Server {
     member_settled: bool,
     /// The event journal, once the host attached one.
     journal: Option<JournalHandle>,
-    /// The sequence a stream read keeps failing on, and how many times in a row.
-    read_fails: Option<(u32, u8)>,
-    /// A restart of the journal after failed reads has not succeeded yet.
-    read_fault: bool,
+    /// The sequence a stream read keeps failing on, how many times in a row,
+    /// and when the next try is due.
+    read_fails: Option<ReadFail>,
+    /// The last time the server was given.
+    now: Millis,
     /// The event currently being pushed, one part per poll.
     push: Option<Push>,
 }
@@ -620,7 +646,7 @@ impl Server {
             member_settled: true,
             journal: None,
             read_fails: None,
-            read_fault: false,
+            now: 0,
             push: None,
         }
     }
@@ -760,8 +786,9 @@ impl Server {
     /// Bit 0: a write of the server's records has failed four times in a
     /// row.
     pub fn faults(&self) -> u8 {
+        let restarting = self.journal.as_ref().is_some_and(|j| j.needs_restart());
         u8::from(self.writer.fault())
-            | (u8::from(self.read_fault || self.sessions.iter().any(|s| s.stale)) << 1)
+            | (u8::from(restarting || self.sessions.iter().any(|s| s.stale)) << 1)
     }
 
     /// The client's connection ended, its DTR dropped, it sent a stock
@@ -855,11 +882,16 @@ impl Server {
         let Some((idx, seq, f, peer)) = pick else {
             return false;
         };
+        if self
+            .read_fails
+            .is_some_and(|r| r.seq == seq && self.now < r.due)
+        {
+            return false;
+        }
         let mut data = alloc::vec![0u8; MAX_TRANSFER as usize];
         match journal.read(seq, &mut data) {
             Ok(Some(len)) => {
                 self.read_fails = None;
-                self.read_fault = false;
                 data.truncate(len);
                 if let Some(s) = self.sessions.get_mut(idx) {
                     s.stream = Some(seq.wrapping_add(1));
@@ -897,27 +929,28 @@ impl Server {
         }
     }
 
-    /// A read of `seq` for a stream failed. After [`STREAM_READ_TRIES`] in a
-    /// row on the same sequence the journal is restarted with a new ID, so
-    /// the next `READ_EVENTS` from any app is answered `GAP`, and every
-    /// stream stops until its app asks again. The journal fault bit shows
-    /// from the failed restart, or from the restart until each affected
-    /// session has read again.
+    /// A read of `seq` for a stream failed. It is tried again after 1 s,
+    /// 10 s and 60 s; the fourth failure restarts the journal with a new ID.
+    /// Every stream stops, whether or not the restart worked, and each app
+    /// whose stream stopped hears `GAP` at its next `READ_EVENTS`. The
+    /// journal fault bit shows until then, and while a restart is failing
+    /// (the journal takes no append meanwhile).
     fn stream_read_failed(&mut self, journal: &JournalHandle, seq: u32) {
-        let n = match self.read_fails {
-            Some((s, n)) if s == seq => n.saturating_add(1),
+        let tries = match self.read_fails {
+            Some(r) if r.seq == seq => r.tries.saturating_add(1),
             _ => 1,
         };
-        if n < STREAM_READ_TRIES {
-            self.read_fails = Some((seq, n));
+        if tries < STREAM_READ_TRIES {
+            let wait = STREAM_READ_WAIT_MS[usize::from(tries) - 1];
+            self.read_fails = Some(ReadFail {
+                seq,
+                tries,
+                due: self.now.saturating_add(wait),
+            });
             return;
         }
         self.read_fails = None;
-        if journal.restart().is_err() {
-            self.read_fault = true;
-            return;
-        }
-        self.read_fault = false;
+        let _ = journal.restart();
         self.push = None;
         for s in self.sessions.iter_mut() {
             if s.stream.take().is_some() {
@@ -972,6 +1005,7 @@ impl Server {
     }
 
     pub fn tick(&mut self, now: Now) {
+        self.now = now.mono;
         self.saw_unix = now.unix.is_some();
         self.writer.tick(now.mono);
     }
@@ -1030,6 +1064,7 @@ impl Server {
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Rx {
         self.saw_unix = now.unix.is_some();
+        self.now = now.mono;
         let client: Peer = (transport, client);
         let Some((&code, rest)) = frame.split_first() else {
             return Rx::Stock;
@@ -1253,6 +1288,11 @@ impl Server {
     }
 
     fn read_events(&mut self, client: Peer, tag: u8, frame: &[u8]) -> Option<u8> {
+        if let Some(j) = &self.journal
+            && j.needs_restart()
+        {
+            let _ = j.restart();
+        }
         let Some(info) = self.journal_info() else {
             return Some(UNKNOWN_OP);
         };

@@ -2027,6 +2027,9 @@ fn read_events_read_failure_keeps_the_stream_for_a_later_poll() {
     assert_eq!(r[3], OK);
     assert!(h.s.poll().is_none(), "the read error returns no push");
     fail.set(false);
+    h.s.tick(at(500));
+    assert!(h.s.poll().is_none(), "the retry waits a second");
+    h.s.tick(at(1_000));
     let (seq, data) = next_pushed_event(&mut h, 173);
     assert_eq!((seq, data.as_slice()), (0, b"one".as_slice()));
     assert!(h.s.poll().is_none());
@@ -2081,12 +2084,19 @@ fn read_events_read_that_keeps_failing_ends_in_gap() {
     assert_eq!(r[3], OK);
     assert_eq!(h.s.faults() & 2, 0);
     fail.set(true);
-    // Three failed reads of the same event are retried; the fourth ends the
-    // journal.
-    for _ in 0..3 {
-        assert!(h.s.poll().is_none());
-        assert_eq!(j.info().id, old.id, "still the same journal");
+    // Reads are retried after 1 s, 10 s and 60 s; polls in between do not
+    // count. The fourth failure ends the journal.
+    for t in [0u64, 1_000, 11_000] {
+        h.s.tick(at(t));
+        for _ in 0..20 {
+            assert!(h.s.poll().is_none());
+        }
+        assert_eq!(j.info().id, old.id, "still the same journal at {t}");
     }
+    h.s.tick(at(70_999));
+    assert!(h.s.poll().is_none());
+    assert_eq!(j.info().id, old.id, "the third wait is 60 s");
+    h.s.tick(at(71_000));
     assert!(h.s.poll().is_none());
     let now = j.info();
     assert_ne!(now.id, old.id, "a new journal");
@@ -2149,15 +2159,22 @@ fn read_failure_that_cannot_restart_shows_the_journal_fault() {
     );
     flag.set(true);
     fail_reset.set(true);
-    for _ in 0..4 {
+    for t in [0u64, 1_000, 11_000, 71_000] {
+        h.s.tick(at(t));
         assert!(h.s.poll().is_none());
     }
     assert_ne!(h.s.faults() & 2, 0, "fault bit while the restart fails");
-    // The device comes back: the next run of failures restarts the journal.
+    assert!(j.needs_restart());
+    // The stream stopped with the failed restart: nothing goes down it, and
+    // the journal takes no append until a restart works.
+    assert!(j.append(b"no").is_err());
+    assert!(h.s.poll().is_none());
+    // The device comes back: the next append restarts the journal first.
     fail_reset.set(false);
-    for _ in 0..4 {
-        assert!(h.s.poll().is_none());
-    }
+    flag.set(false);
+    assert_eq!(j.append(b"new"), Ok(0));
+    assert!(!j.needs_restart());
+    assert!(h.s.poll().is_none(), "the old stream stays stopped");
     assert_ne!(j.info().id, old.id);
 }
 

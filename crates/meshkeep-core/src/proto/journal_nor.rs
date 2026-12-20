@@ -235,7 +235,8 @@ impl NorJournal {
         let mut chain: Vec<usize> = Vec::new();
         let mut dropped: Vec<usize> = Vec::new();
         let mut broken = false;
-        for (k, c) in cands.iter().enumerate() {
+        for k in 0..cands.len() {
+            let c = &cands[k];
             if broken {
                 dropped.push(c.i);
                 continue;
@@ -244,15 +245,21 @@ impl NorJournal {
                 chain.push(k);
                 continue;
             }
-            let tail = &cands[*chain.last().unwrap_or(&0)];
-            if c.first == tail.first {
-                if c.count == 0 {
-                    dropped.push(c.i);
-                    continue;
-                }
-                return Ok(false);
+            let tail_first = cands[*chain.last().unwrap_or(&0)].first;
+            if c.first == tail_first {
+                // The same start twice: a block whose first record failed
+                // to sync was left behind and the retry opened another.
+                // Either holds the same sequences; the one with more
+                // records sorts first and stays.
+                dropped.push(c.i);
+                continue;
             }
-            if c.first.wrapping_add(c.count) == tail.first {
+            // The older segment may run past its successor's first: a
+            // record whose append failed can read back valid later, and the
+            // retry went to the next segment. The successor's copy wins.
+            let overlap = tail_first.wrapping_sub(c.first);
+            if overlap <= c.count {
+                cands[k].count = overlap;
                 chain.push(k);
             } else {
                 broken = true;
@@ -266,7 +273,14 @@ impl NorJournal {
         if nend < self.block_size {
             let rest = self.block_size - nend;
             if !map(dev.blank(self.block(ni), nend, rest))? {
-                let lim = nend.saturating_add(self.pad(MAX_RECORD));
+                // One torn record at most: as long as its own length where
+                // its header reads, else the largest record.
+                let expect = cands[0].first.wrapping_add(ncount);
+                let allow = match self.header_len_at(dev, ni, nend, expect)? {
+                    Some(l) => self.pad(l),
+                    None => self.pad(MAX_RECORD),
+                };
+                let lim = nend.saturating_add(allow);
                 if lim < self.block_size
                     && !map(dev.blank(self.block(ni), lim, self.block_size - lim))?
                 {
@@ -316,10 +330,12 @@ impl NorJournal {
         Ok(true)
     }
 
-    /// Marks every block outside `kept` Free if blank, else Dirty.
+    /// Marks every block outside `kept` Dirty: even a block that reads
+    /// blank is erased before it is used after a boot, since a cut erase can
+    /// leave cells that read blank and do not take a program.
     fn classify_rest<S: Storage + ?Sized>(
         &mut self,
-        dev: &mut S,
+        _dev: &mut S,
         kept: &[usize],
     ) -> Result<(), ()> {
         for i in 0..self.segs.len() {
@@ -327,17 +343,34 @@ impl NorJournal {
                 continue;
             }
             let first = self.segs[i].first;
-            let blank = map(dev.blank(self.block(i), 0, self.block_size))?;
-            self.segs[i] = if blank {
-                Seg::free()
-            } else {
-                Seg {
-                    first,
-                    ..Seg::dirty()
-                }
+            self.segs[i] = Seg {
+                first,
+                ..Seg::dirty()
             };
         }
         Ok(())
+    }
+
+    /// The length a record header at `off` claims, if it reads as one for
+    /// sequence `expect`.
+    fn header_len_at<S: Storage + ?Sized>(
+        &self,
+        dev: &mut S,
+        i: usize,
+        off: u32,
+        expect: u32,
+    ) -> Result<Option<u32>, ()> {
+        if self.block_size.saturating_sub(off) < RECORD_OVERHEAD {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 6];
+        map(dev.read(self.block(i), off, &mut hdr))?;
+        let l = u32::from(le16(&hdr, 0));
+        if (RECORD_OVERHEAD..=MAX_RECORD).contains(&l) && le32(&hdr, 2) == expect {
+            Ok(Some(l))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Counts valid records in segment `i` and returns the offset past the
@@ -403,8 +436,12 @@ impl NorJournal {
         Ok(Some(l))
     }
 
-    /// Makes a new journal `id` from sequence 0: every block that is not
-    /// blank is erased, oldest segment first, then block 0 gets its header.
+    /// Makes a new journal `id` from sequence 0. The oldest block is erased
+    /// and given the new header first, and synced; only then are the other
+    /// blocks erased, oldest first. A cut after the header shows two journal
+    /// IDs, which recovery answers with another new journal, so the old ID
+    /// never comes back with a lower next. Every block is erased, blank or
+    /// not.
     fn create<S: Storage + ?Sized>(&mut self, dev: &mut S, id: u32) -> Result<(), ()> {
         let n = self.segs.len();
         self.cur = None;
@@ -412,14 +449,12 @@ impl NorJournal {
         // Reference for ordering: the newest first sequence known.
         let mut reference = self.next_seq;
         for s in &self.segs {
-            if s.state != State::Free && (s.first.wrapping_sub(reference) as i32) > 0 {
+            if s.state == State::Live && (s.first.wrapping_sub(reference) as i32) > 0 {
                 reference = s.first;
             }
         }
         let mut order: Vec<usize> = (0..n).collect();
-        // Blocks with no known header have first 0 and sort among the oldest
-        // only by luck; erasing them first is harmless either way, so the
-        // key puts the unknown first and then oldest to newest.
+        // Blocks with no known header sort first, then oldest to newest.
         order.sort_by_key(|&i| {
             let s = &self.segs[i];
             let known = s.state == State::Live || s.sealed;
@@ -429,18 +464,19 @@ impl NorJournal {
                 core::cmp::Reverse(u64::MAX)
             }
         });
+        let head = order[0];
         for &i in &order {
-            let blank = map(dev.blank(self.block(i), 0, self.block_size))?;
-            if !blank {
-                self.segs[i] = Seg::dirty();
-                map(dev.erase(self.block(i)))?;
-            }
-            self.segs[i] = Seg::free();
+            self.segs[i] = Seg::dirty();
         }
         self.id = id;
         self.next_seq = 0;
-        self.write_header(dev, 0, 0)?;
-        self.cur = Some(0);
+        map(dev.erase(self.block(head)))?;
+        self.write_header(dev, head, 0)?;
+        self.cur = Some(head);
+        for &i in &order[1..] {
+            map(dev.erase(self.block(i)))?;
+            self.segs[i] = Seg::free();
+        }
         Ok(())
     }
 
@@ -584,8 +620,8 @@ impl NorJournal {
         let pick = self
             .segs
             .iter()
-            .position(|s| s.state == State::Free)
-            .or_else(|| self.segs.iter().position(|s| s.state == State::Dirty));
+            .position(|s| s.state == State::Dirty)
+            .or_else(|| self.segs.iter().position(|s| s.state == State::Free));
         let i = match pick {
             Some(i) => i,
             None => {
