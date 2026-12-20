@@ -115,6 +115,18 @@ pub struct NorJournal {
     fault: bool,
 }
 
+/// Insertion sort: the lists are a handful of entries, and the library
+/// sort's stack use would count against the loop task's budget.
+fn sort_by_key<T, K: Ord>(v: &mut [T], key: impl Fn(&T) -> K) {
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 && key(&v[j]) < key(&v[j - 1]) {
+            v.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
 fn map<T, E>(r: Result<T, E>) -> Result<T, ()> {
     r.map_err(|_| ())
 }
@@ -231,7 +243,9 @@ impl NorJournal {
             }
         }
         let nf = cands[newest].first;
-        cands.sort_by_key(|c| (nf.wrapping_sub(c.first), core::cmp::Reverse(c.count)));
+        sort_by_key(&mut cands, |c| {
+            (nf.wrapping_sub(c.first), core::cmp::Reverse(c.count))
+        });
         let mut chain: Vec<usize> = Vec::new();
         let mut dropped: Vec<usize> = Vec::new();
         let mut broken = false;
@@ -455,7 +469,7 @@ impl NorJournal {
         }
         let mut order: Vec<usize> = (0..n).collect();
         // Blocks with no known header sort first, then oldest to newest.
-        order.sort_by_key(|&i| {
+        sort_by_key(&mut order, |&i| {
             let s = &self.segs[i];
             let known = s.state == State::Live || s.sealed;
             if known {
