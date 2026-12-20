@@ -18,6 +18,7 @@ use std::task::{Poll, Waker};
 use meshkeep_companion::codes::{cmd, push, resp};
 use meshkeep_companion::{Clock, FakeClock, Transport};
 use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_2};
+use meshkeep_core::depot::blockstore::crc32;
 use meshkeep_core::depot::store::MemStore;
 use meshkeep_core::depot::{Depot, DepotOutput, DepotPersist};
 use meshkeep_core::link::{self, LinkKind};
@@ -92,6 +93,92 @@ pub struct MkStorage {
     pub records: BTreeMap<[u8; 17], Vec<u8>>,
 }
 
+/// A journal fault the fake companion applies at its next reboot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalFault {
+    /// Drop the last `n` journal records, keeping the journal ID.
+    LoseEvents(u32),
+    /// Drop the last `drop` records and append `add` different events
+    /// (`StorageFault`) under the same journal ID, reusing sequence numbers.
+    ReuseSequences { drop: u32, add: u32 },
+    /// Wipe the journal files so the next boot starts a new journal ID.
+    NewJournal,
+}
+
+fn journal_header(id: u32, first: u32) -> [u8; 16] {
+    let mut h = [0u8; 16];
+    h[..3].copy_from_slice(b"MKJ");
+    h[3] = 1;
+    h[4..8].copy_from_slice(&id.to_le_bytes());
+    h[8..12].copy_from_slice(&first.to_le_bytes());
+    let c = crc32(&h[..12]);
+    h[12..16].copy_from_slice(&c.to_le_bytes());
+    h
+}
+
+fn journal_records(files: &[Vec<u8>; 2]) -> Vec<(u32, Vec<u8>)> {
+    let mut recs = Vec::new();
+    for f in files {
+        if f.len() < 16 || &f[..3] != b"MKJ" {
+            continue;
+        }
+        let mut off = 16usize;
+        while off + 10 <= f.len() {
+            let l = usize::from(u16::from_le_bytes([f[off], f[off + 1]]));
+            if l < 10 || off + l > f.len() {
+                break;
+            }
+            let seq = u32::from_le_bytes([f[off + 2], f[off + 3], f[off + 4], f[off + 5]]);
+            recs.push((seq, f[off..off + l].to_vec()));
+            off += l;
+        }
+    }
+    recs.sort_by_key(|(s, _)| *s);
+    recs
+}
+
+fn truncate_journal(files: &mut [Vec<u8>; 2], drop_last: u32) {
+    let recs = journal_records(files);
+    let total = recs.len();
+    let keep = total.saturating_sub(drop_last as usize);
+    if keep == total {
+        return;
+    }
+    let header = &files[0];
+    if header.len() < 16 || &header[..3] != b"MKJ" {
+        return;
+    }
+    let id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let first = recs[0].0;
+    let hdr = journal_header(id, first);
+    files[0].clear();
+    files[0].extend_from_slice(&hdr);
+    for (_, raw) in recs.iter().take(keep) {
+        files[0].extend_from_slice(raw);
+    }
+    files[1].clear();
+    files[1].extend_from_slice(&hdr);
+}
+
+/// Applies `fault` to storage, returning how many fresh events the boot appends.
+fn apply_journal_fault(storage: &mut MkStorage, fault: JournalFault) -> u32 {
+    match fault {
+        JournalFault::LoseEvents(drop) => {
+            truncate_journal(&mut storage.files, drop);
+            0
+        }
+        JournalFault::ReuseSequences { drop, add } => {
+            truncate_journal(&mut storage.files, drop);
+            add
+        }
+        JournalFault::NewJournal => {
+            storage.files[0].clear();
+            storage.files[1].clear();
+            0
+        }
+    }
+}
+
 struct SharedJournalStore(Arc<Mutex<MkStorage>>);
 
 impl JournalStore for SharedJournalStore {
@@ -149,6 +236,14 @@ pub struct MkRadio {
     air_delay_ms: u64,
     /// Packets handed to the radio and not yet on air, with their handles.
     deferred: Vec<(Vec<u8>, u32)>,
+    /// Fault applied to the journal at the next reboot, then cleared.
+    journal_fault: Option<JournalFault>,
+    /// Fresh events appended after the next journal open (reused sequence numbers).
+    extra_events_on_boot: u32,
+    /// Fault bits reported by STATUS.
+    status_faults: u8,
+    /// Last error reported by STATUS.
+    status_last_error: i32,
 }
 
 struct MkRuntime {
@@ -296,6 +391,8 @@ struct MkBackend<'a> {
     rng: &'a mut TestRng,
     pubkey: [u8; 32],
     faults: FakeFaults,
+    status_faults: u8,
+    status_last_error: i32,
 }
 
 fn append_event(journal: &JournalHandle, ev: &ApiEvent) {
@@ -330,7 +427,8 @@ impl Backend for MkBackend<'_> {
         let m = self.member.as_ref().map(|m| m.status()).unwrap_or_default();
         StatusInfo {
             outbox_messages: m.outbox_messages,
-            faults: u8::from(m.storage_fault),
+            faults: u8::from(m.storage_fault) | self.status_faults,
+            last_error: self.status_last_error,
             ..StatusInfo::default()
         }
     }
@@ -700,6 +798,10 @@ impl MkRadio {
             rtc_unix: None,
             air_delay_ms: 0,
             deferred: Vec::new(),
+            journal_fault: None,
+            extra_events_on_boot: 0,
+            status_faults: 0,
+            status_last_error: 0,
         }
     }
 
@@ -715,7 +817,12 @@ impl MkRadio {
     fn boot(&mut self, now_ms: u64, faults: FakeFaults) {
         self.rt = None;
         self.deferred.clear();
-        let mut jrng = TestRng(self.server_rng.0 ^ 0x517c_c1b7_2722_0a95);
+        let seed = if self.booted {
+            self.server_rng.next_u64()
+        } else {
+            self.server_rng.0
+        };
+        let mut jrng = TestRng(seed ^ 0x517c_c1b7_2722_0a95);
         let journal = JournalHandle::open(
             Box::new(SharedJournalStore(self.storage.clone())),
             64 * 1024,
@@ -728,6 +835,10 @@ impl MkRadio {
             member: true,
         });
         server.set_journal(journal.clone());
+        let extra = core::mem::take(&mut self.extra_events_on_boot);
+        for _ in 0..extra {
+            append_event(&journal, &ApiEvent::StorageFault);
+        }
         let now = Now::new(now_ms, self.rtc_unix);
         server.start(now);
         let invite_records: Vec<(u8, Invite)> = {
@@ -840,6 +951,8 @@ impl MkRadio {
             rng: &mut self.member_rng,
             pubkey: self.pubkey,
             faults,
+            status_faults: self.status_faults,
+            status_last_error: self.status_last_error,
         };
         server.rx(
             now,
@@ -1002,6 +1115,13 @@ impl MkRadio {
     }
 
     fn reboot(&mut self, now_ms: u64, faults: FakeFaults) {
+        if let Some(fault) = self.journal_fault.take() {
+            let extra = {
+                let mut st = self.storage.lock().unwrap();
+                apply_journal_fault(&mut st, fault)
+            };
+            self.extra_events_on_boot = extra;
+        }
         self.boot(now_ms, faults);
     }
 
@@ -1146,6 +1266,16 @@ struct Radio {
     settings_on_reboot: Option<FakeSettings>,
     /// Settings to apply on the next open of this link.
     settings_on_open: Option<FakeSettings>,
+    /// This radio has a serial line whose RTS can hardware-reset it.
+    rts_line: bool,
+    /// Times the serial RTS line reset this radio.
+    rts_resets: u32,
+    /// The RTS line exists but resets nothing (a native-USB board).
+    rts_inert: bool,
+    /// Spacing between pushed Meshkeep frames reaching the app; 0 delivers at once.
+    push_gap_ms: u64,
+    /// Pushed frames not yet delivered, with their delivery time. A reset drops them.
+    held: Vec<(u64, Vec<u8>)>,
 }
 
 /// A fake repeater build (stock repeater or Meshkeep depot) on its CLI.
@@ -1199,6 +1329,17 @@ struct StockAct {
 }
 
 impl Radio {
+    /// Delivers a pushed frame, spaced by `push_gap_ms` when that is set.
+    fn deliver_at(&mut self, frame: Vec<u8>, now: u64) {
+        if self.push_gap_ms == 0 || frame.first() != Some(&meshkeep_core::proto::PUSH_CODE_MESHKEEP)
+        {
+            self.deliver(frame);
+            return;
+        }
+        let after = self.held.last().map_or(now, |h| h.0.max(now));
+        self.held.push((after + self.push_gap_ms, frame));
+    }
+
     fn deliver(&mut self, frame: Vec<u8>) {
         if self.connected {
             self.inbox.push_back(frame);
@@ -1544,6 +1685,18 @@ impl State {
         self.clock.as_ref().map_or(0, |c| c.now_ms())
     }
 
+    fn hard_reset(&mut self, i: usize) {
+        let now = self.now_ms();
+        let faults = self.faults;
+        self.radios[i].queued_air.clear();
+        if let Some(mk) = self.radios[i].mk.as_mut() {
+            mk.reboot(now, faults);
+        }
+        self.radios[i].connected = false;
+        self.radios[i].inbox.clear();
+        self.radios[i].held.clear();
+    }
+
     fn handle(&mut self, i: usize, frame: &[u8]) {
         self.radios[i].sent.push(frame.to_vec());
         if frame.is_empty() {
@@ -1566,7 +1719,7 @@ impl State {
             if rx == Rx::Meshkeep {
                 let (air, app) = self.radios[i].mk.as_mut().unwrap().pump(now);
                 for f in app {
-                    self.radios[i].deliver(f);
+                    self.radios[i].deliver_at(f, now);
                 }
                 for raw in self.mk_air(i, now, air) {
                     self.air.push_back((i, raw));
@@ -1577,15 +1730,10 @@ impl State {
         }
         let act = stock_handle(&mut self.radios[i], frame, faults, now);
         if act.reboot {
-            self.radios[i].queued_air.clear();
-            if let Some(mk) = self.radios[i].mk.as_mut() {
-                mk.reboot(now, faults);
-            }
             if let Some(s) = self.radios[i].settings_on_reboot.take() {
                 self.radios[i].settings_on_open = Some(s);
             }
-            self.radios[i].connected = false;
-            self.radios[i].inbox.clear();
+            self.hard_reset(i);
             return;
         }
         for raw in act.air {
@@ -1595,7 +1743,7 @@ impl State {
         if is_mk {
             let (air, app) = self.radios[i].mk.as_mut().unwrap().pump(now);
             for f in app {
-                self.radios[i].deliver(f);
+                self.radios[i].deliver_at(f, now);
             }
             for raw in self.mk_air(i, now, air) {
                 self.air.push_back((i, raw));
@@ -1737,7 +1885,17 @@ impl State {
             }
         }
         for (i, f) in app {
-            self.radios[i].deliver(f);
+            self.radios[i].deliver_at(f, now);
+        }
+        for r in &mut self.radios {
+            let held = core::mem::take(&mut r.held);
+            for (at, f) in held {
+                if at <= now {
+                    r.deliver(f);
+                } else {
+                    r.held.push((at, f));
+                }
+            }
         }
         for (i, raw) in air {
             self.air.push_back((i, raw));
@@ -2157,6 +2315,53 @@ impl FakeAir {
         self.state.lock().unwrap().faults.duplicate_messages = true;
     }
 
+    /// Applies `fault` to this Meshkeep radio's journal at its next reboot.
+    pub fn fault_journal_on_reboot(&self, name: &str, fault: JournalFault) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i]
+            .mk
+            .as_mut()
+            .expect("a Meshkeep radio")
+            .journal_fault = Some(fault);
+    }
+
+    /// Makes STATUS report these fault bits and last error.
+    pub fn set_status_faults(&self, name: &str, faults: u8, last_error: i32) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        let mk = st.radios[i].mk.as_mut().expect("a Meshkeep radio");
+        mk.status_faults = faults;
+        mk.status_last_error = last_error;
+    }
+
+    /// Gives this fake radio a serial line whose RTS can hardware-reset it.
+    pub fn enable_rts_line(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].rts_line = true;
+    }
+
+    /// Makes this radio's RTS line a no-op: the pulse succeeds but nothing resets.
+    pub fn make_rts_inert(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].rts_inert = true;
+    }
+
+    /// Spaces the Meshkeep frames this radio pushes to the app by `gap_ms` each, so a
+    /// command takes time and a reset can land inside it.
+    pub fn push_gap_ms(&self, name: &str, gap_ms: u64) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].push_gap_ms = gap_ms;
+    }
+
+    /// Times this fake radio was reset over its serial RTS line.
+    pub fn rts_resets(&self, name: &str) -> u32 {
+        self.with(name, |r| r.rts_resets)
+    }
+
     /// Leaks a Meshkeep code frame into a stock contact sync.
     pub fn leak_meshkeep(&self) {
         self.state.lock().unwrap().faults.leak_meshkeep = true;
@@ -2379,6 +2584,26 @@ impl Transport for FakeLink {
         })
         .await
     }
+
+    async fn reset_pulse(&mut self, hold_ms: u64) -> io::Result<bool> {
+        let (clock, enabled) = {
+            let st = self.state.lock().unwrap();
+            (st.clock.clone(), st.radios[self.i].rts_line)
+        };
+        if !enabled {
+            return Ok(false);
+        }
+        if let Some(clock) = clock {
+            clock.sleep_ms(hold_ms).await;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.radios[self.i].rts_inert {
+            return Ok(true);
+        }
+        st.hard_reset(self.i);
+        st.radios[self.i].rts_resets += 1;
+        Ok(true)
+    }
 }
 
 impl Connector for FakeAir {
@@ -2386,6 +2611,10 @@ impl Connector for FakeAir {
     type Cli = FakeCliLink;
     fn set_fake_clock(&mut self, clock: FakeClock) {
         self.set_clock(clock);
+    }
+    fn has_rts(&self, node: &NodeSpec) -> bool {
+        let st = self.state.lock().unwrap();
+        st.index(&node.name).is_some_and(|i| st.radios[i].rts_line)
     }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<FakeCliLink> {
         self.start_ticker();

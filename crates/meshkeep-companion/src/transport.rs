@@ -21,6 +21,12 @@ pub trait Transport: Send {
     fn resync_recovers_poison(&self) -> bool {
         true
     }
+    /// Hardware reset on this link's own handle: DTR low, RTS high for `hold_ms`, then RTS
+    /// low. Returns `Ok(false)` when the link has no serial control lines. It must use the
+    /// open handle: a serial port is opened exclusive, so a second open fails with EBUSY.
+    fn reset_pulse(&mut self, _hold_ms: u64) -> impl Future<Output = io::Result<bool>> + Send {
+        async { Ok(false) }
+    }
 }
 
 /// Bytes `resync` writes on serial after any unsent tail: zeros, enough to finish the largest
@@ -59,6 +65,11 @@ pub struct StreamTransport<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
+    /// The underlying stream, for the serial control lines.
+    pub fn io_mut(&mut self) -> &mut S {
+        &mut self.io
+    }
+
     pub fn new(io: S) -> Self {
         StreamTransport {
             io,

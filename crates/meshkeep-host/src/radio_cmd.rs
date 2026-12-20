@@ -614,6 +614,10 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         self.t
     }
 
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.t
+    }
+
     pub fn take_heard(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.heard_logs)
     }
@@ -714,6 +718,28 @@ impl<T: Transport, C: Clock> Radio<T, C> {
     pub async fn command_op(&mut self, bytes: &[u8]) -> Result<(), Fail> {
         let ex = self.client.command(bytes);
         self.require_ok(ex).await.map(|_| ())
+    }
+
+    /// Reads the radio's `STATUS` reply.
+    pub async fn status_reply(
+        &mut self,
+    ) -> Result<meshkeep_core::proto::client::StatusReply, Fail> {
+        let ex = self.client.status();
+        match self.exchange(ex).await? {
+            Outcome::Done(r) if r.status == OK => {
+                meshkeep_core::proto::client::StatusReply::parse(&r.body).ok_or_else(|| {
+                    Fail::Cmd(CmdError::Config("STATUS: reply not understood".into()))
+                })
+            }
+            Outcome::Done(r) => Err(Fail::Cmd(CmdError::Config(format!(
+                "STATUS refused: {}",
+                status_name(r.status)
+            )))),
+            Outcome::Failed(f) => Err(Fail::Cmd(CmdError::Config(format!(
+                "STATUS: {}",
+                failure_text(f)
+            )))),
+        }
     }
 
     pub async fn command_start_only_op(&mut self, bytes: &[u8]) -> Result<(), Fail> {
@@ -1109,6 +1135,85 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         }
         wrote?;
         Ok(0)
+    }
+
+    /// Sends `ReportState` for all channels and collects every event pushed
+    /// until `ReportDone`, in order with its sequence number.
+    pub async fn report_events(&mut self) -> Result<Vec<(u32, Event)>, Fail> {
+        let mut events = Vec::new();
+        self.report_events_into(&mut events).await?;
+        Ok(events)
+    }
+
+    /// Like `report_events`, but pushes into a buffer the caller owns, so events already
+    /// received survive when the future is dropped mid-command (a reset timer winning).
+    pub async fn report_events_into(&mut self, events: &mut Vec<(u32, Event)>) -> Result<(), Fail> {
+        let cursor = self.hello.next_sequence;
+        let (status, reply) = self
+            .read_events_status(self.hello.journal_id, cursor)
+            .await?;
+        let mut reader = EventReader::new(if status == OK {
+            cursor
+        } else {
+            reply.first_sequence
+        });
+        reader.restart(status, &reply);
+
+        let cmd = Command::ReportState {
+            all: true,
+            channel: Some(0),
+        };
+        let bytes = cmd
+            .encode(self.hello.command_version)
+            .map_err(|e| CmdError::Config(format!("ReportState: {}", core_error_text(&e))))?;
+        let ex = self.client.command(&bytes);
+        self.require_ok(ex).await?;
+
+        let clock = self.clock.clone();
+        let mut sleep = pin!(clock.sleep_ms(REPORT_TIMEOUT_MS));
+        loop {
+            let frame = if let Some(f) = self.pushes.pop_front() {
+                f
+            } else {
+                tokio::select! {
+                    biased;
+                    r = self.t.recv() => r?,
+                    () = sleep.as_mut() => {
+                        return Err(Fail::Cmd(CmdError::Config(
+                            "report: timed out waiting for ReportDone".into(),
+                        )));
+                    }
+                }
+            };
+            if frame.first() != Some(&PUSH_CODE_MESHKEEP) {
+                continue;
+            }
+            if let Some((seq, data)) = reader.on_frame(&frame) {
+                match Event::decode(&data) {
+                    Ok(Some(ev)) => {
+                        let done = matches!(ev, Event::ReportDone { .. });
+                        events.push((seq, ev));
+                        if done {
+                            self.hello.next_sequence = reader.next_sequence();
+                            return Ok(());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(Fail::Cmd(CmdError::Config(format!(
+                            "event {seq}: {}",
+                            core_error_text(&e)
+                        ))));
+                    }
+                }
+            }
+            if reader.needs_resync() {
+                let (st, re) = self
+                    .read_events_status(self.hello.journal_id, reader.next_sequence())
+                    .await?;
+                reader.restart(st, &re);
+            }
+        }
     }
 
     async fn op_report(&mut self, out: &mut dyn Write) -> Result<i32, Fail> {

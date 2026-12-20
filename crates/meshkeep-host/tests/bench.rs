@@ -571,7 +571,15 @@ async fn b4_passes_on_fake_stock_companions() {
     .await
     .unwrap();
     let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
-    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let Outcome::Ran(Verdict::NotRun(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("stock repeater check of the zero-hop packets"),
+        "{why}\n{notes}"
+    );
+    let summary = fs::read_to_string(dir.join("summary.txt")).unwrap();
+    assert!(summary.ends_with("verdict NOT RUN: stock repeater check of the zero-hop packets (no repeater on this bench)\n"), "{summary}");
     let sent = air.transmitted("heltec");
     assert_eq!(sent.len(), 4);
     assert_eq!(sent[0].len(), 149);
@@ -798,4 +806,18 @@ async fn the_connector_blocks_every_disallowed_code_to_a_meshkeep_companion() {
     let (allowed, sent) = phase(true, false).await;
     assert_eq!(allowed, want);
     assert_eq!(sent, want);
+}
+
+#[test]
+fn bench_exit_codes_and_usage_document_not_run() {
+    assert_eq!(Verdict::Pass.exit_code(), 0);
+    assert_eq!(Verdict::Fail("x".into()).exit_code(), 1);
+    assert_eq!(Verdict::Inconclusive("x".into()).exit_code(), 1);
+    assert_eq!(Verdict::NotRun("x".into()).exit_code(), 3);
+    let usage = meshkeep_host::bench::USAGE;
+    assert!(
+        usage.contains("exit codes: 0 PASS or dry run, 1 FAIL, INCONCLUSIVE or refused, 3 NOT RUN"),
+        "{usage}"
+    );
+    assert!(usage.contains("--rts-seed <n>"), "{usage}");
 }

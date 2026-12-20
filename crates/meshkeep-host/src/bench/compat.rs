@@ -851,11 +851,7 @@ impl Compat {
         if !skipped.is_empty() {
             nodes.note(format!("not run: {}", skipped.join("; ")));
         }
-        Ok(if failed.is_empty() {
-            Verdict::Pass
-        } else {
-            Verdict::Fail(failed.join("; "))
-        })
+        Ok(Verdict::from_checks(failed, skipped))
     }
 }
 

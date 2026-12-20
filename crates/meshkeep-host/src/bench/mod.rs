@@ -42,6 +42,7 @@ pub mod b5;
 pub mod b7;
 pub mod c1;
 pub mod c2;
+pub mod c3;
 pub mod cli;
 pub mod compat;
 pub mod fake;
@@ -572,6 +573,10 @@ impl<T: Transport, C: HostClock> Transport for Recorder<T, C> {
         Ok(())
     }
 
+    fn reset_pulse(&mut self, hold_ms: u64) -> impl Future<Output = io::Result<bool>> + Send {
+        self.inner.reset_pulse(hold_ms)
+    }
+
     fn resync_recovers_poison(&self) -> bool {
         self.inner.resync_recovers_poison()
     }
@@ -589,6 +594,10 @@ pub trait Connector {
     fn open_cli(&mut self, node: &NodeSpec) -> impl Future<Output = io::Result<Self::Cli>>;
     /// Gives the connector the run's clock, when it is a fake one, so fake radios tick on it.
     fn set_fake_clock(&mut self, _clock: meshkeep_companion::FakeClock) {}
+    /// Whether this node has a serial line whose RTS can hardware-reset it.
+    fn has_rts(&self, _node: &NodeSpec) -> bool {
+        false
+    }
 }
 
 /// A CLI link to a serial port or a `host:port` bridge.
@@ -619,6 +628,9 @@ pub struct RealConnector;
 impl Connector for RealConnector {
     type T = Link;
     type Cli = CliReal;
+    fn has_rts(&self, node: &NodeSpec) -> bool {
+        node.port.starts_with('/')
+    }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<CliReal> {
         use tokio_serial::SerialPortBuilderExt;
         if !node.port.starts_with('/') && node.port.contains(':') {
@@ -970,6 +982,11 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         self.note(format!("{}: disconnected", self.name(i)));
     }
 
+    /// Whether node `i` has a serial line whose RTS can hardware-reset it.
+    pub fn has_rts(&self, i: usize) -> bool {
+        self.connector.has_rts(&self.nodes[i].spec)
+    }
+
     /// Reads the settings of every connected node and runs the guard over them.
     pub fn guard_all(&self, transmit: bool) -> Result<(), Refusal> {
         let radios: Vec<(&str, &SelfInfo)> = self
@@ -1088,6 +1105,31 @@ pub enum Verdict {
     Fail(String),
     /// The test could not decide (a radio error, a missing node).
     Inconclusive(String),
+    /// Nothing failed, but one or more checks did not run on this bench.
+    NotRun(String),
+}
+
+impl Verdict {
+    /// The verdict from the failed checks and the checks that did not run. A
+    /// failure wins; otherwise a check that did not run gives NOT RUN, never PASS.
+    pub fn from_checks(failed: Vec<String>, not_run: Vec<String>) -> Self {
+        if !failed.is_empty() {
+            Verdict::Fail(failed.join("; "))
+        } else if !not_run.is_empty() {
+            Verdict::NotRun(not_run.join("; "))
+        } else {
+            Verdict::Pass
+        }
+    }
+
+    /// `mkhost bench` exit code: 0 PASS, 1 FAIL or INCONCLUSIVE, 3 NOT RUN.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Verdict::Pass => 0,
+            Verdict::Fail(_) | Verdict::Inconclusive(_) => 1,
+            Verdict::NotRun(_) => 3,
+        }
+    }
 }
 
 impl fmt::Display for Verdict {
@@ -1096,6 +1138,7 @@ impl fmt::Display for Verdict {
             Verdict::Pass => f.write_str("PASS"),
             Verdict::Fail(r) => write!(f, "FAIL: {r}"),
             Verdict::Inconclusive(r) => write!(f, "INCONCLUSIVE: {r}"),
+            Verdict::NotRun(r) => write!(f, "NOT RUN: {r}"),
         }
     }
 }
@@ -1400,7 +1443,7 @@ pub fn write_evidence<K: Connector, C: HostClock>(
 // ---------------------------------------------------------------------------
 // Command line
 
-pub const USAGE: &str = "mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>] [--under-test depot|companion]";
+pub const USAGE: &str = "mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>] [--rts-seed <n>] [--under-test depot|companion]\nexit codes: 0 PASS or dry run, 1 FAIL, INCONCLUSIVE or refused, 3 NOT RUN (some check did not run)\nc3 uses --invite-file; --rts-seed <n> pulses the serial RTS line at a drawn offset (ms) into the stream, and falls back to CMD_REBOOT where there is no serial line";
 
 /// Tests `mkhost bench` knows.
 pub const TESTS: &[&str] = &[
@@ -1412,13 +1455,15 @@ pub const TESTS: &[&str] = &[
     b7::NAME,
     c1::NAME,
     c2::NAME,
+    c3::NAME,
     compat::NAME,
 ];
 
-/// `mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>]`; the invite
-/// is for `compat` only. The run directory is
-/// `<out>/<test>-<unix seconds>`, `out` defaulting to `bench-runs`.
-pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
+/// `mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>] [--rts-seed <n>]`; the invite
+/// is for `c1`, `c2`, `c3` and `compat`; `--rts-seed` is for `c3`. The run directory is
+/// `<out>/<test>-<unix seconds>`, `out` defaulting to `bench-runs`. Returns the exit code:
+/// 0 PASS or dry run, 1 FAIL, INCONCLUSIVE or refused, 3 NOT RUN.
+pub async fn cmd_bench(args: &[String]) -> Result<i32, BenchError> {
     let usage = || BenchError::Usage(format!("usage: {USAGE}\ntests: {}", TESTS.join(", ")));
     let test = args
         .first()
@@ -1543,6 +1588,33 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
             )
             .await?
         }
+        c3::NAME => {
+            let invite = meshkeep_core::invite::Invite::from_text(
+                fs::read_to_string(one_flag(args, "--invite-file").map_err(flag)?)?.trim(),
+            )
+            .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
+            let rts_seed = match flag_values(args, "--rts-seed").as_slice() {
+                [] => None,
+                [v] => Some(v.parse::<u64>().map_err(|_| {
+                    BenchError::Usage(format!("--rts-seed wants a nonnegative integer, got {v:?}"))
+                })?),
+                _ => return Err(BenchError::Usage("--rts-seed given twice".into())),
+            };
+            let mut scn = c3::C3::new(clock.unix(), invite);
+            if let Some(seed) = rts_seed {
+                scn = scn.with_rts_seed(seed);
+            }
+            run(
+                &mut scn,
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
         compat::NAME => {
             let invite = meshkeep_core::invite::Invite::from_text(
                 fs::read_to_string(one_flag(args, "--invite-file").map_err(flag)?)?.trim(),
@@ -1580,14 +1652,14 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
         _ => return Err(usage()),
     };
     match outcome {
-        Outcome::DryRun => Ok(true),
+        Outcome::DryRun => Ok(0),
         Outcome::Refused(r) => {
             eprintln!("mkhost: refused, {r}. Evidence in {}", dir.display());
-            Ok(false)
+            Ok(1)
         }
         Outcome::Ran(v) => {
             println!("{v}. Evidence in {}", dir.display());
-            Ok(v == Verdict::Pass)
+            Ok(v.exit_code())
         }
     }
 }

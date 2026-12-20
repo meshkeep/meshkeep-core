@@ -318,11 +318,10 @@ impl B4 {
         nodes.note(
             "not run: stock repeater check of the zero-hop packets (no repeater on this bench)",
         );
-        Ok(if failed.is_empty() {
-            Verdict::Pass
-        } else {
-            Verdict::Fail(failed.join("; "))
-        })
+        Ok(Verdict::from_checks(
+            failed,
+            vec!["stock repeater check of the zero-hop packets (no repeater on this bench)".into()],
+        ))
     }
 }
 
