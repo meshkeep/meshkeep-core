@@ -1133,3 +1133,44 @@ fn reset_with_unreadable_headers_never_brings_back_a_lower_next() {
         }
     }
 }
+
+/// Two newest segments share a first sequence (a retried first append, which
+/// recovery accepts: the one with more records stays). With the older
+/// segment's header unreadable, a reset that treated both as the oldest
+/// erased the one with more records first, and a cut then gave the old ID
+/// back with next 6 instead of 8.
+#[test]
+fn reset_never_erases_a_segment_sharing_the_newest_first_first() {
+    use super::journal::{encode_record, header_bytes};
+    let id = 0x0BAD_CAFE;
+    let image = |first: u32, seqs: core::ops::Range<u32>| {
+        let mut img = header_bytes(id, first).to_vec();
+        for sq in seqs {
+            img.extend_from_slice(&encode_record(id, sq, b"event"));
+            while !img.len().is_multiple_of(4) {
+                img.push(0xff);
+            }
+        }
+        img
+    };
+    for cut in [CutMode::Before, CutMode::Torn, CutMode::After] {
+        let mut d = dev(4);
+        d.poke(1, 0, &image(0, 0..5));
+        d.poke(2, 0, &image(5, 5..8));
+        d.poke(3, 0, &image(5, 5..6));
+        let before = open(&mut d.clone(), SEED_ID).unwrap();
+        assert_eq!((before.id(), before.next()), (id, 8));
+        // Block 1's header does not read during the reset.
+        d.fail_reads = 1;
+        d.arm(1, cut);
+        let _ = NorJournal::reset(&mut d, REGION, &mut Xs(SEED_ID2));
+        d.fail_reads = 0;
+        d.reboot();
+        let j = open(&mut d, SEED_ID2).unwrap();
+        if j.id() == id {
+            assert!(j.next() >= 8, "{cut:?}: old ID, next {}", j.next());
+        } else {
+            assert_eq!(j.next(), 0);
+        }
+    }
+}

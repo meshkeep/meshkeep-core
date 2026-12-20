@@ -754,10 +754,12 @@ fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
 /// new journal: the old ID never returns with a lower next sequence. It
 /// reads only headers and survives read errors: blocks with no valid header
 /// go first, then the oldest readable segment's block takes the new header,
-/// blocks whose header cannot be read go last. With no blank block and
-/// fewer than two readable headers no order is safe; the reset goes ahead,
-/// and a cut after its first erase, with the headers readable again at the
-/// next boot, can bring the old ID back with a lower next sequence. It runs
+/// then the other segments strictly older than the newest, then blocks whose
+/// header cannot be read, and last the segments sharing the newest first
+/// sequence. With no blank block and no two readable headers of different
+/// first sequence no order is safe; the reset goes ahead, and a cut after
+/// its first erase, with the headers readable again at the next boot, can
+/// bring the old ID back with a lower next sequence. It runs
 /// within the platform's `heap_budget`. The platform needs `random`,
 /// `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
 /// `mk_init`; it drops any node, so call `mk_init` afterwards. Returns

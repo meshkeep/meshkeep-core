@@ -184,20 +184,22 @@ impl NorJournal {
     /// are the rest erased, so a cut at any point leaves the old journal
     /// whole, or mixed IDs, which [`Self::open`] answers with another new
     /// journal; the old ID never comes back with a lower next sequence.
-    /// Blocks with no valid header (blank or torn) are erased first, then the
-    /// oldest readable segment's block takes the new header, then the other
-    /// readable blocks follow, oldest first, and blocks whose header cannot be
-    /// read go last, after the header exists. The header goes into the first
-    /// block erased. That is safe whenever some block has no valid header,
-    /// or at least two headers can be read (the oldest readable segment is
-    /// then never the newest). Otherwise no safe order exists, because the
-    /// one readable header may be the newest segment, and the reset goes
-    /// ahead anyway: refusing would leave the radio without a journal until
-    /// the flash is erased from outside. The residual: a cut after that
-    /// first erase, with the headers unreadable at reset time and readable
-    /// again after the cut, can bring the old ID back with a lower next
-    /// sequence. Fails on a device
-    /// error, with the region left as a cut would leave it.
+    /// Blocks with no valid header (blank or torn) are erased first, then
+    /// the oldest readable segment's block takes the new header, then the
+    /// other segments strictly older than the newest follow, oldest first,
+    /// then blocks whose header cannot be read, and last the segments that
+    /// share the newest first sequence (a retried first append: either may
+    /// hold the acknowledged events), all after the new header exists. The
+    /// header goes into the first block erased. That is safe whenever some
+    /// block has no valid header, or two readable headers have different
+    /// first sequences. Otherwise no safe order exists, because the readable
+    /// headers may all be the newest segment, and the reset goes ahead
+    /// anyway: refusing would leave the radio without a journal until the
+    /// flash is erased from outside. The residual: a cut after that first
+    /// erase, with those headers unreadable at reset time and readable again
+    /// after the cut, can bring the old ID back with a lower next sequence.
+    /// Fails on a device error, with the region left as a cut would leave
+    /// it.
     pub fn reset<S: Storage + ?Sized>(
         dev: &mut S,
         region: NorRegion,
@@ -223,13 +225,20 @@ impl NorJournal {
                 headerless.push(i);
             }
         }
-        // Oldest readable segment first.
-        sort_by_key(&mut readable, |&(_, first)| {
+        // Only a header strictly older than the newest may take the new
+        // header first: segments that share the newest first sequence (a
+        // retried first append) may hold the acknowledged events, and go
+        // after the blocks whose header cannot be read.
+        let (mut older, newest_ones): (Vec<_>, Vec<_>) = readable
+            .into_iter()
+            .partition(|&(_, first)| first != newest);
+        sort_by_key(&mut older, |&(_, first)| {
             core::cmp::Reverse(newest.wrapping_sub(first) as u64)
         });
         let mut order = headerless;
-        order.extend(readable.iter().map(|&(i, _)| i));
+        order.extend(older.iter().map(|&(i, _)| i));
         order.extend(unreadable);
+        order.extend(newest_ones.iter().map(|&(i, _)| i));
         let mut id = rng.next_u32();
         while id == 0 || seen.contains(&id) {
             id = rng.next_u32();
