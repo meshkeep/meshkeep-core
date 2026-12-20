@@ -804,6 +804,15 @@ fn hello_reports_the_build_version() {
     assert_eq!(parse_version("1.22.333"), [1, 22, 333]);
     assert_eq!(parse_version("abc123def456"), [0, 0, 0]);
     assert_eq!(parse_version(""), [0, 0, 0]);
+    // Bare git hashes are not versions, even when they start with digits.
+    assert_eq!(parse_version("26a1b2c3d4e5"), [0, 0, 0]);
+    assert_eq!(parse_version("6f3a2b1c4d5e"), [0, 0, 0]);
+    assert_eq!(parse_version("bbe9f80"), [0, 0, 0]);
+    assert_eq!(
+        parse_version("26a1b2c3d4e5f60718293a4b5c6d7e8f90123456"),
+        [0, 0, 0]
+    );
+    assert_eq!(parse_version("6F3A2B1C4D5E"), [0, 0, 0]);
 }
 
 #[test]

@@ -72,10 +72,30 @@ pub const CMD_DEVICE_QUERY: u8 = 22;
 /// The build's version as `HELLO` reports it: major, minor and patch from
 /// [`crate::CORE_VERSION`], read from its digits after a leading `v` (so
 /// `v0.3.0-2-g...` is 0.3.0 and `fieldtest-core-v1` is 1.0.0), or from its
-/// start when that is a digit; otherwise 0.0.0.
+/// start when that is a digit; otherwise 0.0.0. A bare git hash reads 0.0.0.
 pub const CORE_VERSION_NUMBERS: [u16; 3] = parse_version(crate::CORE_VERSION);
 
+const fn is_git_hash(v: &str) -> bool {
+    let b = v.as_bytes();
+    if b.len() < 7 || b.len() > 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_hexdigit() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 const fn parse_version(v: &str) -> [u16; 3] {
+    let mut out = [0u16; 3];
+    // A bare git hash is not a version, even when it starts with digits.
+    if is_git_hash(v) {
+        return out;
+    }
     let b = v.as_bytes();
     // Start after the last `v` that a digit follows, else at 0.
     let mut i = 0;
@@ -86,7 +106,6 @@ const fn parse_version(v: &str) -> [u16; 3] {
         }
         i += 1;
     }
-    let mut out = [0u16; 3];
     if b.is_empty() || !b[start].is_ascii_digit() {
         return out;
     }
