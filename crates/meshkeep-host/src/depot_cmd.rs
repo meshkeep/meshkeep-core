@@ -734,6 +734,25 @@ impl Transport for Link {
             Link::Tcp(t) => t.resync().await,
         }
     }
+    async fn reset_pulse(&mut self, hold_ms: u64) -> io::Result<bool> {
+        match self {
+            Link::Serial(t) => pulse_serial_reset(t.io_mut(), hold_ms).await.map(|()| true),
+            Link::Tcp(_) => Ok(false),
+        }
+    }
+}
+
+/// DTR low, RTS high for `hold_ms`, RTS low, on an already open port.
+pub async fn pulse_serial_reset<P: tokio_serial::SerialPort>(
+    port: &mut P,
+    hold_ms: u64,
+) -> io::Result<()> {
+    let e = |e: tokio_serial::Error| io::Error::other(e.to_string());
+    port.write_data_terminal_ready(false).map_err(e)?;
+    port.write_request_to_send(true).map_err(e)?;
+    tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+    port.write_request_to_send(false).map_err(e)?;
+    Ok(())
 }
 
 /// The modulation settings a companion reported at `app_start`, for the

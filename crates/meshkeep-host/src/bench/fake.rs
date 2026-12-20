@@ -1270,6 +1270,10 @@ struct Radio {
     rts_line: bool,
     /// Times the serial RTS line reset this radio.
     rts_resets: u32,
+    /// Spacing between pushed Meshkeep frames reaching the app; 0 delivers at once.
+    push_gap_ms: u64,
+    /// Pushed frames not yet delivered, with their delivery time. A reset drops them.
+    held: Vec<(u64, Vec<u8>)>,
 }
 
 /// A fake repeater build (stock repeater or Meshkeep depot) on its CLI.
@@ -1323,6 +1327,17 @@ struct StockAct {
 }
 
 impl Radio {
+    /// Delivers a pushed frame, spaced by `push_gap_ms` when that is set.
+    fn deliver_at(&mut self, frame: Vec<u8>, now: u64) {
+        if self.push_gap_ms == 0 || frame.first() != Some(&meshkeep_core::proto::PUSH_CODE_MESHKEEP)
+        {
+            self.deliver(frame);
+            return;
+        }
+        let after = self.held.last().map_or(now, |h| h.0.max(now));
+        self.held.push((after + self.push_gap_ms, frame));
+    }
+
     fn deliver(&mut self, frame: Vec<u8>) {
         if self.connected {
             self.inbox.push_back(frame);
@@ -1677,6 +1692,7 @@ impl State {
         }
         self.radios[i].connected = false;
         self.radios[i].inbox.clear();
+        self.radios[i].held.clear();
     }
 
     fn handle(&mut self, i: usize, frame: &[u8]) {
@@ -1701,7 +1717,7 @@ impl State {
             if rx == Rx::Meshkeep {
                 let (air, app) = self.radios[i].mk.as_mut().unwrap().pump(now);
                 for f in app {
-                    self.radios[i].deliver(f);
+                    self.radios[i].deliver_at(f, now);
                 }
                 for raw in self.mk_air(i, now, air) {
                     self.air.push_back((i, raw));
@@ -1725,7 +1741,7 @@ impl State {
         if is_mk {
             let (air, app) = self.radios[i].mk.as_mut().unwrap().pump(now);
             for f in app {
-                self.radios[i].deliver(f);
+                self.radios[i].deliver_at(f, now);
             }
             for raw in self.mk_air(i, now, air) {
                 self.air.push_back((i, raw));
@@ -1867,7 +1883,17 @@ impl State {
             }
         }
         for (i, f) in app {
-            self.radios[i].deliver(f);
+            self.radios[i].deliver_at(f, now);
+        }
+        for r in &mut self.radios {
+            let held = core::mem::take(&mut r.held);
+            for (at, f) in held {
+                if at <= now {
+                    r.deliver(f);
+                } else {
+                    r.held.push((at, f));
+                }
+            }
         }
         for (i, raw) in air {
             self.air.push_back((i, raw));
@@ -2314,6 +2340,14 @@ impl FakeAir {
         st.radios[i].rts_line = true;
     }
 
+    /// Spaces the Meshkeep frames this radio pushes to the app by `gap_ms` each, so a
+    /// command takes time and a reset can land inside it.
+    pub fn push_gap_ms(&self, name: &str, gap_ms: u64) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].push_gap_ms = gap_ms;
+    }
+
     /// Times this fake radio was reset over its serial RTS line.
     pub fn rts_resets(&self, name: &str) -> u32 {
         self.with(name, |r| r.rts_resets)
@@ -2541,6 +2575,23 @@ impl Transport for FakeLink {
         })
         .await
     }
+
+    async fn reset_pulse(&mut self, hold_ms: u64) -> io::Result<bool> {
+        let (clock, enabled) = {
+            let st = self.state.lock().unwrap();
+            (st.clock.clone(), st.radios[self.i].rts_line)
+        };
+        if !enabled {
+            return Ok(false);
+        }
+        if let Some(clock) = clock {
+            clock.sleep_ms(hold_ms).await;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.hard_reset(self.i);
+        st.radios[self.i].rts_resets += 1;
+        Ok(true)
+    }
 }
 
 impl Connector for FakeAir {
@@ -2552,31 +2603,6 @@ impl Connector for FakeAir {
     fn has_rts(&self, node: &NodeSpec) -> bool {
         let st = self.state.lock().unwrap();
         st.index(&node.name).is_some_and(|i| st.radios[i].rts_line)
-    }
-    async fn pulse_rts(&mut self, node: &NodeSpec, hold_ms: u64) -> io::Result<bool> {
-        let (clock, enabled) = {
-            let st = self.state.lock().unwrap();
-            let Some(i) = st.index(&node.name) else {
-                return Ok(false);
-            };
-            (st.clock.clone(), st.radios[i].rts_line)
-        };
-        if !enabled {
-            return Ok(false);
-        }
-        if let Some(clock) = clock {
-            clock.sleep_ms(hold_ms).await;
-        }
-        let mut st = self.state.lock().unwrap();
-        let Some(i) = st.index(&node.name) else {
-            return Ok(false);
-        };
-        if !st.radios[i].rts_line {
-            return Ok(false);
-        }
-        st.hard_reset(i);
-        st.radios[i].rts_resets += 1;
-        Ok(true)
     }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<FakeCliLink> {
         self.start_ticker();

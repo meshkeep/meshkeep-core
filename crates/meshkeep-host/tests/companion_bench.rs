@@ -1192,6 +1192,16 @@ async fn c3_rts_reset_uses_seeded_offset_mid_stream_on_a_fake_serial_line() {
         "{notes}"
     );
     assert_eq!(air.rts_resets("wio1"), 1);
+    // The reset fires at the seeded offset on the injected clock, within one pump step.
+    let tail = notes
+        .split("hardware RTS reset over the serial line after ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{notes}"));
+    let elapsed: u64 = tail.split(" ms").next().unwrap().parse().unwrap();
+    assert!(
+        (offset..=offset + 20).contains(&elapsed),
+        "reset after {elapsed} ms, seeded offset {offset} ms\n{notes}"
+    );
     assert!(
         air.sent("wio1").iter().all(|f| f.first() != Some(&19)),
         "no CMD_REBOOT on the RTS path"
@@ -1218,6 +1228,44 @@ async fn c3_rts_reset_reports_lost_events() {
     };
     assert!(why.contains("lost after reset"), "{why}\n{notes}");
     assert_eq!(air.rts_resets("wio1"), 1);
+}
+
+#[tokio::test]
+async fn c3_rts_reset_inside_a_command_checks_the_events_already_pushed() {
+    // Each pushed frame takes 100 ms, so a command lasts 300 ms and the seeded reset (1877 ms
+    // for this seed) lands inside the sixth, after two of its three events arrived. The
+    // reset then loses all three journal records, including the two the harness received.
+    let air = c3_air();
+    air.enable_rts_line("wio1");
+    air.push_gap_ms("wio1", 100);
+    air.fault_journal_on_reboot("wio1", JournalFault::LoseEvents(3));
+    let (r, notes) = go_c3_scn(
+        &air,
+        C3::new(RUN, invite()).with_rts_seed(20_261_219),
+        "c3rtsmid",
+    )
+    .await;
+    assert!(notes.contains("companion pushed 17 events"), "{notes}");
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("lost after reset"), "{why}\n{notes}");
+    assert_eq!(air.rts_resets("wio1"), 1);
+}
+
+#[tokio::test]
+async fn c3_rts_reset_inside_a_command_passes_when_nothing_is_lost() {
+    let air = c3_air();
+    air.enable_rts_line("wio1");
+    air.push_gap_ms("wio1", 100);
+    let (r, notes) = go_c3_scn(
+        &air,
+        C3::new(RUN, invite()).with_rts_seed(20_261_219),
+        "c3rtsmidok",
+    )
+    .await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(notes.contains("companion pushed 17 events"), "{notes}");
 }
 
 #[tokio::test]

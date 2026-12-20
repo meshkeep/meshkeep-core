@@ -573,6 +573,10 @@ impl<T: Transport, C: HostClock> Transport for Recorder<T, C> {
         Ok(())
     }
 
+    fn reset_pulse(&mut self, hold_ms: u64) -> impl Future<Output = io::Result<bool>> + Send {
+        self.inner.reset_pulse(hold_ms)
+    }
+
     fn resync_recovers_poison(&self) -> bool {
         self.inner.resync_recovers_poison()
     }
@@ -593,15 +597,6 @@ pub trait Connector {
     /// Whether this node has a serial line whose RTS can hardware-reset it.
     fn has_rts(&self, _node: &NodeSpec) -> bool {
         false
-    }
-    /// Hardware reset over the serial line: DTR low, RTS high for `hold_ms`,
-    /// then RTS low. Returns `Ok(false)` when the node has no serial line.
-    fn pulse_rts(
-        &mut self,
-        _node: &NodeSpec,
-        _hold_ms: u64,
-    ) -> impl Future<Output = io::Result<bool>> {
-        async { Ok(false) }
     }
 }
 
@@ -635,31 +630,6 @@ impl Connector for RealConnector {
     type Cli = CliReal;
     fn has_rts(&self, node: &NodeSpec) -> bool {
         node.port.starts_with('/')
-    }
-    fn pulse_rts(
-        &mut self,
-        node: &NodeSpec,
-        hold_ms: u64,
-    ) -> impl Future<Output = io::Result<bool>> {
-        let serial = node.port.starts_with('/');
-        let path = node.port.clone();
-        async move {
-            if !serial {
-                return Ok(false);
-            }
-            use tokio_serial::{SerialPort, SerialPortBuilderExt};
-            let mut port = tokio_serial::new(&path, meshkeep_companion::SERIAL_BAUD)
-                .open_native_async()
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            port.write_data_terminal_ready(false)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            port.write_request_to_send(true)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
-            port.write_request_to_send(false)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            Ok(true)
-        }
     }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<CliReal> {
         use tokio_serial::SerialPortBuilderExt;
@@ -1015,16 +985,6 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
     /// Whether node `i` has a serial line whose RTS can hardware-reset it.
     pub fn has_rts(&self, i: usize) -> bool {
         self.connector.has_rts(&self.nodes[i].spec)
-    }
-
-    /// Pulses node `i`'s serial RTS reset line. Returns `Ok(false)` when the
-    /// node has no serial line.
-    pub async fn pulse_rts(&mut self, i: usize, hold_ms: u64) -> Result<bool, BenchError> {
-        let name = self.name(i);
-        self.connector
-            .pulse_rts(&self.nodes[i].spec, hold_ms)
-            .await
-            .map_err(|e| BenchError::Radio(name, CompError::Io(e)))
     }
 
     /// Reads the settings of every connected node and runs the guard over them.

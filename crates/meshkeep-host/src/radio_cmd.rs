@@ -614,6 +614,10 @@ impl<T: Transport, C: Clock> Radio<T, C> {
         self.t
     }
 
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.t
+    }
+
     pub fn take_heard(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.heard_logs)
     }
@@ -1136,6 +1140,14 @@ impl<T: Transport, C: Clock> Radio<T, C> {
     /// Sends `ReportState` for all channels and collects every event pushed
     /// until `ReportDone`, in order with its sequence number.
     pub async fn report_events(&mut self) -> Result<Vec<(u32, Event)>, Fail> {
+        let mut events = Vec::new();
+        self.report_events_into(&mut events).await?;
+        Ok(events)
+    }
+
+    /// Like `report_events`, but pushes into a buffer the caller owns, so events already
+    /// received survive when the future is dropped mid-command (a reset timer winning).
+    pub async fn report_events_into(&mut self, events: &mut Vec<(u32, Event)>) -> Result<(), Fail> {
         let cursor = self.hello.next_sequence;
         let (status, reply) = self
             .read_events_status(self.hello.journal_id, cursor)
@@ -1159,7 +1171,6 @@ impl<T: Transport, C: Clock> Radio<T, C> {
 
         let clock = self.clock.clone();
         let mut sleep = pin!(clock.sleep_ms(REPORT_TIMEOUT_MS));
-        let mut events = Vec::new();
         loop {
             let frame = if let Some(f) = self.pushes.pop_front() {
                 f
@@ -1184,7 +1195,7 @@ impl<T: Transport, C: Clock> Radio<T, C> {
                         events.push((seq, ev));
                         if done {
                             self.hello.next_sequence = reader.next_sequence();
-                            return Ok(events);
+                            return Ok(());
                         }
                     }
                     Ok(None) => {}

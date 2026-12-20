@@ -299,12 +299,11 @@ impl C3 {
                     let remaining = due - now;
                     let step = tokio::select! {
                         biased;
-                        r = s.report_events() => Some(r),
+                        r = s.report_events_into(&mut out) => Some(r),
                         _ = clock.sleep_ms(remaining) => None,
                     };
                     match step {
-                        Some(Ok(events)) => {
-                            out.extend(events);
+                        Some(Ok(())) => {
                             commands += 1;
                         }
                         Some(Err(e)) => {

@@ -460,6 +460,16 @@ impl<'a, K: Connector, C: HostClock> LinkSession<'a, K, C> {
         r.report_events().await.map_err(|f| f.text())
     }
 
+    /// Like `report_events`, but into a buffer the caller owns: events received before the
+    /// future is dropped (a reset timer winning mid-command) stay in `out`.
+    pub async fn report_events_into(
+        &mut self,
+        out: &mut Vec<(u32, meshkeep_core::api::Event)>,
+    ) -> Result<(), String> {
+        let r = self.radio();
+        r.report_events_into(out).await.map_err(|f| f.text())
+    }
+
     /// Reads the radio's `STATUS` reply.
     pub async fn status(&mut self) -> Result<meshkeep_core::proto::client::StatusReply, String> {
         let r = self.radio();
@@ -468,8 +478,9 @@ impl<'a, K: Connector, C: HostClock> LinkSession<'a, K, C> {
 
     /// Pulses the node's serial RTS reset line.
     pub async fn pulse_rts(&mut self, hold_ms: u64) -> Result<bool, String> {
-        self.nodes
-            .pulse_rts(self.idx, hold_ms)
+        // The link's own handle: a second open of the port fails with EBUSY.
+        let r = self.radio();
+        meshkeep_companion::Transport::reset_pulse(r.transport_mut(), hold_ms)
             .await
             .map_err(|e| e.to_string())
     }
