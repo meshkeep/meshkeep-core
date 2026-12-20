@@ -752,7 +752,13 @@ fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
 /// synced, before any other block is erased, so a power cut at any point
 /// leaves the old journal whole or a state the next `mk_init` turns into a
 /// new journal: the old ID never returns with a lower next sequence. It
-/// reads only headers and survives read errors. The platform needs `random`,
+/// reads only headers and survives read errors: blocks with no valid header
+/// go first, then the oldest readable segment's block takes the new header,
+/// blocks whose header cannot be read go last. With no blank block and
+/// fewer than two readable headers no order is safe; the reset goes ahead,
+/// and a cut after its first erase, with the headers readable again at the
+/// next boot, can bring the old ID back with a lower next sequence. It runs
+/// within the platform's `heap_budget`. The platform needs `random`,
 /// `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
 /// `mk_init`; it drops any node, so call `mk_init` afterwards. Returns
 /// `MK_OK`, `MK_ERR_ARG` (bad platform, `journal_nor` missing or the library
@@ -780,6 +786,7 @@ pub unsafe extern "C" fn mk_journal_nor_reset(
     let random = field!(platform, size, random, *const u8).flatten();
     let alloc = field!(platform, size, alloc, *const u8).flatten();
     let free = field!(platform, size, free, *const u8).flatten();
+    let budget = field!(platform, size, heap_budget, usize).unwrap_or(0);
     let log = field!(platform, size, log, *const u8).flatten();
     let panic = field!(platform, size, panic, *const u8).flatten();
     let realloc = field!(platform, size, realloc, *const u8).flatten();
@@ -809,7 +816,7 @@ pub unsafe extern "C" fn mk_journal_nor_reset(
                 log,
                 panic,
             },
-            0,
+            budget,
         );
         // SAFETY: non-null and validated by `check_journal`.
         let j = unsafe { &*nor };

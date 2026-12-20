@@ -745,7 +745,13 @@ uint32_t mk_abi_version(void);
  synced, before any other block is erased, so a power cut at any point
  leaves the old journal whole or a state the next `mk_init` turns into a
  new journal: the old ID never returns with a lower next sequence. It
- reads only headers and survives read errors. The platform needs `random`,
+ reads only headers and survives read errors: blocks with no valid header
+ go first, then the oldest readable segment's block takes the new header,
+ blocks whose header cannot be read go last. With no blank block and
+ fewer than two readable headers no order is safe; the reset goes ahead,
+ and a cut after its first erase, with the headers readable again at the
+ next boot, can bring the old ID back with a lower next sequence. It runs
+ within the platform's `heap_budget`. The platform needs `random`,
  `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
  `mk_init`; it drops any node, so call `mk_init` afterwards. Returns
  `MK_OK`, `MK_ERR_ARG` (bad platform, `journal_nor` missing or the library
