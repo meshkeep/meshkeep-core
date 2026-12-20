@@ -11,7 +11,8 @@
 //! clock, reopen, then READ_EVENTS from the journal cursor taken at HELLO.
 //! Pass when the journal shows Queued, Sent and then Stored (n >= 1) for
 //! the message, and the depot's announcement was heard by an observer when
-//! one is present (otherwise the observer check is not run).
+//! one is present (otherwise the observer check is not run and a clean run
+//! is NOT RUN, not PASS).
 
 use meshkeep_companion::Event;
 use meshkeep_core::api::{Command, Event as ApiEvent, FORMAT_2};
@@ -130,6 +131,7 @@ impl C1 {
         let text = test_text(self.run, "c1");
         let reference = test_reference(self.run, 1);
         let mut failed: Vec<String> = Vec::new();
+        let mut not_run: Vec<String> = Vec::new();
         let mut result = |nodes: &Nodes<K, C>, part: &str, r: Result<String, String>| match r {
             Ok(s) => nodes.note(format!("{part}: pass, {s}")),
             Err(s) => {
@@ -286,13 +288,13 @@ impl C1 {
             nodes.note(
                 "depot announcement heard by the observer: not run, no observer companion on this bench",
             );
+            not_run.push(
+                "depot announcement heard by the observer: no observer companion on this bench"
+                    .into(),
+            );
         }
 
-        Ok(if failed.is_empty() {
-            Verdict::Pass
-        } else {
-            Verdict::Fail(failed.join("; "))
-        })
+        Ok(Verdict::from_checks(failed, not_run))
     }
 }
 

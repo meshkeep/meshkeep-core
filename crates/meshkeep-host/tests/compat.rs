@@ -136,7 +136,14 @@ async fn passes_with_a_depot_that_repeats() {
 async fn a_depot_that_does_not_repeat_skips_the_relay_and_trace_checks() {
     let air = air(false, Some(INVITE));
     let (r, notes) = go(&air, "norepeat").await;
-    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let Outcome::Ran(Verdict::NotRun(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("depot relay of the flood advert equals stock"),
+        "{why}\n{notes}"
+    );
+    assert!(why.contains("trace through the depot"), "{why}\n{notes}");
     assert!(
         notes.contains(
             "depot relay of the flood advert equals stock: not run, depot has repeat off"

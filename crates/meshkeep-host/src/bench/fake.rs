@@ -18,6 +18,7 @@ use std::task::{Poll, Waker};
 use meshkeep_companion::codes::{cmd, push, resp};
 use meshkeep_companion::{Clock, FakeClock, Transport};
 use meshkeep_core::api::{Command as ApiCommand, Event as ApiEvent, FORMAT_2};
+use meshkeep_core::depot::blockstore::crc32;
 use meshkeep_core::depot::store::MemStore;
 use meshkeep_core::depot::{Depot, DepotOutput, DepotPersist};
 use meshkeep_core::link::{self, LinkKind};
@@ -92,6 +93,92 @@ pub struct MkStorage {
     pub records: BTreeMap<[u8; 17], Vec<u8>>,
 }
 
+/// A journal fault the fake companion applies at its next reboot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalFault {
+    /// Drop the last `n` journal records, keeping the journal ID.
+    LoseEvents(u32),
+    /// Drop the last `drop` records and append `add` different events
+    /// (`StorageFault`) under the same journal ID, reusing sequence numbers.
+    ReuseSequences { drop: u32, add: u32 },
+    /// Wipe the journal files so the next boot starts a new journal ID.
+    NewJournal,
+}
+
+fn journal_header(id: u32, first: u32) -> [u8; 16] {
+    let mut h = [0u8; 16];
+    h[..3].copy_from_slice(b"MKJ");
+    h[3] = 1;
+    h[4..8].copy_from_slice(&id.to_le_bytes());
+    h[8..12].copy_from_slice(&first.to_le_bytes());
+    let c = crc32(&h[..12]);
+    h[12..16].copy_from_slice(&c.to_le_bytes());
+    h
+}
+
+fn journal_records(files: &[Vec<u8>; 2]) -> Vec<(u32, Vec<u8>)> {
+    let mut recs = Vec::new();
+    for f in files {
+        if f.len() < 16 || &f[..3] != b"MKJ" {
+            continue;
+        }
+        let mut off = 16usize;
+        while off + 10 <= f.len() {
+            let l = usize::from(u16::from_le_bytes([f[off], f[off + 1]]));
+            if l < 10 || off + l > f.len() {
+                break;
+            }
+            let seq = u32::from_le_bytes([f[off + 2], f[off + 3], f[off + 4], f[off + 5]]);
+            recs.push((seq, f[off..off + l].to_vec()));
+            off += l;
+        }
+    }
+    recs.sort_by_key(|(s, _)| *s);
+    recs
+}
+
+fn truncate_journal(files: &mut [Vec<u8>; 2], drop_last: u32) {
+    let recs = journal_records(files);
+    let total = recs.len();
+    let keep = total.saturating_sub(drop_last as usize);
+    if keep == total {
+        return;
+    }
+    let header = &files[0];
+    if header.len() < 16 || &header[..3] != b"MKJ" {
+        return;
+    }
+    let id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let first = recs[0].0;
+    let hdr = journal_header(id, first);
+    files[0].clear();
+    files[0].extend_from_slice(&hdr);
+    for (_, raw) in recs.iter().take(keep) {
+        files[0].extend_from_slice(raw);
+    }
+    files[1].clear();
+    files[1].extend_from_slice(&hdr);
+}
+
+/// Applies `fault` to storage, returning how many fresh events the boot appends.
+fn apply_journal_fault(storage: &mut MkStorage, fault: JournalFault) -> u32 {
+    match fault {
+        JournalFault::LoseEvents(drop) => {
+            truncate_journal(&mut storage.files, drop);
+            0
+        }
+        JournalFault::ReuseSequences { drop, add } => {
+            truncate_journal(&mut storage.files, drop);
+            add
+        }
+        JournalFault::NewJournal => {
+            storage.files[0].clear();
+            storage.files[1].clear();
+            0
+        }
+    }
+}
+
 struct SharedJournalStore(Arc<Mutex<MkStorage>>);
 
 impl JournalStore for SharedJournalStore {
@@ -149,6 +236,10 @@ pub struct MkRadio {
     air_delay_ms: u64,
     /// Packets handed to the radio and not yet on air, with their handles.
     deferred: Vec<(Vec<u8>, u32)>,
+    /// Fault applied to the journal at the next reboot, then cleared.
+    journal_fault: Option<JournalFault>,
+    /// Fresh events appended after the next journal open (reused sequence numbers).
+    extra_events_on_boot: u32,
 }
 
 struct MkRuntime {
@@ -700,6 +791,8 @@ impl MkRadio {
             rtc_unix: None,
             air_delay_ms: 0,
             deferred: Vec::new(),
+            journal_fault: None,
+            extra_events_on_boot: 0,
         }
     }
 
@@ -715,7 +808,12 @@ impl MkRadio {
     fn boot(&mut self, now_ms: u64, faults: FakeFaults) {
         self.rt = None;
         self.deferred.clear();
-        let mut jrng = TestRng(self.server_rng.0 ^ 0x517c_c1b7_2722_0a95);
+        let seed = if self.booted {
+            self.server_rng.next_u64()
+        } else {
+            self.server_rng.0
+        };
+        let mut jrng = TestRng(seed ^ 0x517c_c1b7_2722_0a95);
         let journal = JournalHandle::open(
             Box::new(SharedJournalStore(self.storage.clone())),
             64 * 1024,
@@ -728,6 +826,10 @@ impl MkRadio {
             member: true,
         });
         server.set_journal(journal.clone());
+        let extra = core::mem::take(&mut self.extra_events_on_boot);
+        for _ in 0..extra {
+            append_event(&journal, &ApiEvent::StorageFault);
+        }
         let now = Now::new(now_ms, self.rtc_unix);
         server.start(now);
         let invite_records: Vec<(u8, Invite)> = {
@@ -1002,6 +1104,13 @@ impl MkRadio {
     }
 
     fn reboot(&mut self, now_ms: u64, faults: FakeFaults) {
+        if let Some(fault) = self.journal_fault.take() {
+            let extra = {
+                let mut st = self.storage.lock().unwrap();
+                apply_journal_fault(&mut st, fault)
+            };
+            self.extra_events_on_boot = extra;
+        }
         self.boot(now_ms, faults);
     }
 
@@ -2155,6 +2264,17 @@ impl FakeAir {
     /// Queues two messages for every accepted Send.
     pub fn duplicate_messages(&self) {
         self.state.lock().unwrap().faults.duplicate_messages = true;
+    }
+
+    /// Applies `fault` to this Meshkeep radio's journal at its next reboot.
+    pub fn fault_journal_on_reboot(&self, name: &str, fault: JournalFault) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i]
+            .mk
+            .as_mut()
+            .expect("a Meshkeep radio")
+            .journal_fault = Some(fault);
     }
 
     /// Leaks a Meshkeep code frame into a stock contact sync.

@@ -248,7 +248,14 @@ async fn b3_fails_when_a_resend_is_not_relayed() {
 async fn b2_passes_when_only_the_named_repeater_transmits() {
     let air = air();
     let (r, notes) = go(b2::B2::new(RUN), &air, "b2pass").await;
-    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let Outcome::Ran(Verdict::NotRun(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("a listener only near A"), "{why}\n{notes}");
+    assert!(
+        notes.contains("verdict: NOT RUN: a listener only near A"),
+        "{notes}"
+    );
     has(
         &notes,
         &[

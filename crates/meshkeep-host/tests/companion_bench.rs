@@ -9,8 +9,9 @@ use meshkeep_core::api::{Command, FORMAT_2};
 use meshkeep_core::{ChannelSecret, DepotId, Invite, channel_hash};
 use meshkeep_host::bench::c1::C1;
 use meshkeep_host::bench::c2::C2;
+use meshkeep_host::bench::c3::{self, C3};
 use meshkeep_host::bench::compat::{self, Compat};
-use meshkeep_host::bench::fake::{FakeAir, FakeSettings};
+use meshkeep_host::bench::fake::{FakeAir, FakeSettings, JournalFault};
 use meshkeep_host::bench::rig::LinkSession;
 use meshkeep_host::bench::{BenchFile, Outcome, Scenario, Verdict, rig, run};
 
@@ -125,10 +126,22 @@ async fn go_clocked<S: Scenario>(
 }
 
 #[tokio::test]
-async fn c1_passes_on_a_good_fake() {
+async fn c1_is_not_run_when_the_observer_check_did_not_run() {
     let air = air();
     let (r, notes) = go(C1::new(RUN, invite()), &air, "c1good").await;
-    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let Outcome::Ran(Verdict::NotRun(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains(
+            "depot announcement heard by the observer: no observer companion on this bench"
+        ),
+        "{why}\n{notes}"
+    );
+    assert!(
+        notes.contains("verdict: NOT RUN: depot announcement heard by the observer"),
+        "{notes}"
+    );
     assert!(
         notes.contains("journal shows Sent then Stored: pass"),
         "{notes}"
@@ -156,10 +169,24 @@ async fn c1_fails_when_the_depot_announcement_is_dropped() {
 }
 
 #[tokio::test]
-async fn c2_passes_on_a_good_fake() {
+async fn c2_is_not_run_when_the_observer_checks_did_not_run() {
     let air = air();
     let (r, notes) = go(C2::new(RUN, invite()), &air, "c2good").await;
-    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let Outcome::Ran(Verdict::NotRun(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    for part in ["reset-after-flood", "reset-before-ack"] {
+        assert!(
+            why.contains(&format!(
+                "run {part}: announced on air once: no observer companion on this bench"
+            )),
+            "{why}\n{notes}"
+        );
+    }
+    assert!(
+        notes.contains("verdict: NOT RUN: run reset-after-flood"),
+        "{notes}"
+    );
     assert!(
         notes.contains("announced on air once: not run, no observer companion on this bench"),
         "{notes}"
@@ -174,7 +201,10 @@ async fn c2_passes_when_the_reset_before_the_reply_loses_the_flood() {
     let air = air();
     air.delay_mk_air("wio1", 500);
     let (r, notes) = go(C2::new(RUN, invite()), &air, "c2lost").await;
-    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        matches!(r, Outcome::Ran(Verdict::NotRun(ref why)) if why.contains("no observer companion")),
+        "{r:?}\n{notes}"
+    );
     assert!(
         notes.contains("run reset-before-ack: exactly one message announced: pass"),
         "{notes}"
@@ -893,7 +923,7 @@ async fn c1_after_c2_passes_with_a_host_depot() {
 }
 
 #[tokio::test]
-async fn c1_repeated_passes_with_a_cli_depot() {
+async fn c1_repeated_runs_with_a_cli_depot() {
     let air = air();
     let clock = FakeClock::new();
     for k in 0..3u32 {
@@ -905,12 +935,19 @@ async fn c1_repeated_passes_with_a_cli_depot() {
             "c1rep",
         )
         .await;
-        assert_eq!(r, Outcome::Ran(Verdict::Pass), "run {k}\n{notes}");
+        assert!(
+            matches!(r, Outcome::Ran(Verdict::NotRun(ref why)) if why.contains("observer")),
+            "run {k}: {r:?}\n{notes}"
+        );
+        assert!(
+            notes.contains("journal shows Sent then Stored: pass"),
+            "{notes}"
+        );
     }
 }
 
 #[tokio::test]
-async fn c2_repeated_passes_with_a_cli_depot() {
+async fn c2_repeated_runs_with_a_cli_depot() {
     let air = air();
     let clock = FakeClock::new();
     for k in 0..5u32 {
@@ -922,7 +959,14 @@ async fn c2_repeated_passes_with_a_cli_depot() {
             "c2rep",
         )
         .await;
-        assert_eq!(r, Outcome::Ran(Verdict::Pass), "run {k}\n{notes}");
+        assert!(
+            matches!(r, Outcome::Ran(Verdict::NotRun(ref why)) if why.contains("observer")),
+            "run {k}: {r:?}\n{notes}"
+        );
+        assert!(
+            notes.contains("run reset-before-ack: exactly one message announced: pass"),
+            "{notes}"
+        );
     }
 }
 
@@ -955,4 +999,142 @@ fn host_depot_without_a_data_directory_cleans_up_after_itself() {
     assert_eq!(mine(), 1);
     drop(h);
     assert_eq!(mine(), 0, "the run's directory is removed");
+}
+
+// ---------------------------------------------------------------------------
+// c3: companion journal reset trial
+
+fn c3_bench() -> BenchFile {
+    BenchFile::parse(
+        "[[node]]\nname = \"wio1\"\nport = \"/dev/fake-wio1\"\nrole = \"mkcompanion\"\n",
+    )
+    .unwrap()
+}
+
+fn c3_air() -> FakeAir {
+    let air = FakeAir::new();
+    air.add_mkcompanion("wio1", FakeSettings::bench(), 0x41);
+    air
+}
+
+async fn go_c3(air: &FakeAir, tag: &str) -> (Outcome, String) {
+    let clock = FakeClock::new();
+    let dir = temp_dir(tag);
+    let r = drive(
+        &clock,
+        run(
+            &mut C3::new(RUN, invite()),
+            &c3_bench(),
+            air.clone(),
+            clock.clone(),
+            true,
+            &dir,
+            &mut Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (r, notes)
+}
+
+#[tokio::test]
+async fn c3_passes_on_a_good_fake_and_records_pushed_events() {
+    let air = c3_air();
+    let (r, notes) = go_c3(&air, "c3good").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        notes.contains(&format!(
+            "companion pushed {} events (seq 1..60)",
+            c3::STREAM_COMMANDS * 3
+        )),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("journal after reset: pass, same journal"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("60 pushed events present in order from cursor 1 to 61"),
+        "{notes}"
+    );
+    assert!(notes.contains("no faults after reset: pass"), "{notes}");
+}
+
+#[tokio::test]
+async fn c3_fails_when_the_reset_loses_pushed_events() {
+    let air = c3_air();
+    air.fault_journal_on_reboot("wio1", JournalFault::LoseEvents(2));
+    let (r, notes) = go_c3(&air, "c3lost").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("lost after reset"), "{why}\n{notes}");
+    assert!(
+        why.contains("event pushed at seq 59 lost after reset"),
+        "{why}\n{notes}"
+    );
+    assert!(notes.contains("journal after reset: FAIL"), "{notes}");
+}
+
+#[tokio::test]
+async fn c3_fails_when_a_sequence_number_is_reused_under_one_journal() {
+    let air = c3_air();
+    air.fault_journal_on_reboot(
+        "wio1",
+        JournalFault::ReuseSequences {
+            drop: 1000,
+            add: 10,
+        },
+    );
+    let (r, notes) = go_c3(&air, "c3reuse").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("sequence number 1 reused under journal"),
+        "{why}\n{notes}"
+    );
+    assert!(
+        why.contains("pushed event differs from the journal event"),
+        "{why}\n{notes}"
+    );
+    assert!(notes.contains("companion pushed 60 events"), "{notes}");
+}
+
+#[tokio::test]
+async fn c3_allows_and_reports_a_gap_with_a_new_journal_id() {
+    let air = c3_air();
+    air.fault_journal_on_reboot("wio1", JournalFault::NewJournal);
+    let (r, notes) = go_c3(&air, "c3newid").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(notes.contains("new journal ID"), "{notes}");
+    assert!(
+        notes.contains("GAP for old cursor") && notes.contains("reported, allowed"),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
+async fn c3_dry_run_opens_nothing() {
+    let air = c3_air();
+    let mut out = Vec::new();
+    let clock = FakeClock::new();
+    let r = run(
+        &mut C3::new(RUN, invite()),
+        &c3_bench(),
+        air.clone(),
+        clock,
+        false,
+        &temp_dir("c3dry"),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r, Outcome::DryRun);
+    assert_eq!(air.opens("wio1"), 0);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("bench c3: dry run"), "{text}");
+    assert!(text.is_ascii());
 }

@@ -42,6 +42,7 @@ pub mod b5;
 pub mod b7;
 pub mod c1;
 pub mod c2;
+pub mod c3;
 pub mod cli;
 pub mod compat;
 pub mod fake;
@@ -1088,6 +1089,22 @@ pub enum Verdict {
     Fail(String),
     /// The test could not decide (a radio error, a missing node).
     Inconclusive(String),
+    /// Nothing failed, but one or more checks did not run on this bench.
+    NotRun(String),
+}
+
+impl Verdict {
+    /// The verdict from the failed checks and the checks that did not run. A
+    /// failure wins; otherwise a check that did not run gives NOT RUN, never PASS.
+    pub fn from_checks(failed: Vec<String>, not_run: Vec<String>) -> Self {
+        if !failed.is_empty() {
+            Verdict::Fail(failed.join("; "))
+        } else if !not_run.is_empty() {
+            Verdict::NotRun(not_run.join("; "))
+        } else {
+            Verdict::Pass
+        }
+    }
 }
 
 impl fmt::Display for Verdict {
@@ -1096,6 +1113,7 @@ impl fmt::Display for Verdict {
             Verdict::Pass => f.write_str("PASS"),
             Verdict::Fail(r) => write!(f, "FAIL: {r}"),
             Verdict::Inconclusive(r) => write!(f, "INCONCLUSIVE: {r}"),
+            Verdict::NotRun(r) => write!(f, "NOT RUN: {r}"),
         }
     }
 }
@@ -1412,6 +1430,7 @@ pub const TESTS: &[&str] = &[
     b7::NAME,
     c1::NAME,
     c2::NAME,
+    c3::NAME,
     compat::NAME,
 ];
 
@@ -1534,6 +1553,22 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
             run(
                 &mut c2::C2::new(clock.unix(), invite)
                     .with_host_depot_dir(FsPath::new(&out_root).join(HOST_DEPOT_DIR)),
+                &bench,
+                RealConnector,
+                clock,
+                transmit,
+                &dir,
+                &mut stdout,
+            )
+            .await?
+        }
+        c3::NAME => {
+            let invite = meshkeep_core::invite::Invite::from_text(
+                fs::read_to_string(one_flag(args, "--invite-file").map_err(flag)?)?.trim(),
+            )
+            .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
+            run(
+                &mut c3::C3::new(clock.unix(), invite),
                 &bench,
                 RealConnector,
                 clock,

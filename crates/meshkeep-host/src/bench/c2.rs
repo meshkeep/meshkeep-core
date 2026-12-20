@@ -6,7 +6,7 @@
 //! Send is repeated with the same reference. Each run passes when exactly
 //! one message with its text is announced, and the journal shows Sent then
 //! Stored (n >= 1) for it. The observer check is reported as not run when no
-//! observer companion is on the bench.
+//! observer companion is on the bench, and a clean run is then NOT RUN, not PASS.
 
 use meshkeep_core::api::{Command, Event as ApiEvent, FORMAT_2};
 use meshkeep_core::link::{self, LinkKind};
@@ -95,6 +95,7 @@ impl C2 {
         let channel = channel_hash(&self.invite.secret);
         let inv_text = self.invite.to_text();
         let mut failed: Vec<String> = Vec::new();
+        let mut not_run: Vec<String> = Vec::new();
         let mut result = |nodes: &Nodes<K, C>, part: &str, r: Result<String, String>| match r {
             Ok(s) => nodes.note(format!("{part}: pass, {s}")),
             Err(s) => {
@@ -377,6 +378,9 @@ impl C2 {
                 nodes.note(format!(
                     "{part_prefix}: announced on air once: not run, no observer companion on this bench"
                 ));
+                not_run.push(format!(
+                    "{part_prefix}: announced on air once: no observer companion on this bench"
+                ));
             }
 
             if run_no == 1 {
@@ -386,11 +390,7 @@ impl C2 {
         }
 
         let _ = rep;
-        Ok(if failed.is_empty() {
-            Verdict::Pass
-        } else {
-            Verdict::Fail(failed.join("; "))
-        })
+        Ok(Verdict::from_checks(failed, not_run))
     }
 }
 

@@ -238,6 +238,7 @@ pub fn json_u64(reply: &str, key: &str) -> Option<u64> {
 #[derive(Default)]
 pub struct Parts {
     failed: Vec<String>,
+    not_run: Vec<String>,
 }
 
 impl Parts {
@@ -256,12 +257,13 @@ impl Parts {
         }
     }
 
+    /// Records a check that did not run, so a clean run is NOT RUN, not PASS.
+    pub fn skipped(&mut self, what: impl Into<String>) {
+        self.not_run.push(what.into());
+    }
+
     pub fn verdict(self) -> Verdict {
-        if self.failed.is_empty() {
-            Verdict::Pass
-        } else {
-            Verdict::Fail(self.failed.join("; "))
-        }
+        Verdict::from_checks(self.failed, self.not_run)
     }
 }
 
@@ -449,6 +451,19 @@ impl<'a, K: Connector, C: HostClock> LinkSession<'a, K, C> {
         r.read_events_collect(journal, cursor, wait_ms)
             .await
             .map_err(crate::radio_cmd::Fail::text)
+    }
+
+    /// Sends `ReportState` for all channels and collects every event pushed
+    /// until `ReportDone`, in order with its sequence number.
+    pub async fn report_events(&mut self) -> Result<Vec<(u32, meshkeep_core::api::Event)>, String> {
+        let r = self.radio();
+        r.report_events().await.map_err(|f| f.text())
+    }
+
+    /// Reads the radio's `STATUS` reply.
+    pub async fn status(&mut self) -> Result<meshkeep_core::proto::client::StatusReply, String> {
+        let r = self.radio();
+        r.status_reply().await.map_err(|f| f.text())
     }
 
     /// Sends a frame (used for the reset command), re-reading settings first.

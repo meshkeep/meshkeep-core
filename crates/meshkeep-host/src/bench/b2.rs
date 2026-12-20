@@ -160,6 +160,9 @@ impl B2 {
         nodes.note(
             "not run: a listener only near A hearing nothing of B's hop (every node is in earshot of every other; needs separation or attenuators)",
         );
+        parts.skipped(
+            "a listener only near A hearing nothing of B's hop (needs separation or attenuators)",
+        );
         Ok(parts.verdict())
     }
 }

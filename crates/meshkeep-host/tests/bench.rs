@@ -571,7 +571,15 @@ async fn b4_passes_on_fake_stock_companions() {
     .await
     .unwrap();
     let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
-    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let Outcome::Ran(Verdict::NotRun(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("stock repeater check of the zero-hop packets"),
+        "{why}\n{notes}"
+    );
+    let summary = fs::read_to_string(dir.join("summary.txt")).unwrap();
+    assert!(summary.ends_with("verdict NOT RUN: stock repeater check of the zero-hop packets (no repeater on this bench)\n"), "{summary}");
     let sent = air.transmitted("heltec");
     assert_eq!(sent.len(), 4);
     assert_eq!(sent[0].len(), 149);
