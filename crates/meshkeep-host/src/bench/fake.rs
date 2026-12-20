@@ -1272,6 +1272,8 @@ struct Radio {
     rts_resets: u32,
     /// The RTS line exists but resets nothing (a native-USB board).
     rts_inert: bool,
+    /// The port is a native USB CDC device, where RTS resets nothing.
+    native_usb_cdc: bool,
     /// Spacing between pushed Meshkeep frames reaching the app; 0 delivers at once.
     push_gap_ms: u64,
     /// Pushed frames not yet delivered, with their delivery time. A reset drops them.
@@ -2349,6 +2351,13 @@ impl FakeAir {
         st.radios[i].rts_inert = true;
     }
 
+    /// Makes this radio's port a native USB CDC device, where RTS resets nothing.
+    pub fn enable_native_usb_cdc(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].native_usb_cdc = true;
+    }
+
     /// Spaces the Meshkeep frames this radio pushes to the app by `gap_ms` each, so a
     /// command takes time and a reset can land inside it.
     pub fn push_gap_ms(&self, name: &str, gap_ms: u64) {
@@ -2614,7 +2623,13 @@ impl Connector for FakeAir {
     }
     fn has_rts(&self, node: &NodeSpec) -> bool {
         let st = self.state.lock().unwrap();
-        st.index(&node.name).is_some_and(|i| st.radios[i].rts_line)
+        st.index(&node.name)
+            .is_some_and(|i| st.radios[i].rts_line && !st.radios[i].native_usb_cdc)
+    }
+    fn native_usb_cdc(&self, node: &NodeSpec) -> bool {
+        let st = self.state.lock().unwrap();
+        st.index(&node.name)
+            .is_some_and(|i| st.radios[i].native_usb_cdc)
     }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<FakeCliLink> {
         self.start_ticker();

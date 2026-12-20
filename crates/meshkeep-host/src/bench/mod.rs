@@ -598,6 +598,11 @@ pub trait Connector {
     fn has_rts(&self, _node: &NodeSpec) -> bool {
         false
     }
+    /// Whether this node's serial port is a native USB CDC device, where RTS
+    /// resets nothing.
+    fn native_usb_cdc(&self, _node: &NodeSpec) -> bool {
+        false
+    }
 }
 
 /// A CLI link to a serial port or a `host:port` bridge.
@@ -625,11 +630,24 @@ impl cli::CliLink for CliReal {
 /// else with a colon is `host:port`.
 pub struct RealConnector;
 
+/// Linux exposes a native USB CDC port as `ttyACM*`; USB UART bridges such as
+/// CP2102 and CH340 use `ttyUSB*`. Resolve `by-id` and `by-path` links first.
+fn is_native_usb_cdc_port(port: &str) -> bool {
+    let resolved = fs::canonicalize(port).unwrap_or_else(|_| FsPath::new(port).to_path_buf());
+    resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("ttyACM"))
+}
+
 impl Connector for RealConnector {
     type T = Link;
     type Cli = CliReal;
     fn has_rts(&self, node: &NodeSpec) -> bool {
-        node.port.starts_with('/')
+        node.port.starts_with('/') && !self.native_usb_cdc(node)
+    }
+    fn native_usb_cdc(&self, node: &NodeSpec) -> bool {
+        node.port.starts_with('/') && is_native_usb_cdc_port(&node.port)
     }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<CliReal> {
         use tokio_serial::SerialPortBuilderExt;
@@ -985,6 +1003,11 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
     /// Whether node `i` has a serial line whose RTS can hardware-reset it.
     pub fn has_rts(&self, i: usize) -> bool {
         self.connector.has_rts(&self.nodes[i].spec)
+    }
+
+    /// Whether node `i` is on a native USB CDC port, where RTS resets nothing.
+    pub fn native_usb_cdc(&self, i: usize) -> bool {
+        self.connector.native_usb_cdc(&self.nodes[i].spec)
     }
 
     /// Reads the settings of every connected node and runs the guard over them.
