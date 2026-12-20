@@ -441,7 +441,9 @@ pub struct mk_platform {
     /// survives a power cut at any point; NULL without one. The same rules as
     /// `journal` apply, and the two are exclusive: both set is `MK_ERR_ARG`.
     /// A failure to open is `MK_ERR_ARG` for a bad struct and
-    /// `MK_ERR_STORAGE` for a region the device cannot hold or a device error.
+    /// `MK_ERR_STORAGE` for a block too small for a record or a device read
+    /// error. The firmware answers `MK_ERR_STORAGE` by erasing the journal's
+    /// blocks and calling `mk_init` once more, which starts a new journal.
     pub journal_nor: *const mk_journal_nor_ops,
 }
 
