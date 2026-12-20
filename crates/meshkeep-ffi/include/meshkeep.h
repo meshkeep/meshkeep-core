@@ -544,9 +544,11 @@ typedef struct {
   int32_t (*reset_pending)(void*);
   /*
    Sets (`on` 1) or clears (0) the flag, durable and atomic on return: 0
-   on success, negative on failure. If setting fails the reset does not
-   start and the journal is untouched; if clearing fails the reset still
-   stands and the next `mk_init` repeats it. Added in ABI 0.11.
+   on success, negative on failure. If setting fails the reset runs
+   without the flag, as in ABI 0.10, and the platform log gets a line; if
+   clearing fails the reset still stands, the log gets a line and the
+   next `mk_init` repeats it. A flag that cannot be read counts as set.
+   Added in ABI 0.11.
    */
   int32_t (*set_reset_pending)(void*, uint8_t);
 } mk_journal_nor_ops;
@@ -780,9 +782,10 @@ uint32_t mk_abi_version(void);
  reset while it is set, so a cut anywhere is finished at the next boot and
  the old journal never returns. Without the flag, a cut after the first
  erase, with the headers readable again at the next boot, can bring the old
- ID back with a lower next sequence. A flag that cannot be set leaves the
- region untouched (`MK_ERR_STORAGE`); one that cannot be cleared leaves the
- reset done and returns `MK_OK`, and the next `mk_init` repeats it. It runs
+ ID back with a lower next sequence. A flag that cannot be set is logged
+ and the reset runs without it; one that cannot be cleared is logged and
+ leaves the reset done (`MK_OK`), and the next `mk_init` repeats it. One
+ that cannot be read counts as set at `mk_init`. It runs
  within the platform's `heap_budget`. The platform needs `random`,
  `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
  `mk_init`; it drops any node, so call `mk_init` afterwards. Returns

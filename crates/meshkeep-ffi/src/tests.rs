@@ -8784,17 +8784,15 @@ fn nor_journal_reset_pending_flag() {
         assert!(!dev.pending);
         assert_ne!(j4.unwrap().0, id3);
 
-        // A flag that cannot be set: no reset, the journal is untouched.
+        // A flag that cannot be set: the reset runs without it (ABI 0.10
+        // behaviour) and succeeds.
         let id4 = nor_journal_of(&platform).1.unwrap().0;
         dev.fail_set = true;
-        let erases = dev.erases;
-        assert_eq!(
-            mk_journal_nor_reset(0, MK_ABI_MINOR, &platform),
-            MK_ERR_STORAGE
-        );
-        assert_eq!(dev.erases, erases);
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &platform), MK_OK);
+        assert!(!dev.pending);
         dev.fail_set = false;
-        assert_eq!(nor_journal_of(&platform).1.unwrap().0, id4);
+        let id4b = nor_journal_of(&platform).1.unwrap().0;
+        assert_ne!(id4b, id4);
 
         // A flag that cannot be cleared: the reset stands (MK_OK) and the
         // next mk_init repeats it.
@@ -8815,14 +8813,15 @@ fn nor_journal_reset_pending_flag() {
             nor_journal_of(&platform).1.unwrap().0
         );
 
-        // A flag that cannot be read: mk_init fails and touches nothing.
+        // A flag that cannot be read counts as set: mk_init resets the
+        // journal and starts, it does not fail.
         let id7 = nor_journal_of(&platform).1.unwrap().0;
         dev.fail_get = true;
-        let erases = dev.erases;
-        assert_eq!(nor_journal_of(&platform).0, MK_ERR_STORAGE);
-        assert_eq!(dev.erases, erases);
+        let (r, j8) = nor_journal_of(&platform);
+        assert_eq!(r, MK_OK);
+        assert_ne!(j8.unwrap().0, id7);
         dev.fail_get = false;
-        assert_eq!(nor_journal_of(&platform).1.unwrap().0, id7);
+        assert!(!dev.pending);
 
         // One of the two callbacks alone is refused.
         let mut half = dev.marked_ops(2, 4, 1);

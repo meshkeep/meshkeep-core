@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use meshkeep_core::Now;
 #[cfg(feature = "journal-nor")]
-use meshkeep_core::proto::journal_nor::{NorJournal, ResetMarker};
+use meshkeep_core::proto::journal_nor::{NorJournal, ResetMarker, ResetNote};
 use meshkeep_core::proto::{self as sp, JournalHandle, Server, Transport};
 
 use journal::CJournal;
@@ -370,9 +370,11 @@ pub struct mk_journal_nor_ops {
     /// negative on failure. Added in ABI 0.11.
     pub reset_pending: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     /// Sets (`on` 1) or clears (0) the flag, durable and atomic on return: 0
-    /// on success, negative on failure. If setting fails the reset does not
-    /// start and the journal is untouched; if clearing fails the reset still
-    /// stands and the next `mk_init` repeats it. Added in ABI 0.11.
+    /// on success, negative on failure. If setting fails the reset runs
+    /// without the flag, as in ABI 0.10, and the platform log gets a line; if
+    /// clearing fails the reset still stands, the log gets a line and the
+    /// next `mk_init` repeats it. A flag that cannot be read counts as set.
+    /// Added in ABI 0.11.
     pub set_reset_pending: Option<unsafe extern "C" fn(*mut c_void, u8) -> i32>,
 }
 
@@ -801,6 +803,14 @@ impl ResetMarker for CMarker {
             _ => Err(()),
         }
     }
+    fn note(&mut self, what: ResetNote) {
+        let line = match what {
+            ResetNote::ReadFailed => "journal reset flag unreadable, journal reset",
+            ResetNote::SetFailed => "journal reset flag not set, reset without it",
+            ResetNote::ClearFailed => "journal reset flag not cleared, reset repeats at boot",
+        };
+        rt::log(1, format_args!("{line}"));
+    }
     fn set(&mut self, on: bool) -> Result<(), ()> {
         // SAFETY: as above.
         if unsafe { (self.put)(self.ctx, u8::from(on)) } == 0 {
@@ -829,9 +839,10 @@ impl ResetMarker for CMarker {
 /// reset while it is set, so a cut anywhere is finished at the next boot and
 /// the old journal never returns. Without the flag, a cut after the first
 /// erase, with the headers readable again at the next boot, can bring the old
-/// ID back with a lower next sequence. A flag that cannot be set leaves the
-/// region untouched (`MK_ERR_STORAGE`); one that cannot be cleared leaves the
-/// reset done and returns `MK_OK`, and the next `mk_init` repeats it. It runs
+/// ID back with a lower next sequence. A flag that cannot be set is logged
+/// and the reset runs without it; one that cannot be cleared is logged and
+/// leaves the reset done (`MK_OK`), and the next `mk_init` repeats it. One
+/// that cannot be read counts as set at `mk_init`. It runs
 /// within the platform's `heap_budget`. The platform needs `random`,
 /// `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
 /// `mk_init`; it drops any node, so call `mk_init` afterwards. Returns

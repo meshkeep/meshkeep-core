@@ -52,6 +52,20 @@ pub trait ResetMarker {
     fn pending(&mut self) -> Result<bool, ()>;
     /// Sets or clears the flag.
     fn set(&mut self, on: bool) -> Result<(), ()>;
+    /// Called when a marker call failed and the core went on without it, so
+    /// the platform can log it. Does nothing by default.
+    fn note(&mut self, _what: ResetNote) {}
+}
+
+/// What went wrong with the marker, and was worked around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetNote {
+    /// The flag could not be read; taken as pending.
+    ReadFailed,
+    /// The flag could not be set; the reset ran without it.
+    SetFailed,
+    /// The flag could not be cleared; the next open repeats the reset.
+    ClearFailed,
 }
 
 /// The erase blocks the journal owns: `blocks` consecutive blocks from
@@ -265,31 +279,48 @@ impl NorJournal {
     /// it is set nobody opens the journal ([`Self::open_marked`] reruns the
     /// reset first), so a cut at any point, in any order of erases, cannot
     /// bring the old journal back: the next boot finishes the reset. If the
-    /// marker cannot be set the region is left untouched and this fails. If
-    /// it cannot be cleared the reset still stands: `Ok(false)` says the
-    /// marker is left set, and the next open repeats the reset (a new journal
-    /// ID, never lost data that was not already gone).
+    /// marker cannot be set the reset runs without it, as [`Self::reset`]
+    /// does (the all-reads-fail residual applies), and the marker's `note`
+    /// says so: refusing would leave the radio without a journal. If it
+    /// cannot be cleared the reset still stands: `Ok(false)` says the
+    /// marker is left set, `note` says so, and the next open repeats the
+    /// reset (a new journal ID, never lost data that was not already gone).
     pub fn reset_marked<S: Storage + ?Sized>(
         dev: &mut S,
         region: NorRegion,
         rng: &mut impl RngCore,
         marker: &mut dyn ResetMarker,
     ) -> Result<bool, ()> {
-        marker.set(true)?;
+        if marker.set(true).is_err() {
+            marker.note(ResetNote::SetFailed);
+            Self::reset(dev, region, rng)?;
+            return Ok(true);
+        }
         Self::reset(dev, region, rng)?;
-        Ok(marker.set(false).is_ok())
+        if marker.set(false).is_ok() {
+            Ok(true)
+        } else {
+            marker.note(ResetNote::ClearFailed);
+            Ok(false)
+        }
     }
 
     /// [`Self::open`] after finishing any reset the marker says was started:
     /// the reset is rerun before a header is read. A marker that cannot be
-    /// read fails the open, touching nothing.
+    /// read is taken as pending: the reset is rerun (a new journal and GAP
+    /// for the phone) rather than failing the open, which every caller
+    /// answers with a reset anyway.
     pub fn open_marked<S: Storage + ?Sized>(
         dev: &mut S,
         region: NorRegion,
         rng: &mut impl RngCore,
         marker: &mut dyn ResetMarker,
     ) -> Result<Self, ()> {
-        if marker.pending()? {
+        let pending = marker.pending().unwrap_or_else(|()| {
+            marker.note(ResetNote::ReadFailed);
+            true
+        });
+        if pending {
             Self::reset_marked(dev, region, rng, marker)?;
         }
         Self::open(dev, region, rng)

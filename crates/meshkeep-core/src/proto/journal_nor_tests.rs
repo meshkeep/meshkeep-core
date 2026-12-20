@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use rand_core::RngCore;
 
 use super::journal::{MAX_EVENT, MAX_RECORD};
-use super::journal_nor::{NorJournal, NorRegion, ResetMarker};
+use super::journal_nor::{NorJournal, NorRegion, ResetMarker, ResetNote};
 use crate::depot::blockstore::sim::{CutMode, Medium, SimDev};
 use crate::depot::blockstore::{Geometry, Storage};
 
@@ -1186,12 +1186,18 @@ struct Flag {
     writes: u32,
     cut: Option<(u32, bool)>,
     dead: bool,
+    /// Power went at the write that sets the flag, before any erase.
+    killed: bool,
     fail_get: bool,
     fail_set: bool,
     fail_clear: bool,
+    notes: Vec<ResetNote>,
 }
 
 impl ResetMarker for Flag {
+    fn note(&mut self, what: ResetNote) {
+        self.notes.push(what);
+    }
     fn pending(&mut self) -> Result<bool, ()> {
         if self.fail_get { Err(()) } else { Ok(self.on) }
     }
@@ -1204,6 +1210,7 @@ impl ResetMarker for Flag {
             && self.writes == k
         {
             self.dead = true;
+            self.killed = on;
             if after {
                 self.on = on;
             }
@@ -1219,6 +1226,7 @@ impl Flag {
     fn reboot(&mut self) {
         self.cut = None;
         self.dead = false;
+        self.killed = false;
         self.writes = 0;
     }
 }
@@ -1237,11 +1245,18 @@ fn attempt(d: &mut SimDev, f: &mut Flag, cut: Option<Cut>, boot: bool) -> Result
         None => {}
     }
     let mut rng = Xs(SEED_ID2);
-    if boot {
+    let before = d.clone();
+    let r = if boot {
         NorJournal::open_marked(d, REGION, &mut rng, f).map(|_| ())
     } else {
         NorJournal::reset_marked(d, REGION, &mut rng, f).map(|_| ())
+    };
+    if f.killed {
+        // Power went at the set, ahead of every erase: nothing after it ran.
+        *d = before;
+        return Err(());
     }
+    r
 }
 
 /// Every cut an attempt can take: each device step in each mode, and each
@@ -1436,12 +1451,12 @@ fn a_boot_with_the_flag_set_reruns_the_reset_first() {
     assert_eq!(j.next(), 0);
 }
 
-/// Marker writes that fail. A flag that cannot be set: nothing is erased and
-/// the call fails. One that cannot be cleared: the reset stands, `Ok(false)`
-/// says so, and the next open repeats it (another new journal). One that
-/// cannot be read: the open fails and the device is not touched.
+/// Marker calls that fail, each worked around and noted. A flag that cannot
+/// be set: the reset runs without it and finishes. One that cannot be
+/// cleared: the reset stands, `Ok(false)` says so, the next open repeats it
+/// and notes it again. One that cannot be read counts as pending.
 #[test]
-fn marker_write_failures() {
+fn marker_failures_are_worked_around_and_noted() {
     let (base, h) = history(4, SEED_DEV, events_small(90));
     let mut rng = Xs(SEED_ID2);
 
@@ -1452,15 +1467,15 @@ fn marker_write_failures() {
             ..Flag::default()
         },
     );
-    assert!(NorJournal::reset_marked(&mut d, REGION, &mut rng, &mut f).is_err());
-    assert_eq!(d.erases, base.erases, "no erase without the flag");
-    f.fail_set = false;
-    let j = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
     assert_eq!(
-        (j.id(), j.next()),
-        (h.old_id, h.old_next),
-        "journal untouched"
+        NorJournal::reset_marked(&mut d, REGION, &mut rng, &mut f),
+        Ok(true)
     );
+    assert_eq!(f.notes, [ResetNote::SetFailed]);
+    assert!(!f.on);
+    let j = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_ne!(j.id(), h.old_id);
+    assert_eq!(j.next(), 0);
 
     let (mut d, mut f) = (
         base.clone(),
@@ -1473,10 +1488,12 @@ fn marker_write_failures() {
         NorJournal::reset_marked(&mut d, REGION, &mut rng, &mut f),
         Ok(false)
     );
+    assert_eq!(f.notes, [ResetNote::ClearFailed]);
     assert!(f.on);
     let j1 = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
     assert_ne!(j1.id(), h.old_id);
     assert!(f.on, "still cannot clear");
+    assert_eq!(f.notes, [ResetNote::ClearFailed; 2], "noted at every boot");
     f.fail_clear = false;
     let j2 = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
     assert_ne!(
@@ -1495,7 +1512,8 @@ fn marker_write_failures() {
             ..Flag::default()
         },
     );
-    assert!(NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).is_err());
-    assert_eq!(d.erases, base.erases);
-    assert_eq!(d.steps(), base.steps());
+    let j = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_eq!(f.notes, [ResetNote::ReadFailed]);
+    assert_ne!(j.id(), h.old_id, "an unreadable flag is taken as pending");
+    assert!(!f.on);
 }
