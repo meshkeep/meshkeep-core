@@ -167,15 +167,19 @@ fn check(d: &mut SimDev, model: &Model, first_bound: u32, what: &str) -> NorJour
     if let Some(&last) = model.acked.keys().next_back() {
         assert_eq!(Some(j.id()), model.id, "{what}: same journal ID");
         assert!(next > last, "{what}: next {next} reuses acked {last}");
-        // Opening copies the last record forward and may evict the oldest
-        // segment: the loss allowed is up to the next segment boundary past
-        // the bound.
-        let allowed = bounds
-            .iter()
-            .copied()
-            .filter(|&f| f > first_bound)
-            .min()
-            .unwrap_or(u32::MAX);
+        // Opening copies the last record forward and evicts the oldest
+        // segment only if every block was in use: the loss allowed is then
+        // up to the next segment boundary past the bound.
+        let allowed = if bounds.len() == 3 {
+            bounds
+                .iter()
+                .copied()
+                .filter(|&f| f > first_bound)
+                .min()
+                .unwrap_or(u32::MAX)
+        } else {
+            first_bound
+        };
         assert!(
             first <= allowed,
             "{what}: first {first} past bound {first_bound} (next boundary {allowed}): acknowledged events dropped"
@@ -358,11 +362,19 @@ fn appends_read_back_across_eviction() {
     let id = j.id();
     let (f, n) = (j.first(), j.next());
     d.reboot();
+    let boundary = (1..=3u32)
+        .map(|b| {
+            let h = d.peek(b, 0, 16);
+            u32::from_le_bytes([h[8], h[9], h[10], h[11]])
+        })
+        .filter(|&x| x > f)
+        .min()
+        .unwrap();
     let j2 = open(&mut d, SEED_ID2).unwrap();
     // Opening copies the last record forward and may evict the oldest
     // segment.
     assert_eq!((j2.id(), j2.next()), (id, n));
-    assert!(j2.first() >= f);
+    assert!(j2.first() >= f && j2.first() <= boundary);
     assert_eq!(d.violations, 0);
 }
 
@@ -924,4 +936,55 @@ fn full_ring_last_record_decay_without_append_keeps_next() {
         let first = j1.first();
         check(&mut d, &m, first, "full ring decay");
     }
+}
+
+/// A boot loop with nothing appended costs one erase and one eviction at
+/// most, in total: the copy of an earlier boot is recognised and not copied
+/// again.
+#[test]
+fn boot_loop_costs_one_erase_and_one_eviction() {
+    for (prog, n) in [(4u32, 400usize), (1, 400), (4, 20)] {
+        let mut d = dev(prog);
+        let mut j = open(&mut d, SEED_ID).unwrap();
+        let id = j.id();
+        for e in events_small(n) {
+            j.append(&mut d, &e).unwrap();
+        }
+        let (first0, next0) = (j.first(), j.next());
+        let erases0: u32 = d.erases.iter().sum();
+        let mut firsts = Vec::new();
+        for _ in 0..100 {
+            d.reboot();
+            let j = open(&mut d, SEED_ID2).unwrap();
+            assert_eq!((j.id(), j.next()), (id, next0));
+            firsts.push(j.first());
+        }
+        let erases = d.erases.iter().sum::<u32>() - erases0;
+        assert!(
+            erases <= 1,
+            "prog {prog} n {n}: {erases} erases in 100 boots"
+        );
+        assert!(
+            firsts.windows(2).all(|w| w[0] == w[1]),
+            "prog {prog} n {n}: first moved after the first boot"
+        );
+        assert!(firsts[0] >= first0);
+        assert_eq!(d.violations, 0);
+    }
+}
+
+/// A new segment takes the lowest-numbered block that needs an erase: with
+/// blocks 2 and 3 free after a boot, the copy opened at that boot is in 2.
+#[test]
+fn new_segment_takes_the_lowest_numbered_block() {
+    let mut d = dev(4);
+    let mut j = open(&mut d, SEED_ID).unwrap();
+    for e in events_small(5) {
+        j.append(&mut d, &e).unwrap();
+    }
+    assert_eq!(d.peek(1, 0, 3), b"MKJ");
+    d.reboot();
+    let _ = open(&mut d, SEED_ID2).unwrap();
+    assert_eq!(d.peek(2, 0, 3), b"MKJ", "the copy is in block 2");
+    assert_ne!(d.peek(3, 0, 3), b"MKJ", "block 3 is untouched");
 }

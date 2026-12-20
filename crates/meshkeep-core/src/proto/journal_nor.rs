@@ -116,6 +116,10 @@ pub struct NorJournal {
     /// The last record of the newest segment has not been copied into a
     /// new segment since the boot: see [`Self::carry_forward`].
     carry: bool,
+    /// Recovery found the newest segment's only record twice, identical, in
+    /// two segments: the copy of an earlier boot (or of a failed append's
+    /// retry). Nothing more is copied.
+    agreed: bool,
 }
 
 /// Insertion sort: the lists are a handful of entries, and the library
@@ -170,6 +174,7 @@ impl NorJournal {
             hint: None,
             fault: false,
             carry: false,
+            agreed: false,
         };
         this.hdr = this.pad(HEADER_LEN);
         let span = this.pad(MAX_RECORD);
@@ -182,7 +187,7 @@ impl NorJournal {
             // again, and its last record, which may be a torn one that
             // reads valid by luck, is copied into the next segment at once,
             // evicting the oldest segment if no block is free.
-            this.carry = this.next_seq != this.first();
+            this.carry = !this.agreed && this.next_seq != this.first();
             if this.carry {
                 let _ = this.carry_forward(dev);
             }
@@ -277,7 +282,6 @@ impl NorJournal {
         let mut chain: Vec<usize> = Vec::new();
         let mut broken = false;
         for k in 0..cands.len() {
-            let c = &cands[k];
             if broken {
                 continue;
             }
@@ -285,8 +289,10 @@ impl NorJournal {
                 chain.push(k);
                 continue;
             }
+            let (ci, cfirst, ccount) = (cands[k].i, cands[k].first, cands[k].count);
             let tail_first = cands[*chain.last().unwrap_or(&0)].first;
-            if c.first == tail_first {
+            let on_newest = chain.len() == 1 && cands[0].count == 1;
+            if cfirst == tail_first {
                 // The same start twice: a block whose first record failed
                 // to sync was left behind and the retry opened another.
                 // The one with more records sorts first and stays; on a
@@ -294,13 +300,24 @@ impl NorJournal {
                 // sort keeps block order and a new segment always takes the
                 // lowest-numbered block that needs an erase, so the retry's
                 // block is never numbered above the one left behind.
+                if on_newest && ccount == 1 {
+                    let (ni, hdr) = (cands[0].i, self.hdr);
+                    self.agreed |= self.same_record(dev, ni, hdr, ci, hdr)?;
+                }
                 continue;
             }
             // The older segment may run past its successor's first: a
             // record whose append failed can read back valid later, and the
             // retry went to the next segment. The successor's copy wins.
-            let overlap = tail_first.wrapping_sub(c.first);
-            if overlap <= c.count {
+            let overlap = tail_first.wrapping_sub(cfirst);
+            if overlap <= ccount {
+                if on_newest
+                    && overlap < ccount
+                    && let Some(off) = self.record_offset(dev, ci, overlap)?
+                {
+                    let (ni, hdr) = (cands[0].i, self.hdr);
+                    self.agreed |= self.same_record(dev, ni, hdr, ci, off)?;
+                }
                 cands[k].count = overlap;
                 chain.push(k);
             } else {
@@ -369,6 +386,68 @@ impl NorJournal {
             };
         }
         Ok(())
+    }
+
+    /// Offset of the record after `n` records of segment `i`, if the
+    /// records read as such.
+    fn record_offset<S: Storage + ?Sized>(
+        &self,
+        dev: &mut S,
+        i: usize,
+        n: u32,
+    ) -> Result<Option<u32>, ()> {
+        let mut off = self.hdr;
+        for _ in 0..n {
+            let mut hdr = [0u8; 6];
+            if self.block_size.saturating_sub(off) < RECORD_OVERHEAD {
+                return Ok(None);
+            }
+            map(dev.read(self.block(i), off, &mut hdr))?;
+            let l = u32::from(le16(&hdr, 0));
+            if !(RECORD_OVERHEAD..=MAX_RECORD).contains(&l) {
+                return Ok(None);
+            }
+            off += self.pad(l);
+        }
+        Ok(Some(off))
+    }
+
+    /// Whether the records at `aoff` of segment `a` and `boff` of segment
+    /// `b` are the same bytes, length, sequence and CRC.
+    fn same_record<S: Storage + ?Sized>(
+        &self,
+        dev: &mut S,
+        a: usize,
+        aoff: u32,
+        b: usize,
+        boff: u32,
+    ) -> Result<bool, ()> {
+        let mut ha = [0u8; 6];
+        let mut hb = [0u8; 6];
+        if self.block_size.saturating_sub(aoff.max(boff)) < MAX_RECORD.min(RECORD_OVERHEAD) {
+            return Ok(false);
+        }
+        map(dev.read(self.block(a), aoff, &mut ha))?;
+        map(dev.read(self.block(b), boff, &mut hb))?;
+        let l = u32::from(le16(&ha, 0));
+        if ha != hb
+            || !(RECORD_OVERHEAD..=MAX_RECORD).contains(&l)
+            || l > self.block_size - aoff.max(boff)
+        {
+            return Ok(false);
+        }
+        let (mut x, mut y) = ([0u8; 64], [0u8; 64]);
+        let mut at = 6;
+        while at < l {
+            let n = core::cmp::min(l - at, 64) as usize;
+            map(dev.read(self.block(a), aoff + at, &mut x[..n]))?;
+            map(dev.read(self.block(b), boff + at, &mut y[..n]))?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+            at += n as u32;
+        }
+        Ok(true)
     }
 
     /// The length a record header at `off` claims, if it reads as one for
