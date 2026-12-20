@@ -2027,9 +2027,157 @@ fn read_events_read_failure_keeps_the_stream_for_a_later_poll() {
     assert_eq!(r[3], OK);
     assert!(h.s.poll().is_none(), "the read error returns no push");
     fail.set(false);
+    h.s.tick(at(500));
+    assert!(h.s.poll().is_none(), "the retry waits a second");
+    h.s.tick(at(1_000));
     let (seq, data) = next_pushed_event(&mut h, 173);
     assert_eq!((seq, data.as_slice()), (0, b"one".as_slice()));
     assert!(h.s.poll().is_none());
+}
+
+/// Reads fail for as long as `fail_read` is set; a reset fails while
+/// `fail_reset` is.
+struct StuckJournal {
+    inner: VecJournal,
+    fail_reset: Rc<Cell<bool>>,
+}
+
+impl JournalStore for StuckJournal {
+    fn len(&mut self, file: u8) -> Result<u32, ()> {
+        self.inner.len(file)
+    }
+    fn read(&mut self, file: u8, off: u32, buf: &mut [u8]) -> Result<(), ()> {
+        self.inner.read(file, off, buf)
+    }
+    fn append(&mut self, file: u8, bytes: &[u8]) -> Result<(), ()> {
+        self.inner.append(file, bytes)
+    }
+    fn reset(&mut self, file: u8) -> Result<(), ()> {
+        if self.fail_reset.get() {
+            return Err(());
+        }
+        self.inner.reset(file)
+    }
+}
+
+#[test]
+fn read_events_read_that_keeps_failing_ends_in_gap() {
+    let (j, fail) = flaky_journal(64 * 1024, 0x5eed_0355_0000_0001);
+    for e in [b"one".as_slice(), b"two", b"three"] {
+        j.append(e).unwrap();
+    }
+    let old = j.info();
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    h.hello(0, 1, Transport::Serial, 173);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, old.id, 1),
+    );
+    assert_eq!(r[3], OK);
+    assert_eq!(h.s.faults() & 2, 0);
+    fail.set(true);
+    // Reads are retried after 1 s, 10 s and 60 s; polls in between do not
+    // count. The fourth failure ends the journal.
+    for t in [0u64, 1_000, 11_000] {
+        h.s.tick(at(t));
+        for _ in 0..20 {
+            assert!(h.s.poll().is_none());
+        }
+        assert_eq!(j.info().id, old.id, "still the same journal at {t}");
+    }
+    h.s.tick(at(70_999));
+    assert!(h.s.poll().is_none());
+    assert_eq!(j.info().id, old.id, "the third wait is 60 s");
+    h.s.tick(at(71_000));
+    assert!(h.s.poll().is_none());
+    let now = j.info();
+    assert_ne!(now.id, old.id, "a new journal");
+    assert_eq!((now.first, now.next), (0, 0));
+    assert_ne!(
+        h.s.faults() & 2,
+        0,
+        "journal fault bit shows until the app reads"
+    );
+    fail.set(false);
+    // The stream does not run on under the old cursor: nothing is pushed,
+    // even for an event of the new journal, until the app asks again.
+    j.append(b"fresh").unwrap();
+    assert!(h.s.poll().is_none());
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(2, old.id, 1),
+    );
+    assert_eq!(r[3], GAP, "the old ID with the old cursor is a GAP");
+    assert_eq!(h.s.faults() & 2, 0, "the app has heard GAP");
+    let (seq, data) = next_pushed_event(&mut h, 173);
+    assert_eq!((seq, data.as_slice()), (0, b"fresh".as_slice()));
+}
+
+#[test]
+fn read_failure_that_cannot_restart_shows_the_journal_fault() {
+    let flag = Rc::new(Cell::new(false));
+    let fail_reset = Rc::new(Cell::new(false));
+    let mut rng = Xorshift(0x5eed_0355_0000_0002);
+    let j = JournalHandle::open(
+        Box::new(StuckJournal {
+            inner: VecJournal {
+                files: [Vec::new(), Vec::new()],
+                fail_read: Some(flag.clone()),
+            },
+            fail_reset: fail_reset.clone(),
+        }),
+        64 * 1024,
+        &mut rng,
+    )
+    .unwrap();
+    j.append(b"one").unwrap();
+    let old = j.info();
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    h.hello(0, 1, Transport::Serial, 173);
+    send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, old.id, 0),
+    );
+    flag.set(true);
+    fail_reset.set(true);
+    for t in [0u64, 1_000, 11_000, 71_000] {
+        h.s.tick(at(t));
+        assert!(h.s.poll().is_none());
+    }
+    assert_ne!(h.s.faults() & 2, 0, "fault bit while the restart fails");
+    assert!(j.needs_restart());
+    // The stream stopped with the failed restart: nothing goes down it, and
+    // the journal takes no append until a restart works.
+    assert!(j.append(b"no").is_err());
+    h.s.tick(at(200_000));
+    assert!(h.s.poll().is_none());
+    // The device comes back: the next append restarts the journal first.
+    fail_reset.set(false);
+    flag.set(false);
+    assert_eq!(j.append(b"new"), Ok(0));
+    assert!(!j.needs_restart());
+    h.s.tick(at(300_000));
+    assert!(h.s.poll().is_none(), "the old stream stays stopped");
+    assert_ne!(j.info().id, old.id);
 }
 
 // ---- client ops 0x02 to 0x06 and the event reader (S11) ----

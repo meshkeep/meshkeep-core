@@ -7,6 +7,7 @@
 //! dead process would see it, and `reboot` brings the device back as a new
 //! power-on would find it. Randomness is a fixed-seed generator.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -60,6 +61,15 @@ pub struct SimDev {
     pub fail_reads_all: bool,
     /// A failing program still leaves a torn prefix on the medium.
     pub fail_tears: bool,
+    /// Weak-bit model (NOR). A torn program leaves the bits it meant to
+    /// clear but did not as weak: at each power-on each reads as 0 or 1 at
+    /// random, so a torn record can fail its CRC at one boot and pass at a
+    /// later one, or the other way round. A torn erase leaves some
+    /// stretches half erased (bits that read either way at each power-on) and some weakly erased: they read blank but bits cannot be
+    /// programmed in them. An erase of the block clears both.
+    pub weak_bits: bool,
+    weak: BTreeMap<usize, u8>,
+    wrong: BTreeMap<usize, u8>,
 }
 
 impl SimDev {
@@ -85,6 +95,9 @@ impl SimDev {
             fail_reads: 0,
             fail_reads_all: false,
             fail_tears: false,
+            weak_bits: false,
+            weak: BTreeMap::new(),
+            wrong: BTreeMap::new(),
         };
         if medium == Medium::Card {
             // A card holds whatever it held.
@@ -118,6 +131,13 @@ impl SimDev {
 
     /// Power returns: the device holds what survived.
     pub fn reboot(&mut self) {
+        let weak: Vec<(usize, u8)> = self.weak.iter().map(|(&a, &m)| (a, m)).collect();
+        for (a, m) in weak {
+            // Each weak bit reads as either value at each power-on.
+            let r = self.next() as u8;
+            self.cur[a] = (self.cur[a] & !m) | (r & m);
+            self.dur[a] = self.cur[a];
+        }
         self.dead = false;
         self.cut = None;
         self.steps = 0;
@@ -151,6 +171,17 @@ impl SimDev {
     pub fn peek(&self, block: u32, off: u32, len: usize) -> &[u8] {
         let i = self.at(block, off);
         &self.cur[i..i + len]
+    }
+
+    fn clear_weak(&mut self, a: usize, n: usize) {
+        let weak: Vec<usize> = self.weak.range(a..a + n).map(|(&k, _)| k).collect();
+        for k in weak {
+            self.weak.remove(&k);
+        }
+        let wrong: Vec<usize> = self.wrong.range(a..a + n).map(|(&k, _)| k).collect();
+        for k in wrong {
+            self.wrong.remove(&k);
+        }
     }
 
     /// Blanks a block to its erased state, as if it had been lost.
@@ -236,12 +267,21 @@ impl SimDev {
         match self.medium {
             Medium::Nor => {
                 for i in 0..n {
+                    let wrong = self.wrong.get(&(a + i)).copied().unwrap_or(0);
+                    let before = self.cur[a + i];
+                    let want = data[i] | wrong;
                     let new = match weak {
                         // Bits the program meant to clear are cleared only
                         // where the mask says they took.
-                        Some(m) => self.cur[a + i] & (data[i] | m[i]),
-                        None => self.cur[a + i] & data[i],
+                        Some(m) => before & (want | m[i]),
+                        None => before & want,
                     };
+                    if self.weak_bits && weak.is_some() {
+                        let unsure = before & !want & !new;
+                        if unsure != 0 {
+                            *self.weak.entry(a + i).or_insert(0) |= unsure;
+                        }
+                    }
                     self.cur[a + i] = new;
                     self.dur[a + i] = new;
                 }
@@ -333,6 +373,7 @@ impl Storage for SimDev {
             return Err(StorageError);
         }
         let (a, n) = (self.at(block, 0), self.geo.block_size as usize);
+
         let fill = |d: &mut Self, upto: usize| {
             for i in a..a + upto {
                 let v = match d.medium {
@@ -350,16 +391,35 @@ impl Storage for SimDev {
             }
             Some(CutMode::Torn) => {
                 if self.medium == Medium::Nor {
+                    self.clear_weak(a, n);
                     // Any stretch of the block may be old, erased or half
                     // erased, so a header can survive while records go.
                     for c in (a..a + n).step_by(64) {
                         let kind = self.next() % 3;
                         for i in c..(c + 64).min(a + n) {
                             let m = self.next() as u8;
+                            let old = self.cur[i];
                             match kind {
                                 0 => {}
-                                1 => self.cur[i] = 0xff,
-                                _ => self.cur[i] |= m,
+                                1 => {
+                                    self.cur[i] = 0xff;
+                                    if self.weak_bits && m & 1 == 1 {
+                                        // Reads blank; programs wrong.
+                                        let bad = m & !old;
+                                        if bad != 0 {
+                                            self.wrong.insert(i, bad);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.cur[i] |= m;
+                                    if self.weak_bits {
+                                        let half = self.cur[i] & !old;
+                                        if half != 0 {
+                                            self.weak.insert(i, half);
+                                        }
+                                    }
+                                }
                             }
                             self.dur[i] = self.cur[i];
                         }
@@ -373,6 +433,7 @@ impl Storage for SimDev {
             }
             Some(CutMode::After) => {
                 fill(self, n);
+                self.clear_weak(a, n);
                 self.erases[block as usize] += 1;
                 self.die();
                 return Err(StorageError);
@@ -384,6 +445,7 @@ impl Storage for SimDev {
             return Err(StorageError);
         }
         fill(self, n);
+        self.clear_weak(a, n);
         self.erases[block as usize] += 1;
         Ok(())
     }

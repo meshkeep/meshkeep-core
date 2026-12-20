@@ -55,7 +55,7 @@ use crate::time::Millis;
 use crate::types::{PacketHash, Path, Prefix, StoreEpoch};
 
 #[cfg(test)]
-mod sim;
+pub(crate) mod sim;
 #[cfg(test)]
 mod tests;
 

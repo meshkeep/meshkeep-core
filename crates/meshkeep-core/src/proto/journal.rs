@@ -95,15 +95,15 @@ pub struct Journal {
     unheaded: [bool; 2],
 }
 
-fn le16(b: &[u8], at: usize) -> u16 {
+pub(super) fn le16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-fn le32(b: &[u8], at: usize) -> u32 {
+pub(super) fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-fn header_bytes(id: u32, first: u32) -> [u8; HEADER_LEN as usize] {
+pub(super) fn header_bytes(id: u32, first: u32) -> [u8; HEADER_LEN as usize] {
     let mut h = [0u8; HEADER_LEN as usize];
     h[..3].copy_from_slice(&MAGIC);
     h[3] = VERSION;
@@ -114,14 +114,14 @@ fn header_bytes(id: u32, first: u32) -> [u8; HEADER_LEN as usize] {
     h
 }
 
-fn parse_header(h: &[u8; HEADER_LEN as usize]) -> Option<(u32, u32)> {
+pub(super) fn parse_header(h: &[u8; HEADER_LEN as usize]) -> Option<(u32, u32)> {
     if h[..3] != MAGIC || h[3] != VERSION || crc32(&h[..12]) != le32(h, 12) {
         return None;
     }
     Some((le32(h, 4), le32(h, 8)))
 }
 
-fn encode_record(id: u32, seq: u32, event: &[u8]) -> Vec<u8> {
+pub(super) fn encode_record(id: u32, seq: u32, event: &[u8]) -> Vec<u8> {
     let total = event.len() + RECORD_OVERHEAD as usize;
     let mut rec = Vec::with_capacity(total);
     rec.extend_from_slice(&(total as u16).to_le_bytes());
@@ -168,6 +168,11 @@ impl Journal {
         while id == 0 || old_ids.contains(&Some(id)) {
             id = rng.next_u32();
         }
+        Self::create(store, file_cap, id)
+    }
+
+    /// Resets both files and writes new headers for journal `id`.
+    fn create<S: JournalStore + ?Sized>(store: &mut S, file_cap: u32, id: u32) -> Result<Self, ()> {
         let hdr = header_bytes(id, 0);
         for file in 0..2u8 {
             store.reset(file)?;
@@ -196,6 +201,22 @@ impl Journal {
             check_files: false,
             unheaded: [false, false],
         })
+    }
+
+    /// Starts a new journal with `id`: both files are reset, sequences
+    /// restart at 0. `id` must be non-zero and differ from the current ID.
+    /// On failure the journal is unusable until a later restart succeeds.
+    pub fn restart<S: JournalStore + ?Sized>(&mut self, store: &mut S, id: u32) -> Result<(), ()> {
+        match Self::create(store, self.file_cap, id) {
+            Ok(j) => {
+                *self = j;
+                Ok(())
+            }
+            Err(()) => {
+                self.fault = true;
+                Err(())
+            }
+        }
     }
 
     fn recover<S: JournalStore + ?Sized>(
