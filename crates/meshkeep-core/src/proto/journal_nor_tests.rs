@@ -154,15 +154,31 @@ fn run(d: &mut SimDev, evs: &[Vec<u8>], model: &mut Model) -> (Vec<u32>, bool) {
 /// The recovery invariants on the device as a power-on finds it.
 fn check(d: &mut SimDev, model: &Model, first_bound: u32, what: &str) -> NorJournal {
     d.reboot();
+    let mut bounds = Vec::new();
+    for b in 1..=3u32 {
+        let h = d.peek(b, 0, 16).to_vec();
+        if h[..3] == *b"MKJ" {
+            bounds.push(u32::from_le_bytes([h[8], h[9], h[10], h[11]]));
+        }
+    }
     let mut j = open(d, SEED_ID2).unwrap_or_else(|_| panic!("{what}: open failed"));
     let (first, next) = (j.first(), j.next());
     let mut buf = vec![0u8; MAX_EVENT];
     if let Some(&last) = model.acked.keys().next_back() {
         assert_eq!(Some(j.id()), model.id, "{what}: same journal ID");
         assert!(next > last, "{what}: next {next} reuses acked {last}");
+        // Opening copies the last record forward and may evict the oldest
+        // segment: the loss allowed is up to the next segment boundary past
+        // the bound.
+        let allowed = bounds
+            .iter()
+            .copied()
+            .filter(|&f| f > first_bound)
+            .min()
+            .unwrap_or(u32::MAX);
         assert!(
-            first <= first_bound,
-            "{what}: first {first} past bound {first_bound}: acknowledged events dropped"
+            first <= allowed,
+            "{what}: first {first} past bound {first_bound} (next boundary {allowed}): acknowledged events dropped"
         );
         for (&s, bytes) in &model.acked {
             if s < first {
@@ -343,7 +359,10 @@ fn appends_read_back_across_eviction() {
     let (f, n) = (j.first(), j.next());
     d.reboot();
     let j2 = open(&mut d, SEED_ID2).unwrap();
-    assert_eq!((j2.id(), j2.first(), j2.next()), (id, f, n));
+    // Opening copies the last record forward and may evict the oldest
+    // segment.
+    assert_eq!((j2.id(), j2.next()), (id, n));
+    assert!(j2.first() >= f);
     assert_eq!(d.violations, 0);
 }
 
@@ -416,8 +435,6 @@ fn new_journal_over_an_old_one_survives_a_cut_at_every_step() {
         let old_next = *m.acked.keys().next_back().unwrap() + 1;
         // Damage the newest segment well before its end: not one torn
         // record's worth, so recovery must start a new journal.
-        let jr = open(&mut base, SEED_ID2).unwrap();
-        assert_eq!((jr.id(), jr.next()), (old_id, old_next));
         let mut hit = false;
         // Flip a bit in the first record of every segment whose records
         // extend more than one largest record past it: the newest included.
@@ -861,5 +878,50 @@ fn last_record_that_decays_after_a_boot_loses_nothing() {
         d.flip_bit(newest.1, end - 8, 1);
         let first = j.first();
         check(&mut d, &m, first, &std::format!("prog {prog} n {n}"));
+    }
+}
+
+/// The case ADR 0039 described: every block in use, the last record read
+/// valid at one boot and decays before the next, with nothing appended. The
+/// copy made at open keeps next where it was.
+#[test]
+fn full_ring_last_record_decay_without_append_keeps_next() {
+    for prog in [1u32, 4] {
+        let mut d = dev(prog);
+        let mut j = open(&mut d, SEED_ID).unwrap();
+        let evs = events_small(400);
+        let mut m = Model {
+            id: Some(j.id()),
+            ..Default::default()
+        };
+        for e in &evs {
+            let seq = j.append(&mut d, e).unwrap();
+            m.acked.insert(seq, e.clone());
+        }
+        assert!(
+            (1..=3u32).all(|b| d.peek(b, 0, 3) == b"MKJ"),
+            "all blocks are in use"
+        );
+        let next = j.next();
+        let mut newest = (0u32, 0u32);
+        for b in 1..=3u32 {
+            let h = d.peek(b, 0, 16).to_vec();
+            let first = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+            if first >= newest.0 {
+                newest = (first, b);
+            }
+        }
+        let used = d.peek(newest.1, 0, BLOCK as usize).to_vec();
+        let end = (used.iter().rposition(|&x| x != 0xff).unwrap() as u32 + 1).div_ceil(4) * 4;
+        // Boot 1 reads the last record valid; it decays before boot 2.
+        d.reboot();
+        let j1 = open(&mut d, SEED_ID2).unwrap();
+        assert_eq!(j1.next(), next);
+        d.flip_bit(newest.1, end - 8, 1);
+        d.reboot();
+        let j2 = open(&mut d, SEED_ID2).unwrap();
+        assert_eq!((j2.id(), j2.next()), (j1.id(), next), "prog {prog}");
+        let first = j1.first();
+        check(&mut d, &m, first, "full ring decay");
     }
 }

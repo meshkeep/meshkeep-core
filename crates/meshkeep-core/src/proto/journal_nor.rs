@@ -180,10 +180,10 @@ impl NorJournal {
         if this.recover(dev, &mut seen)? {
             // The segment that took the last write is never appended to
             // again, and its last record, which may be a torn one that
-            // reads valid by luck, is copied into the next segment: now if
-            // a block is free to take it, else with the next append.
+            // reads valid by luck, is copied into the next segment at once,
+            // evicting the oldest segment if no block is free.
             this.carry = this.next_seq != this.first();
-            if this.carry && this.segs.iter().any(|s| s.state != State::Live) {
+            if this.carry {
                 let _ = this.carry_forward(dev);
             }
             return Ok(this);
