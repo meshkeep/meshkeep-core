@@ -832,7 +832,7 @@ pub unsafe extern "C" fn mk_journal_nor_reset(
     }
     #[cfg(not(feature = "journal-nor"))]
     {
-        let _ = (ctx, log, realloc);
+        let _ = (ctx, log, realloc, budget);
         MK_ERR_ARG
     }
 }
