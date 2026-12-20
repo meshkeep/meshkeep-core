@@ -1528,6 +1528,66 @@ fn window_end_holds_restored_reflood_then_correction_floods() {
     assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
 }
 
+/// A message due its second flood after a restart, held past the window
+/// end, returns to Queued when the clock is corrected before the window
+/// start, with the window-open timer armed.
+fn held_reflood_before_window_start() -> (H, MessageId) {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    assert_eq!(floods(&out).len(), 1);
+    let recs = persists(&out);
+    let terms = InviteTerms {
+        depots: &[D1],
+        valid_from: WALL0 + 1,
+        valid_until: WALL0 + 5,
+        region: None,
+    };
+    // H::restart_with advances now by 5 s: wall WALL0 + 6, past valid_until.
+    // The restored flood was never confirmed, so it is due its second flood.
+    let out = h.restart_with(&recs, terms, &[]);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    (h, id)
+}
+
+#[test]
+fn restored_reflood_held_then_corrected_before_window_start_arms_the_timer() {
+    let (mut h, id) = held_reflood_before_window_start();
+    let at = h.now + S;
+    let out = tick_at(&mut h, at, WALL0);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+    assert_eq!(h.ob.next_deadline(), Some(at + S));
+    // Just before the timer: nothing. At the timer: the second flood.
+    let out = tick_at(&mut h, at + S - 1, WALL0);
+    assert!(floods(&out).is_empty());
+    let out = tick_at(&mut h, at + S, WALL0 + 1);
+    assert_eq!(floods(&out).len(), 1);
+}
+
+#[test]
+fn try_again_restored_reflood_before_window_start_keeps_queued_and_arms_the_timer() {
+    let (mut h, id) = held_reflood_before_window_start();
+    let at = h.now + S;
+    let out = h.ob.handle(
+        at,
+        WALL0,
+        OutboxInput::UserRetry { message: id },
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(floods(&out).is_empty());
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    assert_eq!(h.ob.next_deadline(), Some(at + S));
+    let out = tick_at(&mut h, at + S, WALL0 + 1);
+    assert_eq!(floods(&out).len(), 1);
+    assert!(resends(&out).is_empty());
+}
+
 /// Holds a never-flooded message past the window end (window 3600 to 7200 s
 /// after WALL0). Returns the harness, the id and the timer instant.
 fn held_never_flooded() -> (H, MessageId, Millis) {

@@ -1068,16 +1068,11 @@ impl Outbox {
             return;
         }
         let m = &self.messages[i];
-        if !m.flooded {
-            // Never flooded: governed only by the send window. Past the end
-            // it stays Held; before the start or inside it goes to Queued.
-            if !self.window_ended(wall) {
-                self.requeue(i, now, wall, out);
-            }
-            return;
-        }
-        if m.reflood && self.in_window(wall) {
-            self.requeue_and_flood(i, now, out);
+        if !m.flooded || m.reflood {
+            // Never flooded, or due its second flood: governed only by the
+            // send window. The Held step requeues it when the window has
+            // not ended, and run arms the window-open timer if it is before
+            // the start.
             return;
         }
         self.enter_waiting(i, now, true, out);
@@ -1837,8 +1832,8 @@ impl Outbox {
                     self.requeue(i, now, wall, out);
                     return true;
                 }
-                if m.flooded && m.reflood && self.in_window(wall) {
-                    self.requeue_and_flood(i, now, out);
+                if m.flooded && m.reflood && !self.window_ended(wall) {
+                    self.requeue(i, now, wall, out);
                     return true;
                 }
                 if learned
