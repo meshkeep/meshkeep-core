@@ -43,7 +43,7 @@ use core::cell::RefCell;
 use rand_core::{CryptoRng, RngCore};
 
 use self::journal::{Journal, JournalStore};
-use self::journal_nor::{NorJournal, NorRegion};
+use self::journal_nor::{NorJournal, NorRegion, ResetMarker};
 use crate::depot::blockstore::Storage;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -319,15 +319,19 @@ impl JournalHandle {
     }
 
     /// Opens the journal on raw NOR flash over `region` of `dev`. See
-    /// [`NorJournal::open`].
+    /// [`NorJournal::open`]; with a `marker`, see [`NorJournal::open_marked`].
     #[inline(never)]
     pub fn open_nor(
         dev: Box<dyn Storage>,
         region: NorRegion,
         rng: &mut impl RngCore,
+        marker: Option<&mut dyn ResetMarker>,
     ) -> Result<Self, ()> {
         let mut dev = dev;
-        let journal = NorJournal::open(dev.as_mut(), region, rng)?;
+        let journal = match marker {
+            Some(m) => NorJournal::open_marked(dev.as_mut(), region, rng, m)?,
+            None => NorJournal::open(dev.as_mut(), region, rng)?,
+        };
         let spare_id = rng.next_u32();
         Ok(Self {
             inner: Rc::new(RefCell::new(JournalInner {

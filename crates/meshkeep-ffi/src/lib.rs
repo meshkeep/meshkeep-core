@@ -26,6 +26,8 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use meshkeep_core::Now;
+#[cfg(feature = "journal-nor")]
+use meshkeep_core::proto::journal_nor::{NorJournal, ResetMarker};
 use meshkeep_core::proto::{self as sp, JournalHandle, Server, Transport};
 
 use journal::CJournal;
@@ -35,7 +37,7 @@ use rt::{Hooks, PlatformRng, Racy, Slot};
 /// ABI major version. While 0, the minor must match exactly.
 pub const MK_ABI_MAJOR: u32 = 0;
 /// ABI minor version.
-pub const MK_ABI_MINOR: u32 = 10;
+pub const MK_ABI_MINOR: u32 = 11;
 
 /// Largest raw packet from `mk_poll_tx`.
 pub const MK_TX_MAX: usize = 256;
@@ -336,6 +338,18 @@ pub struct mk_journal_ops {
 /// optional, as in `mk_storage_ops`: NULL reads the range and takes all 0xFF
 /// as blank. The region needs 2 or more blocks, each at least one header and
 /// one largest record. Added in ABI 0.10.
+///
+/// `reset_pending` and `set_reset_pending` (ABI 0.11) keep a one-bit
+/// "journal reset pending" flag outside the journal region, in storage that
+/// survives a power cut (an NVS key; not the journal partition). Both or
+/// neither: one alone is `MK_ERR_ARG`. With them, `mk_journal_nor_reset` sets
+/// the flag before it erases anything and clears it only after the new
+/// header is synced, and `mk_init` reruns the reset first while the flag is
+/// set, so a cut during a reset can never bring the old journal back, even
+/// when no header can be read. Without them a reset has one residual: with
+/// every header read failing, a cut after the first erase and reads
+/// recovering afterwards can bring the old journal ID back with a lower next
+/// sequence.
 #[repr(C)]
 pub struct mk_journal_nor_ops {
     pub ctx: *mut c_void,
@@ -352,6 +366,14 @@ pub struct mk_journal_nor_ops {
     /// Durable on return.
     pub sync: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     pub blank: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32>,
+    /// Whether a journal reset was started and not finished: 1 yes, 0 no,
+    /// negative on failure. Added in ABI 0.11.
+    pub reset_pending: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    /// Sets (`on` 1) or clears (0) the flag, durable and atomic on return: 0
+    /// on success, negative on failure. If setting fails the reset does not
+    /// start and the journal is untouched; if clearing fails the reset still
+    /// stands and the next `mk_init` repeats it. Added in ABI 0.11.
+    pub set_reset_pending: Option<unsafe extern "C" fn(*mut c_void, u8) -> i32>,
 }
 
 /// The keyed copies of the depot's ceilings, for a log on a microSD card
@@ -640,6 +662,9 @@ unsafe fn check_journal(platform: *const mk_platform, size: usize) -> Result<(),
         let (Some(_), Some(_), Some(_), Some(_)) = (j.read, j.prog, j.erase, j.sync) else {
             return Err(MK_ERR_ARG);
         };
+        if j.reset_pending.is_some() != j.set_reset_pending.is_some() {
+            return Err(MK_ERR_ARG);
+        }
         if j.block_size == 0
             || !j.prog_size.is_power_of_two()
             || j.prog_size > 4096
@@ -741,8 +766,48 @@ fn nor_device(
 fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
     let (dev, region) = nor_device(j)?;
     let mut rng = PlatformRng;
-    JournalHandle::open_nor(alloc::boxed::Box::new(dev), region, &mut rng)
+    let mut marker = nor_marker(j);
+    let marker = marker.as_mut().map(|m| m as &mut dyn ResetMarker);
+    JournalHandle::open_nor(alloc::boxed::Box::new(dev), region, &mut rng, marker)
         .map_err(|()| MK_ERR_STORAGE)
+}
+
+/// The reset-pending flag of a validated `mk_journal_nor_ops`, if it has one.
+#[cfg(feature = "journal-nor")]
+fn nor_marker(j: &mk_journal_nor_ops) -> Option<CMarker> {
+    Some(CMarker {
+        ctx: j.ctx,
+        get: j.reset_pending?,
+        put: j.set_reset_pending?,
+    })
+}
+
+/// The platform's reset-pending flag through its C callbacks.
+#[cfg(feature = "journal-nor")]
+struct CMarker {
+    ctx: *mut c_void,
+    get: unsafe extern "C" fn(*mut c_void) -> i32,
+    put: unsafe extern "C" fn(*mut c_void, u8) -> i32,
+}
+
+#[cfg(feature = "journal-nor")]
+impl ResetMarker for CMarker {
+    fn pending(&mut self) -> Result<bool, ()> {
+        // SAFETY: the platform's callback and context, single-threaded.
+        match unsafe { (self.get)(self.ctx) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(()),
+        }
+    }
+    fn set(&mut self, on: bool) -> Result<(), ()> {
+        // SAFETY: as above.
+        if unsafe { (self.put)(self.ctx, u8::from(on)) } == 0 {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
 }
 
 /// Starts a new journal over the region of `platform.journal_nor`, whatever
@@ -757,9 +822,15 @@ fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
 /// then the other segments strictly older than the newest, then blocks whose
 /// header cannot be read, and last the segments sharing the newest first
 /// sequence. With no blank block and no two readable headers of different
-/// first sequence no order is safe; the reset goes ahead, and a cut after
-/// its first erase, with the headers readable again at the next boot, can
-/// bring the old ID back with a lower next sequence. It runs
+/// first sequence no order is safe on its own; with the platform's
+/// `reset_pending` and `set_reset_pending` the flag is set before the first
+/// erase and cleared after the new header is synced, and `mk_init` reruns the
+/// reset while it is set, so a cut anywhere is finished at the next boot and
+/// the old journal never returns. Without the flag, a cut after the first
+/// erase, with the headers readable again at the next boot, can bring the old
+/// ID back with a lower next sequence. A flag that cannot be set leaves the
+/// region untouched (`MK_ERR_STORAGE`); one that cannot be cleared leaves the
+/// reset done and returns `MK_OK`, and the next `mk_init` repeats it. It runs
 /// within the platform's `heap_budget`. The platform needs `random`,
 /// `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
 /// `mk_init`; it drops any node, so call `mk_init` afterwards. Returns
@@ -827,7 +898,11 @@ pub unsafe extern "C" fn mk_journal_nor_reset(
             Err(e) => return e,
         };
         let mut rng = PlatformRng;
-        match meshkeep_core::proto::journal_nor::NorJournal::reset(&mut dev, region, &mut rng) {
+        let r = match nor_marker(j) {
+            Some(mut m) => NorJournal::reset_marked(&mut dev, region, &mut rng, &mut m).map(|_| ()),
+            None => NorJournal::reset(&mut dev, region, &mut rng),
+        };
+        match r {
             Ok(()) => MK_OK,
             Err(()) => MK_ERR_STORAGE,
         }

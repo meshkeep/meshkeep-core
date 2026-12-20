@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use rand_core::RngCore;
 
 use super::journal::{MAX_EVENT, MAX_RECORD};
-use super::journal_nor::{NorJournal, NorRegion};
+use super::journal_nor::{NorJournal, NorRegion, ResetMarker};
 use crate::depot::blockstore::sim::{CutMode, Medium, SimDev};
 use crate::depot::blockstore::{Geometry, Storage};
 
@@ -1173,4 +1173,329 @@ fn reset_never_erases_a_segment_sharing_the_newest_first_first() {
             assert_eq!(j.next(), 0);
         }
     }
+}
+
+// ---- the reset-pending marker (spec #358) ----
+
+/// The marker outside the journal region, with the faults a platform can
+/// have. Each write is atomic: a cut leaves the flag as it was (before) or
+/// as written (after), and the process is dead from then on.
+#[derive(Clone, Default)]
+struct Flag {
+    on: bool,
+    writes: u32,
+    cut: Option<(u32, bool)>,
+    dead: bool,
+    fail_get: bool,
+    fail_set: bool,
+    fail_clear: bool,
+}
+
+impl ResetMarker for Flag {
+    fn pending(&mut self) -> Result<bool, ()> {
+        if self.fail_get { Err(()) } else { Ok(self.on) }
+    }
+    fn set(&mut self, on: bool) -> Result<(), ()> {
+        if self.dead || (on && self.fail_set) || (!on && self.fail_clear) {
+            return Err(());
+        }
+        self.writes += 1;
+        if let Some((k, after)) = self.cut
+            && self.writes == k
+        {
+            self.dead = true;
+            if after {
+                self.on = on;
+            }
+            return Err(());
+        }
+        self.on = on;
+        Ok(())
+    }
+}
+
+impl Flag {
+    /// Power returns: the flag holds what it holds.
+    fn reboot(&mut self) {
+        self.cut = None;
+        self.dead = false;
+        self.writes = 0;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    Dev(u64, CutMode),
+    Flag(u32, bool),
+}
+
+/// One boot (`open_marked`) or one marked reset, with `cut` armed.
+fn attempt(d: &mut SimDev, f: &mut Flag, cut: Option<Cut>, boot: bool) -> Result<(), ()> {
+    match cut {
+        Some(Cut::Dev(k, mode)) => d.arm(k, mode),
+        Some(Cut::Flag(k, after)) => f.cut = Some((k, after)),
+        None => {}
+    }
+    let mut rng = Xs(SEED_ID2);
+    if boot {
+        NorJournal::open_marked(d, REGION, &mut rng, f).map(|_| ())
+    } else {
+        NorJournal::reset_marked(d, REGION, &mut rng, f).map(|_| ())
+    }
+}
+
+/// Every cut an attempt can take: each device step in each mode, and each
+/// marker write before and after it lands.
+fn cuts_of(d: &SimDev, f: &Flag, boot: bool) -> Vec<Cut> {
+    let mut dry = d.clone();
+    let mut fd = f.clone();
+    fd.writes = 0;
+    dry.arm(u64::MAX, CutMode::Before);
+    let _ = attempt(&mut dry, &mut fd, None, boot);
+    let mut v = Vec::new();
+    for k in 1..=dry.steps() {
+        for mode in MODES {
+            v.push(Cut::Dev(k, mode));
+        }
+    }
+    for k in 1..=fd.writes {
+        v.push(Cut::Flag(k, false));
+        v.push(Cut::Flag(k, true));
+    }
+    v
+}
+
+/// A journal history on `base` and what a boot may find afterwards.
+struct History {
+    old_id: u32,
+    old_next: u32,
+    acked: BTreeMap<u32, Vec<u8>>,
+}
+
+fn history(prog: u32, seed: u64, evs: Vec<Vec<u8>>) -> (SimDev, History) {
+    let mut base = dev_seeded(prog, seed);
+    let mut m = Model::default();
+    let (_, done) = run(&mut base, &evs, &mut m);
+    assert!(done);
+    let old_id = m.id.unwrap();
+    let mut j = open(&mut base, SEED_ID2).unwrap();
+    for e in events_small(7) {
+        let sq = j.append(&mut base, &e).unwrap();
+        m.acked.insert(sq, e);
+    }
+    let old_next = j.next();
+    (
+        base,
+        History {
+            old_id,
+            old_next,
+            acked: m.acked,
+        },
+    )
+}
+
+/// The final boot with everything working: the flag ends clear and the
+/// journal is the old one whole (the reset never started) or a new one from
+/// 0; never the old ID with a lower next.
+fn boot_and_verify(mut d: SimDev, mut f: Flag, h: &History, what: &str) {
+    d.reboot();
+    f.reboot();
+    let mut rng = Xs(SEED_ID2);
+    let mut j = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f)
+        .unwrap_or_else(|_| panic!("{what}: boot failed"));
+    assert!(!f.on, "{what}: flag left set after a boot");
+    if j.id() == h.old_id {
+        assert!(j.next() >= h.old_next, "{what}: old ID, next {}", j.next());
+        let mut buf = vec![0u8; MAX_EVENT];
+        for (&sq, bytes) in &h.acked {
+            if sq < j.first() {
+                continue;
+            }
+            let n = j.read(&mut d, sq, &mut buf).unwrap().unwrap();
+            assert_eq!(&buf[..n], &bytes[..], "{what}");
+        }
+    } else {
+        assert_eq!(j.next(), 0, "{what}: a new journal starts at 0");
+    }
+    let sq = j.append(&mut d, b"after").unwrap();
+    assert_eq!(sq, j.next() - 1, "{what}");
+    assert_eq!(d.violations, 0, "{what}");
+    d.reboot();
+    let j2 = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_eq!((j2.id(), j2.next()), (j.id(), j.next()), "{what}: stable");
+}
+
+/// The case spec #358 describes: every header read fails during the reset,
+/// power fails at every step of it and of the marker set and clear, reads
+/// recover at the next boot; then the same again with the reads still
+/// failing and a second cut in the boot's rerun. Whatever happens, the
+/// final boot never brings back the old ID with a lower next.
+fn marker_sweep(prog: u32, seed: u64, n: usize) {
+    let (mut base, h) = history(prog, seed, events_small(n));
+    base.fail_reads_all = true;
+    let f0 = Flag::default();
+    for cut1 in cuts_of(&base, &f0, false) {
+        let (mut d1, mut f1) = (base.clone(), f0.clone());
+        let r = attempt(&mut d1, &mut f1, Some(cut1), false);
+        let what = std::format!("prog {prog} n {n} first {cut1:?}");
+        // A cut at the clear (the last marker write, after the device is
+        // done) leaves the reset complete.
+        if matches!(cut1, Cut::Flag(2, _)) {
+            assert!(r.is_ok(), "{what}");
+        } else {
+            assert!(r.is_err(), "{what}");
+        }
+        d1.reboot();
+        f1.reboot();
+        boot_and_verify(d1.clone(), f1.clone(), &h, &what);
+        // The boot after the cut, reads still failing, cut again.
+        d1.fail_reads_all = true;
+        for cut2 in cuts_of(&d1, &f1, true).into_iter().map(Some).chain([None]) {
+            let (mut d2, mut f2) = (d1.clone(), f1.clone());
+            let _ = attempt(&mut d2, &mut f2, cut2, true);
+            boot_and_verify(d2, f2, &h, &std::format!("{what} then {cut2:?}"));
+        }
+    }
+}
+
+#[test]
+fn marked_reset_with_every_read_failing_survives_a_cut_at_every_step() {
+    let mut r = Xs(SEED_RESTART);
+    for n in [60usize, 90, 120, 150] {
+        for _ in 0..3 {
+            let seed = r.next_u64();
+            marker_sweep(4, seed, n);
+        }
+    }
+    marker_sweep(1, SEED_DEV, 90);
+}
+
+/// The test above can fail: without the marker the same cut brings the old
+/// ID back with a lower next in some of the states (spec #358).
+#[test]
+fn unmarked_reset_with_every_read_failing_has_the_residual() {
+    let mut r = Xs(SEED_RESTART);
+    let mut bad = 0;
+    let mut states = 0;
+    for n in [60usize, 90, 120, 150] {
+        for _ in 0..6 {
+            let (mut base, h) = history(4, r.next_u64(), events_small(n));
+            base.fail_reads_all = true;
+            for mode in MODES {
+                for k in 1..=3u64 {
+                    let mut d = base.clone();
+                    d.arm(k, mode);
+                    let _ = NorJournal::reset(&mut d, REGION, &mut Xs(SEED_ID2));
+                    d.reboot();
+                    let j = open(&mut d, SEED_ID2).unwrap();
+                    states += 1;
+                    if j.id() == h.old_id && j.next() < h.old_next {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad > 0, "no bad state in {states}");
+}
+
+/// A boot with the flag set reruns the reset before it reads anything: the
+/// journal on the device is replaced even though it is perfectly readable.
+#[test]
+fn a_boot_with_the_flag_set_reruns_the_reset_first() {
+    let (mut d, h) = history(4, SEED_DEV, events_small(90));
+    let mut f = Flag {
+        on: true,
+        ..Flag::default()
+    };
+    let mut rng = Xs(SEED_ID2);
+    let j = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert!(!f.on);
+    assert_ne!(j.id(), h.old_id);
+    assert_eq!((j.first(), j.next()), (0, 0));
+    // The flag clear: the same journal comes back.
+    let (mut d, h) = history(4, SEED_DEV, events_small(90));
+    let mut f = Flag::default();
+    let j = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_eq!((j.id(), j.next()), (h.old_id, h.old_next));
+    // A boot reads the flag before any header: with reads failing and the
+    // flag set, the reset still goes through and no read error is raised
+    // until the open that follows it.
+    let (mut d, h) = history(4, SEED_DEV, events_small(90));
+    let mut f = Flag {
+        on: true,
+        ..Flag::default()
+    };
+    d.fail_reads_all = true;
+    let r = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f);
+    assert!(r.is_err(), "the open after the reset cannot read");
+    assert!(!f.on, "the reset finished and cleared the flag");
+    d.reboot();
+    let j = open(&mut d, SEED_ID2).unwrap();
+    assert_ne!(j.id(), h.old_id);
+    assert_eq!(j.next(), 0);
+}
+
+/// Marker writes that fail. A flag that cannot be set: nothing is erased and
+/// the call fails. One that cannot be cleared: the reset stands, `Ok(false)`
+/// says so, and the next open repeats it (another new journal). One that
+/// cannot be read: the open fails and the device is not touched.
+#[test]
+fn marker_write_failures() {
+    let (base, h) = history(4, SEED_DEV, events_small(90));
+    let mut rng = Xs(SEED_ID2);
+
+    let (mut d, mut f) = (
+        base.clone(),
+        Flag {
+            fail_set: true,
+            ..Flag::default()
+        },
+    );
+    assert!(NorJournal::reset_marked(&mut d, REGION, &mut rng, &mut f).is_err());
+    assert_eq!(d.erases, base.erases, "no erase without the flag");
+    f.fail_set = false;
+    let j = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_eq!(
+        (j.id(), j.next()),
+        (h.old_id, h.old_next),
+        "journal untouched"
+    );
+
+    let (mut d, mut f) = (
+        base.clone(),
+        Flag {
+            fail_clear: true,
+            ..Flag::default()
+        },
+    );
+    assert_eq!(
+        NorJournal::reset_marked(&mut d, REGION, &mut rng, &mut f),
+        Ok(false)
+    );
+    assert!(f.on);
+    let j1 = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_ne!(j1.id(), h.old_id);
+    assert!(f.on, "still cannot clear");
+    f.fail_clear = false;
+    let j2 = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_ne!(
+        j2.id(),
+        j1.id(),
+        "the reset is repeated while the flag is set"
+    );
+    assert!(!f.on);
+    let j3 = NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).unwrap();
+    assert_eq!(j3.id(), j2.id());
+
+    let (mut d, mut f) = (
+        base.clone(),
+        Flag {
+            fail_get: true,
+            ..Flag::default()
+        },
+    );
+    assert!(NorJournal::open_marked(&mut d, REGION, &mut rng, &mut f).is_err());
+    assert_eq!(d.erases, base.erases);
+    assert_eq!(d.steps(), base.steps());
 }
