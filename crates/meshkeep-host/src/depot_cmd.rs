@@ -747,7 +747,7 @@ pub async fn pulse_serial_reset<P: tokio_serial::SerialPort>(
     port: &mut P,
     hold_ms: u64,
 ) -> io::Result<()> {
-    let e = |e: tokio_serial::Error| io::Error::other(e.to_string());
+    let e = |e: tokio_serial::Error| io::Error::from(e);
     port.write_data_terminal_ready(false).map_err(e)?;
     port.write_request_to_send(true).map_err(e)?;
     tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;

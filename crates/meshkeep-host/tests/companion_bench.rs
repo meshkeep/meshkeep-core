@@ -1269,6 +1269,24 @@ async fn c3_rts_reset_inside_a_command_passes_when_nothing_is_lost() {
 }
 
 #[tokio::test]
+async fn c3_rts_pulse_that_does_not_reset_is_inconclusive() {
+    let air = c3_air();
+    air.enable_rts_line("wio1");
+    air.make_rts_inert("wio1");
+    let (r, notes) = go_c3_scn(
+        &air,
+        C3::new(RUN, invite()).with_rts_seed(20_261_219),
+        "c3rtsinert",
+    )
+    .await;
+    let Outcome::Ran(Verdict::Inconclusive(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("radio did not reset"), "{why}\n{notes}");
+    assert_eq!(air.rts_resets("wio1"), 0);
+}
+
+#[tokio::test]
 async fn c3_rts_seed_falls_back_to_cmd_reboot_without_a_serial_line() {
     let air = c3_air();
     let seed = 20_261_219u64;

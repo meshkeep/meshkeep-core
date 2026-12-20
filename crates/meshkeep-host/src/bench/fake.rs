@@ -1270,6 +1270,8 @@ struct Radio {
     rts_line: bool,
     /// Times the serial RTS line reset this radio.
     rts_resets: u32,
+    /// The RTS line exists but resets nothing (a native-USB board).
+    rts_inert: bool,
     /// Spacing between pushed Meshkeep frames reaching the app; 0 delivers at once.
     push_gap_ms: u64,
     /// Pushed frames not yet delivered, with their delivery time. A reset drops them.
@@ -2340,6 +2342,13 @@ impl FakeAir {
         st.radios[i].rts_line = true;
     }
 
+    /// Makes this radio's RTS line a no-op: the pulse succeeds but nothing resets.
+    pub fn make_rts_inert(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].rts_inert = true;
+    }
+
     /// Spaces the Meshkeep frames this radio pushes to the app by `gap_ms` each, so a
     /// command takes time and a reset can land inside it.
     pub fn push_gap_ms(&self, name: &str, gap_ms: u64) {
@@ -2588,6 +2597,9 @@ impl Transport for FakeLink {
             clock.sleep_ms(hold_ms).await;
         }
         let mut st = self.state.lock().unwrap();
+        if st.radios[self.i].rts_inert {
+            return Ok(true);
+        }
         st.hard_reset(self.i);
         st.radios[self.i].rts_resets += 1;
         Ok(true)

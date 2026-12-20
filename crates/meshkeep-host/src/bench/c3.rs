@@ -43,6 +43,8 @@ const REBOOT_FRAME: [u8; 7] = [19, b'r', b'e', b'b', b'o', b'o', b't'];
 const RESET_WAIT_MS: u64 = 5_000;
 const RECONNECT_WAIT_MS: u64 = 5_000;
 const RECONNECT_TRIES: usize = 6;
+/// HELLO `clock` after SET_CLOCK, until the next boot.
+const CLOCK_SET: u8 = 2;
 const READ_WAIT_MS: u64 = 10_000;
 
 /// Draws the RTS reset offset in milliseconds from `seed`: 150 to 2500 ms,
@@ -412,6 +414,11 @@ impl C3 {
                     )));
                 }
             };
+            if h.clock == CLOCK_SET {
+                return Ok(Verdict::Inconclusive(
+                    "radio did not reset: HELLO after the reset still reports the clock set".into(),
+                ));
+            }
             if let Err(e) = s.set_clock(self.run).await {
                 return Ok(Verdict::Inconclusive(format!("mkcompanion SET_CLOCK: {e}")));
             }
