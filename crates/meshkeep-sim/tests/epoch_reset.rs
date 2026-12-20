@@ -364,7 +364,10 @@ fn a_stamp_over_24_hours_old_to_a_quickly_rebooted_depot_is_dropped_once_then_ze
 
     let mut held = None;
     let mut zero_at = None;
-    let mut status_after_zero = false;
+    let mut held_tags = Vec::new();
+    let mut zero_tags = Vec::new();
+    let mut held_stamp_answered = false;
+    let mut zero_stamp_answered = false;
     for e in w.sim.trace() {
         let meshkeep_sim::TraceEvent::Tx { at, node, raw, .. } = e else {
             continue;
@@ -388,15 +391,21 @@ fn a_stamp_over_24_hours_old_to_a_quickly_rebooted_depot_is_dropped_once_then_ze
             let (_, req) = Request::open(&keys().link, &pkt.payload).unwrap();
             if req.depot_time != 0 {
                 held = Some(req.depot_time);
-            } else if held.is_some() {
-                zero_at = Some(*at);
+                held_tags.push(hdr.n);
+            } else {
+                zero_tags.push(hdr.n);
+                if held.is_some() {
+                    zero_at = Some(*at);
+                }
             }
         }
-        if *node == w.depot
-            && hdr.kind == meshkeep_core::link::LinkKind::Status
-            && zero_at.is_some_and(|t| *at >= t)
-        {
-            status_after_zero = true;
+        if *node == w.depot && hdr.kind == meshkeep_core::link::LinkKind::Status {
+            if held_tags.contains(&hdr.n) {
+                held_stamp_answered = true;
+            }
+            if zero_tags.contains(&hdr.n) {
+                zero_stamp_answered = true;
+            }
         }
     }
     let held = held.expect("Alice stamped the held time");
@@ -405,7 +414,8 @@ fn a_stamp_over_24_hours_old_to_a_quickly_rebooted_depot_is_dropped_once_then_ze
         zero_at.is_some(),
         "Alice never stamped 0 after the dropped held stamp"
     );
-    assert!(status_after_zero, "the depot did not answer a stamp of 0");
+    assert!(!held_stamp_answered, "the depot answered the held stamp");
+    assert!(zero_stamp_answered, "the depot did not answer a stamp of 0");
 
     w.sim.link(w.depot, w.alice, LinkCfg::perfect());
     w.sim.run_for(3 * HOUR).unwrap();
