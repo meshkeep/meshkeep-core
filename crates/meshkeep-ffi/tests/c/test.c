@@ -798,6 +798,14 @@ static void test_journal_nor(void) {
     nor_hello(c, &id2, &first2, &next2);
     CHECK(id2 == id && first2 == 0 && next2 >= next);
 
+    /* A reset gives a new journal: another ID, from sequence 0. */
+    CHECK(mk_journal_nor_reset(MK_ABI_MAJOR, MK_ABI_MINOR, &p) == MK_OK);
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    uint32_t id3 = id, first3 = 1, next3 = 1;
+    nor_hello(c, &id3, &first3, &next3);
+    CHECK(id3 != id && first3 == 0);
+
     /* One journal only. */
     mem_journal files;
     memset(&files, 0, sizeof files);

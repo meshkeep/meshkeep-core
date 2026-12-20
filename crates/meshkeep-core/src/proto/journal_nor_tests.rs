@@ -599,7 +599,8 @@ fn region_and_geometry_are_checked() {
 #[test]
 fn restart_survives_a_cut_at_every_step() {
     for (prog, seed) in [(1u32, SEED_DEV), (4, SEED_ID), (4, SEED_RESTART)] {
-        restart_sweep(prog, seed, events(30));
+        restart_sweep(prog, seed, events(30), false, 0);
+        restart_sweep(prog, seed, events(30), true, 0);
     }
 }
 
@@ -611,23 +612,49 @@ fn restart_survives_a_cut_at_every_step_with_small_events() {
     let mut r = Xs(SEED_RESTART);
     for _ in 0..48 {
         let seed = r.next_u64();
-        restart_sweep(4, seed, events_small(110));
+        restart_sweep(4, seed, events_small(110), false, 0);
+        restart_sweep(4, seed, events_small(110), true, 0);
     }
 }
 
-fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
+/// `reset` runs `NorJournal::reset` on the raw flash instead of `restart`
+/// on an open journal.
+///
+/// `reads` makes reads fail during the new journal: 0 none, 2 the first
+/// (block 1's header). Two headers stay readable: with fewer and no blank
+/// block no order is safe (see `NorJournal::reset`). Events are appended after the open,
+/// so the newest segment's last record exists in no older segment.
+fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>, reset: bool, reads: u8) {
     let mut base = dev_seeded(prog, seed);
     let mut m = Model::default();
     let (_, done) = run(&mut base, &evs, &mut m);
     assert!(done);
     let old_id = m.id.unwrap();
+    let mut jb = open(&mut base, SEED_ID2).unwrap();
+    for e in events_small(7) {
+        let sq = jb.append(&mut base, &e).unwrap();
+        m.acked.insert(sq, e);
+    }
     let old_next = *m.acked.keys().next_back().unwrap() + 1;
-    let jb = open(&mut base, SEED_ID2).unwrap();
     let new_id = old_id ^ 0x1234_5678;
+    let flaky = |d: &mut SimDev| {
+        if reads == 2 {
+            d.fail_reads = 1;
+        }
+    };
     let mut dry = base.clone();
     dry.arm(u64::MAX, CutMode::Before);
     let mut jd = jb.clone();
-    jd.restart(&mut dry, new_id).unwrap();
+    let new_journal = |d: &mut SimDev, j: &mut NorJournal| {
+        if reset {
+            NorJournal::reset(d, REGION, &mut Xs(SEED_ID2))
+        } else {
+            j.restart(d, new_id)
+        }
+    };
+    flaky(&mut dry);
+    new_journal(&mut dry, &mut jd).unwrap();
+    dry.fail_reads_all = false;
     let steps = dry.steps();
     assert!(steps >= 5, "erases, header, sync: {steps}");
 
@@ -665,8 +692,12 @@ fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
             let mut d = base.clone();
             let mut j = jb.clone();
             d.arm(k, mode);
-            assert!(j.restart(&mut d, new_id).is_err(), "cut {k} {mode:?}");
-            let what = std::format!("restart prog {prog} cut {k} {mode:?}");
+            flaky(&mut d);
+            assert!(new_journal(&mut d, &mut j).is_err(), "cut {k} {mode:?}");
+            d.fail_reads_all = false;
+            d.fail_reads = 0;
+            let what =
+                std::format!("restart prog {prog} reset {reset} reads {reads} cut {k} {mode:?}");
             verify(d.clone(), &what);
             if mode != CutMode::Before {
                 continue;
@@ -675,7 +706,8 @@ fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
             // is erased, so a header and the leading records survive.
             let mut after = base.clone();
             after.arm(k, CutMode::After);
-            let _ = jb.clone().restart(&mut after, new_id);
+            flaky(&mut after);
+            let _ = new_journal(&mut after, &mut jb.clone());
             for b in 1..=3u32 {
                 if d.peek(b, 0, BLOCK as usize) == after.peek(b, 0, BLOCK as usize) {
                     continue;
@@ -987,4 +1019,158 @@ fn new_segment_takes_the_lowest_numbered_block() {
     let _ = open(&mut d, SEED_ID2).unwrap();
     assert_eq!(d.peek(2, 0, 3), b"MKJ", "the copy is in block 2");
     assert_ne!(d.peek(3, 0, 3), b"MKJ", "block 3 is untouched");
+}
+
+/// A journal whose headers cannot be read is still reset: reads fail, the
+/// erases and the new header go through, and the next open is a new journal.
+#[test]
+fn reset_works_when_every_read_fails() {
+    let mut base = dev_seeded(4, SEED_DEV);
+    let mut m = Model::default();
+    let (_, done) = run(&mut base, &events(30), &mut m);
+    assert!(done);
+    let old_id = m.id.unwrap();
+    base.fail_reads_all = true;
+    NorJournal::reset(&mut base, REGION, &mut Xs(SEED_ID2)).unwrap();
+    base.fail_reads_all = false;
+    base.reboot();
+    let mut j = open(&mut base, SEED_ID2).unwrap();
+    assert_ne!(j.id(), old_id);
+    assert_eq!((j.first(), j.next()), (0, 0));
+    assert_eq!(j.append(&mut base, b"after").unwrap(), 0);
+    assert_eq!(base.violations, 0);
+}
+
+/// The newest segment sits in each block in turn, so the order of the
+/// erases is tested: a reset that erased block 1 first would bring the old
+/// ID back with a lower next when the newest segment is in block 1.
+#[test]
+fn reset_survives_a_cut_at_every_step_whichever_block_is_newest() {
+    let mut r = Xs(SEED_RESTART);
+    for n in [60usize, 90, 120, 150] {
+        for _ in 0..24 {
+            let seed = r.next_u64();
+            for reads in [0u8, 2] {
+                restart_sweep(4, seed, events_small(n), true, reads);
+            }
+        }
+    }
+}
+
+/// The first block a reset erases is one with no readable header, else the
+/// oldest segment's, and it is given the new header before any other block
+/// is touched.
+#[test]
+fn reset_erases_the_oldest_segment_first() {
+    for n in [60usize, 90, 120, 150] {
+        let mut base = dev_seeded(4, SEED_DEV);
+        let mut m = Model::default();
+        let (_, done) = run(&mut base, &events_small(n), &mut m);
+        assert!(done);
+        base.reboot();
+        let mut oldest = None;
+        let mut headerless = None;
+        for b in 1..=3u32 {
+            let h = base.peek(b, 0, 16).to_vec();
+            if h[..3] != *b"MKJ" {
+                headerless.get_or_insert((b, 0));
+            } else {
+                let first = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+                if oldest.is_none_or(|(_, f)| (first.wrapping_sub(f) as i32) < 0) {
+                    oldest = Some((b, first));
+                }
+            }
+        }
+        let (oldest, _) = headerless.or(oldest).unwrap();
+        let before = base.erases.clone();
+        // Step 1 is the first erase, step 2 the header, step 3 its sync.
+        base.arm(3, CutMode::After);
+        assert!(NorJournal::reset(&mut base, REGION, &mut Xs(SEED_ID2)).is_err());
+        for b in 1..=3u32 {
+            let want = before[b as usize] + u32::from(b == oldest);
+            assert_eq!(base.erases[b as usize], want, "n {n} block {b}");
+        }
+    }
+}
+
+/// Review reproduction: events are appended after the open, one header read
+/// fails, power fails after the first erase of the reset,
+/// and the next boot reads fine. Erasing the unreadable block first brought
+/// the old ID back with a lower next sequence.
+#[test]
+fn reset_with_unreadable_headers_never_brings_back_a_lower_next() {
+    for n in [60usize, 90, 120] {
+        for reads in [2u8] {
+            for seed in [SEED_DEV, SEED_ID, SEED_RESTART] {
+                let mut base = dev_seeded(4, seed);
+                let mut m = Model::default();
+                let (_, done) = run(&mut base, &events_small(n), &mut m);
+                assert!(done);
+                let old_id = m.id.unwrap();
+                let mut j = open(&mut base, SEED_ID2).unwrap();
+                for e in events_small(5) {
+                    let sq = j.append(&mut base, &e).unwrap();
+                    m.acked.insert(sq, e);
+                }
+                let old_next = j.next();
+                base.fail_reads = u32::from(reads) - 1;
+                base.arm(1, CutMode::After);
+                let _ = NorJournal::reset(&mut base, REGION, &mut Xs(SEED_ID2));
+                base.fail_reads_all = false;
+                base.fail_reads = 0;
+                base.reboot();
+                let j2 = open(&mut base, SEED_ID2).unwrap();
+                if j2.id() == old_id {
+                    assert!(
+                        j2.next() >= old_next,
+                        "n {n} reads {reads}: next {}",
+                        j2.next()
+                    );
+                } else {
+                    assert_eq!(j2.next(), 0);
+                }
+            }
+        }
+    }
+}
+
+/// Two newest segments share a first sequence (a retried first append, which
+/// recovery accepts: the one with more records stays). With the older
+/// segment's header unreadable, a reset that treated both as the oldest
+/// erased the one with more records first, and a cut then gave the old ID
+/// back with next 6 instead of 8.
+#[test]
+fn reset_never_erases_a_segment_sharing_the_newest_first_first() {
+    use super::journal::{encode_record, header_bytes};
+    let id = 0x0BAD_CAFE;
+    let image = |first: u32, seqs: core::ops::Range<u32>| {
+        let mut img = header_bytes(id, first).to_vec();
+        for sq in seqs {
+            img.extend_from_slice(&encode_record(id, sq, b"event"));
+            while !img.len().is_multiple_of(4) {
+                img.push(0xff);
+            }
+        }
+        img
+    };
+    for cut in [CutMode::Before, CutMode::Torn, CutMode::After] {
+        let mut d = dev(4);
+        d.poke(1, 0, &image(0, 0..5));
+        d.poke(2, 0, &image(5, 5..8));
+        d.poke(3, 0, &image(5, 5..6));
+        let before = open(&mut d.clone(), SEED_ID).unwrap();
+        assert_eq!((before.id(), before.next()), (id, 8));
+        // Block 1's header does not read during the reset.
+        d.fail_reads = 1;
+        d.arm(1, cut);
+        let _ = NorJournal::reset(&mut d, REGION, &mut Xs(SEED_ID2));
+        d.fail_reads = 0;
+        d.reboot();
+        let j = open(&mut d, SEED_ID2).unwrap();
+        if j.id() == id {
+            assert!(j.next() >= 8, "{cut:?}: old ID, next {}", j.next());
+        } else {
+            assert_eq!(j.next(), 0);
+        }
+    }
 }

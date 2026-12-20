@@ -738,6 +738,32 @@ extern "C" {
 uint32_t mk_abi_version(void);
 
 /*
+ Starts a new journal over the region of `platform.journal_nor`, whatever
+ it holds, for a journal that `mk_init` could not open (`MK_ERR_STORAGE`)
+ and for a journal that must go with the records (the panic guard). The
+ oldest segment's block is erased and given a new journal ID, which is
+ synced, before any other block is erased, so a power cut at any point
+ leaves the old journal whole or a state the next `mk_init` turns into a
+ new journal: the old ID never returns with a lower next sequence. It
+ reads only headers and survives read errors: blocks with no valid header
+ go first, then the oldest readable segment's block takes the new header,
+ then the other segments strictly older than the newest, then blocks whose
+ header cannot be read, and last the segments sharing the newest first
+ sequence. With no blank block and no two readable headers of different
+ first sequence no order is safe; the reset goes ahead, and a cut after
+ its first erase, with the headers readable again at the next boot, can
+ bring the old ID back with a lower next sequence. It runs
+ within the platform's `heap_budget`. The platform needs `random`,
+ `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
+ `mk_init`; it drops any node, so call `mk_init` afterwards. Returns
+ `MK_OK`, `MK_ERR_ARG` (bad platform, `journal_nor` missing or the library
+ built without the NOR journal) or `MK_ERR_STORAGE` (a device error, with
+ the region as a cut would leave it, or a block too small for a record).
+ Added in ABI 0.10.
+ */
+int32_t mk_journal_nor_reset(uint32_t abi_major, uint32_t abi_minor, const mk_platform *platform);
+
+/*
  Creates the one node. Pass `MK_ABI_MAJOR` and `MK_ABI_MINOR` from the
  header; a different major, or minor while the major is 0, is `MK_ERR_ABI`.
  Calling it again replaces the node. `random`, `alloc`, `free` and `panic`
