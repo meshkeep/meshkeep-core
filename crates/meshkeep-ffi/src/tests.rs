@@ -4233,6 +4233,176 @@ fn try_again_never_flooded_before_window_start_floods_when_it_opens() {
     }
 }
 
+/// Floods a message once without confirming it, saves the records, and
+/// restarts with the clock past the window end: Held, due its second flood.
+unsafe fn restarted_reflood_past_window(
+    platform: &mk_platform,
+    recs: &mut Records,
+    ha: u8,
+) -> (*mut mk_core, meshkeep_core::MessageId) {
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, platform, &mut c), MK_OK);
+        let invite = invite_window_for([7; 16], 1_800_000_000, 1_800_000_100);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        let inside = mk_now {
+            mono_ms: 1_000,
+            unix_s: 1_800_000_050,
+        };
+        recs.drain(c, inside.mono_ms);
+        let send = send_cmd(Some(ha), FORMAT_2, "reflood");
+        assert_eq!(mk_command(c, inside, send.as_ptr(), send.len()), MK_OK);
+        let mut ev = Vec::new();
+        recs.drain_into(c, inside.mono_ms, &mut ev);
+        let id = ev
+            .iter()
+            .find_map(|e| match decode_event(e) {
+                ApiEvent::Queued {
+                    channel: Some(ch),
+                    id,
+                    ..
+                } if ch == ha => Some(id),
+                _ => None,
+            })
+            .expect("queued");
+        let (raw, class, _) = next_member_tx(c, inside.mono_ms).expect("the first flood");
+        assert_eq!(class, MK_TX_MEMBER);
+        let p = RawPacket::decode(&raw).unwrap();
+        assert_eq!(p.payload_type, PT_GRP_DATA);
+        assert_eq!(p.route, Route::Flood);
+        assert_eq!(p.payload.first(), Some(&ha));
+        assert!(next_member_tx(c, inside.mono_ms).is_none());
+        // The flood was never confirmed; the record marks it flooded.
+        let stored = recs.0.clone();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, platform, &mut c), MK_OK);
+        for (k, v) in stored.iter().filter(|(k, _)| k[0] != MK_CLASS_INVITE) {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        for (k, v) in stored.iter().filter(|(k, _)| k[0] == MK_CLASS_INVITE) {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        recs.0 = stored;
+        let past = mk_now {
+            mono_ms: 0,
+            unix_s: 1_800_000_200,
+        };
+        assert_eq!(mk_start(c, past), MK_OK);
+        let mut ev = Vec::new();
+        recs.drain_into(c, past.mono_ms, &mut ev);
+        assert!(has_state(&ev, ha, id, OutboxState::Held), "{ev:?}");
+        assert!(next_member_tx(c, past.mono_ms).is_none());
+        (c, id)
+    }
+}
+
+#[test]
+fn restored_reflood_held_then_clock_corrected_before_window_start_floods_when_it_opens() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0016);
+    let platform = role_platform(&mut seed, 1);
+    let ha = hash_of(7);
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        let (c, id) = restarted_reflood_past_window(&platform, &mut recs, ha);
+        let ser = MK_TRANSPORT_SERIAL;
+        let hello = [0xD0, 0x01, 0x10, b'M', b'K', 1, FORMAT_2, 173];
+        let hello_now = mk_now {
+            mono_ms: 2_000,
+            unix_s: 0,
+        };
+        assert_eq!(ask_now(c, &mut recs, hello_now, 1, ser, &hello)[3], 0);
+        // SET_CLOCK corrected to 100 s before the window start: Queued, no
+        // transmit, and the firmware deadline is the window opening.
+        let set = mk_now {
+            mono_ms: 3_000,
+            unix_s: 0,
+        };
+        let mut clk = alloc::vec![0xD0, 0x03, 0x61];
+        clk.extend_from_slice(&1_799_999_900u32.to_le_bytes());
+        assert_eq!(mk_proto_rx(c, set, ser, 1, clk.as_ptr(), clk.len()), 1);
+        let mut ev = Vec::new();
+        recs.drain_into(c, set.mono_ms, &mut ev);
+        assert!(has_state(&ev, ha, id, OutboxState::Queued), "{ev:?}");
+        let (mut via, mut who, mut len, mut flags) = (9u8, 0u8, 0usize, 0u8);
+        let mut buf = [0u8; MK_PROTO_FRAME_MAX];
+        let r = mk_proto_poll(
+            c,
+            set,
+            &mut via,
+            &mut who,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut len,
+            &mut flags,
+        );
+        assert_eq!((r, via, who, flags), (1, ser, 1, 0));
+        assert_eq!(&buf[..len], &[0x50, 0x03, 0x61, 0]);
+        assert!(next_member_tx(c, set.mono_ms).is_none());
+        assert_eq!(mk_next_deadline(c), 3_000 + 100_000);
+        // Just before the deadline nothing is sent; at the deadline the
+        // second flood goes out.
+        let before = mk_now {
+            mono_ms: 102_999,
+            unix_s: 0,
+        };
+        assert_eq!(mk_tick(c, before), MK_OK);
+        assert!(next_member_tx(c, before.mono_ms).is_none());
+        let open = mk_now {
+            mono_ms: 103_000,
+            unix_s: 0,
+        };
+        assert_eq!(mk_tick(c, open), MK_OK);
+        assert_member_flood(c, &mut recs, open.mono_ms, ha);
+    }
+}
+
+#[test]
+fn try_again_restored_reflood_before_window_start_stays_queued_then_floods() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0315_0000_0017);
+    let platform = role_platform(&mut seed, 1);
+    let ha = hash_of(7);
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        let (c, id) = restarted_reflood_past_window(&platform, &mut recs, ha);
+        let retry = mk_now {
+            mono_ms: 3_000,
+            unix_s: 1_799_999_900,
+        };
+        let cmd = ApiCommand::TryAgain {
+            channel: Some(ha),
+            id,
+        }
+        .encode(FORMAT_2)
+        .unwrap();
+        assert_eq!(mk_command(c, retry, cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut ev = Vec::new();
+        recs.drain_into(c, retry.mono_ms, &mut ev);
+        assert!(has_state(&ev, ha, id, OutboxState::Queued), "{ev:?}");
+        assert!(next_member_tx(c, retry.mono_ms).is_none());
+        assert_eq!(mk_next_deadline(c), 3_000 + 100_000);
+        let before = mk_now {
+            mono_ms: 102_999,
+            unix_s: 1_799_999_999,
+        };
+        assert_eq!(mk_tick(c, before), MK_OK);
+        assert!(next_member_tx(c, before.mono_ms).is_none());
+        let open = mk_now {
+            mono_ms: 103_000,
+            unix_s: 1_800_000_000,
+        };
+        assert_eq!(mk_tick(c, open), MK_OK);
+        assert_member_flood(c, &mut recs, open.mono_ms, ha);
+    }
+}
+
 #[test]
 fn window_timer_past_window_end_holds_a_queued_message() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());

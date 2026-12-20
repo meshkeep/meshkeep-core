@@ -269,6 +269,23 @@ impl H {
     }
 }
 
+impl H {
+    /// Counts a restored message's first flood again when the test ends
+    /// without a second flood, because its confirmation arrived or it is
+    /// still owed.
+    fn first_flood_only(&mut self, raw: &RawPacket) {
+        let hash = content_hash(&raw.payload).0;
+        if let Some(n) = self.floods.get_mut(&hash) {
+            *n += 1;
+        }
+        let rec = channel::open(&keys(), &raw.payload).unwrap();
+        let hdr = RecordHeader::parse(&rec).unwrap();
+        if let Some(e) = self.slots.get_mut(&(hdr.sender_epoch, hdr.sequence)) {
+            e.0 += 1;
+        }
+    }
+}
+
 impl Drop for H {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -1526,6 +1543,144 @@ fn window_end_holds_restored_reflood_then_correction_floods() {
     assert!(states(&out).contains(&OutboxState::Queued));
     assert_eq!(floods(&out).len(), 1);
     assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+}
+
+/// A message due its second flood after a restart, held past the window
+/// end, returns to Queued when the clock is corrected before the window
+/// start, with the window-open timer armed.
+fn held_reflood_before_window_start() -> (H, MessageId, RawPacket) {
+    let mut h = H::new(&[D1]);
+    let (id, out) = h.send("hello");
+    let mut first = floods(&out);
+    assert_eq!(first.len(), 1);
+    let first = first.remove(0);
+    let recs = persists(&out);
+    let terms = InviteTerms {
+        depots: &[D1],
+        valid_from: WALL0 + 1,
+        valid_until: WALL0 + 5,
+        region: None,
+    };
+    // H::restart_with advances now by 5 s: wall WALL0 + 6, past valid_until.
+    // The restored flood was never confirmed, so it is due its second flood.
+    let out = h.restart_with(&recs, terms, &[]);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    (h, id, first)
+}
+
+#[test]
+fn restored_reflood_held_then_corrected_before_window_start_arms_the_timer() {
+    let (mut h, id, _) = held_reflood_before_window_start();
+    let at = h.now + S;
+    let out = tick_at(&mut h, at, WALL0);
+    assert!(floods(&out).is_empty());
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+    assert_eq!(h.ob.next_deadline(), Some(at + S));
+    // Just before the timer: nothing. At the timer: the second flood.
+    let out = tick_at(&mut h, at + S - 1, WALL0);
+    assert!(floods(&out).is_empty());
+    let out = tick_at(&mut h, at + S, WALL0 + 1);
+    assert_eq!(floods(&out).len(), 1);
+}
+
+#[test]
+fn try_again_restored_reflood_before_window_start_keeps_queued_and_arms_the_timer() {
+    let (mut h, id, _) = held_reflood_before_window_start();
+    let at = h.now + S;
+    let out = h.ob.handle(
+        at,
+        WALL0,
+        OutboxInput::UserRetry { message: id },
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(floods(&out).is_empty());
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
+    assert_eq!(h.ob.next_deadline(), Some(at + S));
+    let out = tick_at(&mut h, at + S, WALL0 + 1);
+    assert_eq!(floods(&out).len(), 1);
+    assert!(resends(&out).is_empty());
+}
+
+#[test]
+fn echo_while_held_then_inside_window_correction_does_not_reflood() {
+    let (mut h, id, first) = held_reflood_before_window_start();
+    let out = h.heard(&echo(&first));
+    assert!(states(&out).is_empty());
+    assert_eq!(persists(&out).len(), 1, "the confirmation is recorded");
+    h.first_flood_only(&first);
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Held));
+    let at = h.now + S;
+    let out = tick_at(&mut h, at, WALL0 + 2);
+    assert!(
+        floods(&out).is_empty(),
+        "a confirmed message never floods again"
+    );
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Held));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+}
+
+#[test]
+fn echo_while_held_then_before_start_correction_does_not_reflood() {
+    let (mut h, id, first) = held_reflood_before_window_start();
+    let out = h.heard(&echo(&first));
+    assert!(states(&out).is_empty());
+    assert_eq!(persists(&out).len(), 1, "the confirmation is recorded");
+    h.first_flood_only(&first);
+    let at = h.now + S;
+    let out = tick_at(&mut h, at, WALL0);
+    assert!(
+        floods(&out).is_empty(),
+        "a confirmed message never floods again"
+    );
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Held));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    assert_eq!(h.ob.next_deadline(), None);
+}
+
+#[test]
+fn try_again_restored_reflood_after_window_end_stays_held() {
+    let (mut h, id, first) = held_reflood_before_window_start();
+    let at = h.now + S;
+    let out = h.ob.handle(
+        at,
+        WALL0 + 100,
+        OutboxInput::UserRetry { message: id },
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert!(floods(&out).is_empty());
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Held));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Held));
+    assert_eq!(h.ob.next_deadline(), None);
+    h.first_flood_only(&first);
+}
+
+#[test]
+fn try_again_restored_reflood_inside_window_floods() {
+    let (mut h, id, _) = held_reflood_before_window_start();
+    let at = h.now + S;
+    let out = h.ob.handle(
+        at,
+        WALL0 + 2,
+        OutboxInput::UserRetry { message: id },
+        &mut h.paths,
+        &mut h.rng,
+    );
+    h.observe(&out);
+    assert_eq!(floods(&out).len(), 1);
+    assert!(resends(&out).is_empty());
+    assert_eq!(h.ob.phase_of(&id), Some(Phase::Queued));
+    assert_eq!(h.ob.state(&id), Some(OutboxState::Queued));
 }
 
 /// Holds a never-flooded message past the window end (window 3600 to 7200 s

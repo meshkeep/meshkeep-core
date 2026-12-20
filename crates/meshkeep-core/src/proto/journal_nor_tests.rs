@@ -155,7 +155,7 @@ fn run(d: &mut SimDev, evs: &[Vec<u8>], model: &mut Model) -> (Vec<u32>, bool) {
 fn check(d: &mut SimDev, model: &Model, first_bound: u32, what: &str) -> NorJournal {
     d.reboot();
     let mut bounds = Vec::new();
-    for b in 1..=3u32 {
+    for b in REGION.first_block..REGION.first_block + REGION.blocks {
         let h = d.peek(b, 0, 16).to_vec();
         if h[..3] == *b"MKJ" {
             bounds.push(u32::from_le_bytes([h[8], h[9], h[10], h[11]]));
@@ -170,7 +170,7 @@ fn check(d: &mut SimDev, model: &Model, first_bound: u32, what: &str) -> NorJour
         // Opening copies the last record forward and evicts the oldest
         // segment only if every block was in use: the loss allowed is then
         // up to the next segment boundary past the bound.
-        let allowed = if bounds.len() == 3 {
+        let allowed = if bounds.len() == REGION.blocks as usize {
             bounds
                 .iter()
                 .copied()
@@ -882,6 +882,38 @@ fn same_first_equal_counts_keeps_the_lower_block() {
     assert_eq!(&buf[..n], b"AAA");
 }
 
+/// The copy-skip byte comparison: two segments starting with the same first
+/// sequence but holding records that differ only in their event bytes are
+/// not the same copy, so opening copies the newer record forward instead of
+/// skipping.
+#[test]
+fn same_first_different_records_copies_forward() {
+    use super::journal::{encode_record, header_bytes};
+    let mut d = dev(4);
+    let id = 0x0BAD_F00D;
+    for (blk, ev) in [(1u32, b"AAA".as_slice()), (2u32, b"BBB")] {
+        let mut img = header_bytes(id, 0).to_vec();
+        img.extend_from_slice(&encode_record(id, 0, ev));
+        while !img.len().is_multiple_of(4) {
+            img.push(0xff);
+        }
+        d.poke(blk, 0, &img);
+    }
+    let mut j = open(&mut d, SEED_ID).unwrap();
+    assert_eq!((j.id(), j.first(), j.next()), (id, 0, 1));
+    // Block 1 sorts first on the tie and is the newest; the copy of its
+    // record goes into the lowest-numbered dirty block, 2, replacing the
+    // different record there.
+    assert_eq!(d.peek(1, 0, 3), b"MKJ");
+    assert_eq!(d.peek(2, 0, 3), b"MKJ");
+    let rec = encode_record(id, 0, b"AAA");
+    assert_eq!(d.peek(2, 16, rec.len()), &rec[..]);
+    let mut buf = vec![0u8; MAX_EVENT];
+    let n = j.read(&mut d, 0, &mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..n], b"AAA");
+    assert_eq!(d.violations, 0);
+}
+
 /// A torn last record can read valid at one boot and decay at the next,
 /// after later events went to a new segment. Its copy in that segment keeps
 /// everything: nothing acknowledged is dropped.
@@ -983,6 +1015,22 @@ fn boot_loop_costs_one_erase_and_one_eviction() {
             j.append(&mut d, &e).unwrap();
         }
         let (first0, next0) = (j.first(), j.next());
+        let mut boundaries = Vec::new();
+        for b in REGION.first_block..REGION.first_block + REGION.blocks {
+            let h = d.peek(b, 0, 16).to_vec();
+            if h[..3] == *b"MKJ" {
+                boundaries.push(u32::from_le_bytes([h[8], h[9], h[10], h[11]]));
+            }
+        }
+        // At boot 1 the copy forward can evict only the oldest segment:
+        // first may move at most to the next segment boundary, and not at
+        // all when any block was free.
+        let next_boundary = boundaries.iter().copied().filter(|&f| f > first0).min();
+        let max_first = if boundaries.len() == REGION.blocks as usize {
+            next_boundary.unwrap_or(first0)
+        } else {
+            first0
+        };
         let erases0: u32 = d.erases.iter().sum();
         let mut firsts = Vec::new();
         for _ in 0..100 {
@@ -1001,6 +1049,11 @@ fn boot_loop_costs_one_erase_and_one_eviction() {
             "prog {prog} n {n}: first moved after the first boot"
         );
         assert!(firsts[0] >= first0);
+        assert!(
+            firsts[0] <= max_first,
+            "prog {prog} n {n}: first moved from {first0} to {} at boot 1, bound {max_first}",
+            firsts[0]
+        );
         assert_eq!(d.violations, 0);
     }
 }
