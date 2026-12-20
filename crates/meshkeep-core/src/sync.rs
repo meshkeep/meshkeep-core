@@ -81,9 +81,10 @@ use crate::types::{DepotId, PacketHash, Path, Prefix, StoreEpoch};
 /// own view of a stamp's age can exceed the member's: each depot start adds
 /// up to 32 minutes of running time, and a member clock may stop in sleep. So
 /// a held value over [`DEPOT_TIME_FRESH`] old is tried once and, unanswered,
-/// followed by stamps of 0 (see [`DepotTime::stamp`]); a depot answers a
-/// stamp of 0, or one 2 to 24 hours old, with a code 1 status, and one ahead
-/// of its clock shows the depot went back.
+/// followed by stamps of 0 (see [`DepotTime::stamp`]); a same-epoch reply
+/// with a lower time re-arms the try. A depot answers a stamp of 0, or one
+/// 2 to 24 hours old, with a code 1 status, and one ahead of its clock shows
+/// the depot went back.
 pub const DEPOT_TIME_TTL: Millis = 23 * 3_600_000;
 /// A held depot time this young is always stamped: the depot answers it.
 pub const DEPOT_TIME_FRESH: Millis = 2 * 3_600_000;
@@ -232,10 +233,17 @@ pub struct DepotTime {
 impl DepotTime {
     /// Keeps the larger of the value held and `t`. `refresh` also restarts
     /// the value's age when `t` equals it: a status answering our own fresh
-    /// tag is current, a replayed announcement may not be.
+    /// tag is current, a replayed announcement may not be. A reply with a
+    /// lower nonzero time in the same epoch proves the depot went back, so it
+    /// re-arms the one held-stamp try.
     pub fn learn(&mut self, now: Millis, t: u32, refresh: bool) {
         match self.value {
-            Some((v, _, _)) if t < v || (t == v && !refresh) => {}
+            Some((v, tried, at)) if t < v => {
+                if refresh && tried && t != 0 {
+                    self.value = Some((v, false, at));
+                }
+            }
+            Some((v, _, _)) if t == v && !refresh => {}
             _ => self.value = Some((t, false, now)),
         }
     }
@@ -269,8 +277,9 @@ impl DepotTime {
     /// held, never extrapolated. A value over 2 hours old is tried once; if
     /// nothing is learned from the depot afterwards, requests are stamped 0
     /// (they are answered with a status, which a stamp the depot finds over
-    /// 24 hours old is not) until a fresh time is learned. 0 too if there is
-    /// none or it was learned over 23 hours ago.
+    /// 24 hours old is not) until a fresh time is learned or a same-epoch
+    /// reply below it re-arms the try. 0 too if there is none or it was
+    /// learned over 23 hours ago.
     pub fn stamp(&mut self, now: Millis) -> u32 {
         let v = self.peek(now);
         if let Some((_, tried, at)) = &mut self.value

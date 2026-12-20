@@ -1395,6 +1395,57 @@ fn provisioning_bytes_and_revocation_by_invite_version() {
     assert!(d.on_raw(now, &r, &mut rng).is_empty());
 }
 
+/// The keyed record reader before version 2 existed: version 1 only, and no
+/// rollback time.
+fn read_v1_record(b: &[u8]) -> Result<(Slot, StoreEpoch, Vec<StoreEpoch>), Error> {
+    let (&version, rest) = b.split_first().ok_or(Error::Truncated)?;
+    if version != 1 {
+        return Err(Error::UnknownVersion);
+    }
+    if rest.len() < 4 {
+        return Err(Error::Truncated);
+    }
+    let n = usize::from(rest[3]);
+    if n > MAX_EARLIER_EPOCHS {
+        return Err(Error::TooLong);
+    }
+    if rest.len() != 4 + 2 * n {
+        return Err(Error::BadLength);
+    }
+    let mut earlier = Vec::new();
+    for c in rest[4..].chunks_exact(2) {
+        earlier.push(StoreEpoch(u16::from_le_bytes([c[0], c[1]])));
+    }
+    Ok((
+        rest[0],
+        StoreEpoch(u16::from_le_bytes([rest[1], rest[2]])),
+        earlier,
+    ))
+}
+
+#[test]
+fn a_depot_that_never_rolled_back_writes_a_version_1_record() {
+    let mut rng = rng();
+    let d = running(mem(), &mut rng);
+    let p = d.persist().unwrap();
+    assert_eq!(p.rollback_at, 0);
+    let b = p.to_bytes();
+    assert_eq!(b[0], 1);
+    assert_eq!(b.len(), 5 + 2 * p.earlier.len());
+    let (slot, epoch, earlier) = read_v1_record(&b).unwrap();
+    assert_eq!((slot, epoch), (p.slot, p.epoch));
+    assert_eq!(earlier, p.earlier.to_vec());
+    // Version 2 only once a rollback time is saved.
+    let rolled = DepotPersist {
+        rollback_at: 1,
+        ..p
+    };
+    let b2 = rolled.to_bytes();
+    assert_eq!(b2[0], 2);
+    assert_eq!(b2.len(), 9 + 2 * rolled.earlier.len());
+    assert_eq!(DepotPersist::from_bytes(&b2).unwrap(), rolled);
+}
+
 #[test]
 fn persist_record_round_trip_and_newer_version() {
     let p = DepotPersist {

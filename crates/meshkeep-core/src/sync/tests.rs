@@ -2600,3 +2600,24 @@ fn a_held_time_over_2_hours_old_is_tried_once_then_0_until_learned_afresh() {
     t.learn(late + 3, 7001, true);
     assert_eq!(t.stamp(late + 4), 7001);
 }
+
+#[test]
+fn a_recorded_announcement_does_not_rearm_the_tried_held_stamp() {
+    let mut t = DepotTime::default();
+    t.learn(0, 7000, true);
+    let late = 3 * 3_600_000;
+    assert_eq!(t.stamp(late), 7000);
+    assert_eq!(t.stamp(late + 1), 0);
+    // A recorded same-epoch announcement with a lower time is not a reply
+    // to our own tag: it cannot re-arm the try, however often replayed.
+    t.learn(late + 2, 4000, false);
+    assert_eq!(t.peek(late + 3), 0);
+    assert_eq!(t.stamp(late + 4), 0);
+    t.learn(late + 5, 4000, false);
+    assert_eq!(t.stamp(late + 6), 0);
+    // A status answering our own tag re-arms the one try.
+    t.learn(late + 7, 4000, true);
+    assert_eq!(t.peek(late + 8), 7000);
+    assert_eq!(t.stamp(late + 9), 7000);
+    assert_eq!(t.stamp(late + 10), 0);
+}

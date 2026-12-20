@@ -176,18 +176,27 @@ pub struct DepotPersist {
 
 impl DepotPersist {
     /// `version (1) || slot (1) || epoch (2) || n (1) || earlier (2n) ||
-    /// rollback_at (4)`; version 1 has no `rollback_at`.
+    /// rollback_at (4)`; version 1 has no `rollback_at`. A record with no
+    /// rollback time is written as version 1, so an older reader opens it;
+    /// version 2 is written only once a rollback time is saved.
     pub fn to_bytes(&self) -> heapless::Vec<u8, { 9 + 2 * MAX_EARLIER_EPOCHS }> {
         let mut out = heapless::Vec::new();
         // The capacity covers the longest record.
-        let _ = out.push(PERSIST_VERSION);
+        let version = if self.rollback_at == 0 {
+            1
+        } else {
+            PERSIST_VERSION
+        };
+        let _ = out.push(version);
         let _ = out.push(self.slot);
         let _ = out.extend_from_slice(&self.epoch.0.to_le_bytes());
         let _ = out.push(self.earlier.len() as u8);
         for e in &self.earlier {
             let _ = out.extend_from_slice(&e.0.to_le_bytes());
         }
-        let _ = out.extend_from_slice(&self.rollback_at.to_le_bytes());
+        if self.rollback_at != 0 {
+            let _ = out.extend_from_slice(&self.rollback_at.to_le_bytes());
+        }
         out
     }
 
