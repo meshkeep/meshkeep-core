@@ -641,7 +641,9 @@ unsafe fn check_journal(platform: *const mk_platform, size: usize) -> Result<(),
             return Err(MK_ERR_ARG);
         };
         if j.block_size == 0
-            || j.prog_size == 0
+            || !j.prog_size.is_power_of_two()
+            || j.prog_size > 4096
+            || !j.block_size.is_multiple_of(j.prog_size)
             || j.blocks < 2
             || j.first_block.checked_add(j.blocks).is_none()
         {
@@ -698,10 +700,17 @@ unsafe fn open_journal(
     Ok(Some(journal))
 }
 
-/// Opens the NOR journal over the platform's flash callbacks.
+/// The device and region of a validated `mk_journal_nor_ops`.
 #[cfg(feature = "journal-nor")]
-#[inline(never)]
-fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
+fn nor_device(
+    j: &mk_journal_nor_ops,
+) -> Result<
+    (
+        store::CStorage,
+        meshkeep_core::proto::journal_nor::NorRegion,
+    ),
+    i32,
+> {
     let (Some(read), Some(prog), Some(erase), Some(sync)) = (j.read, j.prog, j.erase, j.sync)
     else {
         return Err(MK_ERR_ARG);
@@ -723,9 +732,102 @@ fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
         first_block: j.first_block,
         blocks: j.blocks,
     };
+    Ok((dev, region))
+}
+
+/// Opens the NOR journal over the platform's flash callbacks.
+#[cfg(feature = "journal-nor")]
+#[inline(never)]
+fn open_journal_nor(j: &mk_journal_nor_ops) -> Result<JournalHandle, i32> {
+    let (dev, region) = nor_device(j)?;
     let mut rng = PlatformRng;
     JournalHandle::open_nor(alloc::boxed::Box::new(dev), region, &mut rng)
         .map_err(|()| MK_ERR_STORAGE)
+}
+
+/// Starts a new journal over the region of `platform.journal_nor`, whatever
+/// it holds, for a journal that `mk_init` could not open (`MK_ERR_STORAGE`)
+/// and for a journal that must go with the records (the panic guard). The
+/// oldest segment's block is erased and given a new journal ID, which is
+/// synced, before any other block is erased, so a power cut at any point
+/// leaves the old journal whole or a state the next `mk_init` turns into a
+/// new journal: the old ID never returns with a lower next sequence. It
+/// reads only headers and survives read errors. The platform needs `random`,
+/// `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
+/// `mk_init`; it drops any node, so call `mk_init` afterwards. Returns
+/// `MK_OK`, `MK_ERR_ARG` (bad platform, `journal_nor` missing or the library
+/// built without the NOR journal) or `MK_ERR_STORAGE` (a device error, with
+/// the region as a cut would leave it, or a block too small for a record).
+/// Added in ABI 0.10.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mk_journal_nor_reset(
+    abi_major: u32,
+    abi_minor: u32,
+    platform: *const mk_platform,
+) -> i32 {
+    if abi_major != MK_ABI_MAJOR || (MK_ABI_MAJOR == 0 && abi_minor != MK_ABI_MINOR) {
+        return MK_ERR_ABI;
+    }
+    if platform.is_null() {
+        return MK_ERR_ARG;
+    }
+    let Ok(_g) = Entered::new() else {
+        return MK_ERR_STATE;
+    };
+    // SAFETY: non-null; only the first four bytes are read to get `size`.
+    let size = unsafe { core::ptr::addr_of!((*platform).size).read_unaligned() } as usize;
+    let ctx = field!(platform, size, ctx, *mut c_void);
+    let random = field!(platform, size, random, *const u8).flatten();
+    let alloc = field!(platform, size, alloc, *const u8).flatten();
+    let free = field!(platform, size, free, *const u8).flatten();
+    let log = field!(platform, size, log, *const u8).flatten();
+    let panic = field!(platform, size, panic, *const u8).flatten();
+    let realloc = field!(platform, size, realloc, *const u8).flatten();
+    if random.is_none() || alloc.is_none() || free.is_none() || panic.is_none() {
+        return MK_ERR_ARG;
+    }
+    let nor =
+        field!(platform, size, journal_nor, *const mk_journal_nor_ops).unwrap_or(core::ptr::null());
+    if nor.is_null() {
+        return MK_ERR_ARG;
+    }
+    // SAFETY: the platform pointer and `size` were validated above.
+    if let Err(e) = unsafe { check_journal(platform, size) } {
+        return e;
+    }
+    #[cfg(feature = "journal-nor")]
+    {
+        // SAFETY: single-threaded contract, `Entered` held.
+        unsafe { (*CORE.get()).clear() };
+        rt::set_hooks(
+            Hooks {
+                ctx: ctx.unwrap_or(core::ptr::null_mut()),
+                random,
+                alloc,
+                free,
+                realloc,
+                log,
+                panic,
+            },
+            0,
+        );
+        // SAFETY: non-null and validated by `check_journal`.
+        let j = unsafe { &*nor };
+        let (mut dev, region) = match nor_device(j) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut rng = PlatformRng;
+        match meshkeep_core::proto::journal_nor::NorJournal::reset(&mut dev, region, &mut rng) {
+            Ok(()) => MK_OK,
+            Err(()) => MK_ERR_STORAGE,
+        }
+    }
+    #[cfg(not(feature = "journal-nor"))]
+    {
+        let _ = (ctx, log, realloc);
+        MK_ERR_ARG
+    }
 }
 
 /// Creates the one node. Pass `MK_ABI_MAJOR` and `MK_ABI_MINOR` from the

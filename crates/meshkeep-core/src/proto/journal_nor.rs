@@ -147,15 +147,8 @@ impl NorJournal {
         self.region.first_block + i as u32
     }
 
-    /// Opens the journal on `dev`. A recoverable state is recovered as it is,
-    /// including a torn last record; anything else starts a new journal with
-    /// an ID drawn from `rng` and sequences from 0. Fails only for a region
-    /// the device cannot hold or a device error.
-    pub fn open<S: Storage + ?Sized>(
-        dev: &mut S,
-        region: NorRegion,
-        rng: &mut impl RngCore,
-    ) -> Result<Self, ()> {
+    /// An empty journal over `region`, nothing read or written.
+    fn blank<S: Storage + ?Sized>(dev: &mut S, region: NorRegion) -> Result<Self, ()> {
         let g = dev.geometry();
         let unit = g.prog_size;
         let end = region.first_block.checked_add(region.blocks).ok_or(())?;
@@ -181,6 +174,62 @@ impl NorJournal {
         if this.block_size < this.hdr + span || !this.block_size.is_multiple_of(unit) {
             return Err(());
         }
+        Ok(this)
+    }
+
+    /// Starts a new journal over `region` whatever the flash holds, for a
+    /// journal that cannot be opened (a read error) or must be cleared. The
+    /// headers that can be read decide the order: the oldest segment's block
+    /// is erased and given the new header, which is synced, and only then
+    /// are the rest erased, so a cut at any point leaves the old journal
+    /// whole, or mixed IDs, which [`Self::open`] answers with another new
+    /// journal; the old ID never comes back with a lower next sequence. A
+    /// block that cannot be read is erased first. Fails on a device error,
+    /// with the region left as a cut would leave it.
+    pub fn reset<S: Storage + ?Sized>(
+        dev: &mut S,
+        region: NorRegion,
+        rng: &mut impl RngCore,
+    ) -> Result<(), ()> {
+        let mut this = Self::blank(dev, region)?;
+        let mut seen = Vec::new();
+        for i in 0..this.segs.len() {
+            let mut h = [0u8; HEADER_LEN as usize];
+            if dev.read(this.block(i), 0, &mut h).is_err() {
+                continue;
+            }
+            if let Some((id, first)) = parse_header(&h) {
+                // The newest first sequence is the reference for the order.
+                if seen.is_empty() || (first.wrapping_sub(this.next_seq) as i32) > 0 {
+                    this.next_seq = first;
+                }
+                seen.push(id);
+                this.segs[i] = Seg {
+                    state: State::Dirty,
+                    sealed: true,
+                    first,
+                    count: 0,
+                    end: 0,
+                };
+            }
+        }
+        let mut id = rng.next_u32();
+        while id == 0 || seen.contains(&id) {
+            id = rng.next_u32();
+        }
+        this.create(dev, id)
+    }
+
+    /// Opens the journal on `dev`. A recoverable state is recovered as it is,
+    /// including a torn last record; anything else starts a new journal with
+    /// an ID drawn from `rng` and sequences from 0. Fails only for a region
+    /// the device cannot hold or a device error.
+    pub fn open<S: Storage + ?Sized>(
+        dev: &mut S,
+        region: NorRegion,
+        rng: &mut impl RngCore,
+    ) -> Result<Self, ()> {
+        let mut this = Self::blank(dev, region)?;
         let mut seen = Vec::new();
         if this.recover(dev, &mut seen)? {
             // The segment that took the last write is never appended to

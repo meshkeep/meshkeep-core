@@ -8368,6 +8368,9 @@ fn nor_journal_round_trips_and_recovers_a_cut_append() {
             MK_OK
         );
         recs.drain(c, 0);
+        let hello = ask(c, &mut recs, 900, 1, MK_TRANSPORT_SERIAL, &proto_hello(173));
+        let (_, _, next_a) = hello_journal(&hello);
+        let syncs_a = dev.syncs;
         let cmd = send_cmd(Some(ha), FORMAT_2, "one");
         assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
         let mut events = Vec::new();
@@ -8383,8 +8386,12 @@ fn nor_journal_round_trips_and_recovers_a_cut_append() {
         );
         let (id, first, next) = hello_journal(&hello);
         assert_eq!(first, 0);
-        assert!(next >= 1);
-        assert!(dev.syncs >= 1, "every append syncs");
+        assert!(next > next_a);
+        assert_eq!(
+            dev.syncs - syncs_a,
+            next - next_a,
+            "one sync per appended event"
+        );
         assert!(
             dev.cur[..2 * 4096].iter().all(|&b| b == 0xff)
                 && dev.cur[6 * 4096..].iter().all(|&b| b == 0xff),
@@ -8499,7 +8506,7 @@ fn nor_journal_open_errors_and_exclusivity() {
 
     // Each callback but `blank` is required; fewer than 2 blocks, a zero
     // size or a region that wraps are refused.
-    for broken in 0..8 {
+    for broken in 0..10 {
         let mut bad = dev.ops(0, 8, 1);
         match broken {
             0 => bad.read = None,
@@ -8509,6 +8516,8 @@ fn nor_journal_open_errors_and_exclusivity() {
             4 => bad.blocks = 1,
             5 => bad.prog_size = 0,
             6 => bad.block_size = 0,
+            7 => bad.prog_size = 3,
+            8 => bad.prog_size = 8192,
             _ => {
                 bad.first_block = u32::MAX;
                 bad.blocks = 2;
@@ -8550,6 +8559,107 @@ fn nor_journal_is_refused_when_the_library_is_built_without_it() {
     // SAFETY: valid platform and pointer.
     assert_eq!(
         unsafe { mk_init(0, MK_ABI_MINOR, &platform, &mut c) },
+        MK_ERR_ARG
+    );
+}
+
+#[test]
+#[cfg(feature = "journal-nor")]
+fn nor_journal_reset_starts_a_new_journal_and_survives_unreadable_flash() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0355_0000_0004);
+    let mut dev = NorDev::new(8, 4096);
+    let ops = dev.ops(2, 4, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &ops;
+    let invite = invite_for([7; 16]);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let hello = ask(c, &mut recs, 1, 1, MK_TRANSPORT_SERIAL, &proto_hello(173));
+        let (old_id, _, old_next) = hello_journal(&hello);
+        assert!(old_next >= 1);
+
+        // Reads fail, so mk_init cannot open the journal: the reset still
+        // goes through, since it needs only the headers it can read.
+        dev.fail_reads = true;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_ERR_STORAGE);
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &platform), MK_OK);
+        dev.fail_reads = false;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &recs.0 {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        assert_eq!(mk_start(c, ms(2_000)), MK_OK);
+        recs.drain(c, 2_000);
+        let hello = ask(
+            c,
+            &mut recs,
+            2_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (id, first, _) = hello_journal(&hello);
+        assert_ne!(id, old_id, "a reset journal has a new ID");
+        assert_eq!(first, 0);
+        let gap = ask(
+            c,
+            &mut recs,
+            2_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_read_events(old_id, old_next),
+        );
+        assert_eq!(gap[3], 2, "the old cursor gets GAP");
+
+        // A device that fails writes is a storage error.
+        dev.dead = true;
+        assert_eq!(
+            mk_journal_nor_reset(0, MK_ABI_MINOR, &platform),
+            MK_ERR_STORAGE
+        );
+        dev.dead = false;
+        // Not without a NOR journal, with both journals, or a bad ABI.
+        let mut none = role_platform(&mut seed, 2);
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &none), MK_ERR_ARG);
+        let jstore = RefCell::new(JStore::default());
+        let files = j_ops(&jstore, 64 * 1024);
+        none.journal_nor = &ops;
+        none.journal = &files;
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &none), MK_ERR_ARG);
+        assert_eq!(
+            mk_journal_nor_reset(0, MK_ABI_MINOR + 1, &platform),
+            MK_ERR_ABI
+        );
+        assert_eq!(
+            mk_journal_nor_reset(0, MK_ABI_MINOR, core::ptr::null()),
+            MK_ERR_ARG
+        );
+    }
+}
+
+#[test]
+#[cfg(not(feature = "journal-nor"))]
+fn nor_journal_reset_is_refused_without_the_feature() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0355_0000_0005);
+    let mut dev = NorDev::new(8, 4096);
+    let nor = dev.ops(0, 8, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &nor;
+    // SAFETY: valid platform.
+    assert_eq!(
+        unsafe { mk_journal_nor_reset(0, MK_ABI_MINOR, &platform) },
         MK_ERR_ARG
     );
 }

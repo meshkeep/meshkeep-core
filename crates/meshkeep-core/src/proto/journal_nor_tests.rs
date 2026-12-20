@@ -599,7 +599,8 @@ fn region_and_geometry_are_checked() {
 #[test]
 fn restart_survives_a_cut_at_every_step() {
     for (prog, seed) in [(1u32, SEED_DEV), (4, SEED_ID), (4, SEED_RESTART)] {
-        restart_sweep(prog, seed, events(30));
+        restart_sweep(prog, seed, events(30), false);
+        restart_sweep(prog, seed, events(30), true);
     }
 }
 
@@ -611,11 +612,14 @@ fn restart_survives_a_cut_at_every_step_with_small_events() {
     let mut r = Xs(SEED_RESTART);
     for _ in 0..48 {
         let seed = r.next_u64();
-        restart_sweep(4, seed, events_small(110));
+        restart_sweep(4, seed, events_small(110), false);
+        restart_sweep(4, seed, events_small(110), true);
     }
 }
 
-fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
+/// `reset` runs `NorJournal::reset` on the raw flash instead of `restart`
+/// on an open journal.
+fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>, reset: bool) {
     let mut base = dev_seeded(prog, seed);
     let mut m = Model::default();
     let (_, done) = run(&mut base, &evs, &mut m);
@@ -627,7 +631,14 @@ fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
     let mut dry = base.clone();
     dry.arm(u64::MAX, CutMode::Before);
     let mut jd = jb.clone();
-    jd.restart(&mut dry, new_id).unwrap();
+    let new_journal = |d: &mut SimDev, j: &mut NorJournal| {
+        if reset {
+            NorJournal::reset(d, REGION, &mut Xs(SEED_ID2))
+        } else {
+            j.restart(d, new_id)
+        }
+    };
+    new_journal(&mut dry, &mut jd).unwrap();
     let steps = dry.steps();
     assert!(steps >= 5, "erases, header, sync: {steps}");
 
@@ -665,8 +676,8 @@ fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
             let mut d = base.clone();
             let mut j = jb.clone();
             d.arm(k, mode);
-            assert!(j.restart(&mut d, new_id).is_err(), "cut {k} {mode:?}");
-            let what = std::format!("restart prog {prog} cut {k} {mode:?}");
+            assert!(new_journal(&mut d, &mut j).is_err(), "cut {k} {mode:?}");
+            let what = std::format!("restart prog {prog} reset {reset} cut {k} {mode:?}");
             verify(d.clone(), &what);
             if mode != CutMode::Before {
                 continue;
@@ -675,7 +686,7 @@ fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
             // is erased, so a header and the leading records survive.
             let mut after = base.clone();
             after.arm(k, CutMode::After);
-            let _ = jb.clone().restart(&mut after, new_id);
+            let _ = new_journal(&mut after, &mut jb.clone());
             for b in 1..=3u32 {
                 if d.peek(b, 0, BLOCK as usize) == after.peek(b, 0, BLOCK as usize) {
                     continue;
@@ -987,4 +998,74 @@ fn new_segment_takes_the_lowest_numbered_block() {
     let _ = open(&mut d, SEED_ID2).unwrap();
     assert_eq!(d.peek(2, 0, 3), b"MKJ", "the copy is in block 2");
     assert_ne!(d.peek(3, 0, 3), b"MKJ", "block 3 is untouched");
+}
+
+/// A journal whose headers cannot be read is still reset: reads fail, the
+/// erases and the new header go through, and the next open is a new journal.
+#[test]
+fn reset_works_when_every_read_fails() {
+    let mut base = dev_seeded(4, SEED_DEV);
+    let mut m = Model::default();
+    let (_, done) = run(&mut base, &events(30), &mut m);
+    assert!(done);
+    let old_id = m.id.unwrap();
+    base.fail_reads_all = true;
+    NorJournal::reset(&mut base, REGION, &mut Xs(SEED_ID2)).unwrap();
+    base.fail_reads_all = false;
+    base.reboot();
+    let mut j = open(&mut base, SEED_ID2).unwrap();
+    assert_ne!(j.id(), old_id);
+    assert_eq!((j.first(), j.next()), (0, 0));
+    assert_eq!(j.append(&mut base, b"after").unwrap(), 0);
+    assert_eq!(base.violations, 0);
+}
+
+/// The newest segment sits in each block in turn, so the order of the
+/// erases is tested: a reset that erased block 1 first would bring the old
+/// ID back with a lower next when the newest segment is in block 1.
+#[test]
+fn reset_survives_a_cut_at_every_step_whichever_block_is_newest() {
+    let mut r = Xs(SEED_RESTART);
+    for n in [60usize, 90, 120, 150] {
+        for _ in 0..24 {
+            let seed = r.next_u64();
+            restart_sweep(4, seed, events_small(n), true);
+        }
+    }
+}
+
+/// The first block a reset erases is one with no readable header, else the
+/// oldest segment's, and it is given the new header before any other block
+/// is touched.
+#[test]
+fn reset_erases_the_oldest_segment_first() {
+    for n in [60usize, 90, 120, 150] {
+        let mut base = dev_seeded(4, SEED_DEV);
+        let mut m = Model::default();
+        let (_, done) = run(&mut base, &events_small(n), &mut m);
+        assert!(done);
+        base.reboot();
+        let mut oldest = None;
+        let mut headerless = None;
+        for b in 1..=3u32 {
+            let h = base.peek(b, 0, 16).to_vec();
+            if h[..3] != *b"MKJ" {
+                headerless.get_or_insert((b, 0));
+            } else {
+                let first = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+                if oldest.is_none_or(|(_, f)| (first.wrapping_sub(f) as i32) < 0) {
+                    oldest = Some((b, first));
+                }
+            }
+        }
+        let (oldest, _) = headerless.or(oldest).unwrap();
+        let before = base.erases.clone();
+        // Step 1 is the first erase, step 2 the header, step 3 its sync.
+        base.arm(3, CutMode::After);
+        assert!(NorJournal::reset(&mut base, REGION, &mut Xs(SEED_ID2)).is_err());
+        for b in 1..=3u32 {
+            let want = before[b as usize] + u32::from(b == oldest);
+            assert_eq!(base.erases[b as usize], want, "n {n} block {b}");
+        }
+    }
 }
