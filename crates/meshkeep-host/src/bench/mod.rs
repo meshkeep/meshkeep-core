@@ -590,6 +590,19 @@ pub trait Connector {
     fn open_cli(&mut self, node: &NodeSpec) -> impl Future<Output = io::Result<Self::Cli>>;
     /// Gives the connector the run's clock, when it is a fake one, so fake radios tick on it.
     fn set_fake_clock(&mut self, _clock: meshkeep_companion::FakeClock) {}
+    /// Whether this node has a serial line whose RTS can hardware-reset it.
+    fn has_rts(&self, _node: &NodeSpec) -> bool {
+        false
+    }
+    /// Hardware reset over the serial line: DTR low, RTS high for `hold_ms`,
+    /// then RTS low. Returns `Ok(false)` when the node has no serial line.
+    fn pulse_rts(
+        &mut self,
+        _node: &NodeSpec,
+        _hold_ms: u64,
+    ) -> impl Future<Output = io::Result<bool>> {
+        async { Ok(false) }
+    }
 }
 
 /// A CLI link to a serial port or a `host:port` bridge.
@@ -620,6 +633,34 @@ pub struct RealConnector;
 impl Connector for RealConnector {
     type T = Link;
     type Cli = CliReal;
+    fn has_rts(&self, node: &NodeSpec) -> bool {
+        node.port.starts_with('/')
+    }
+    fn pulse_rts(
+        &mut self,
+        node: &NodeSpec,
+        hold_ms: u64,
+    ) -> impl Future<Output = io::Result<bool>> {
+        let serial = node.port.starts_with('/');
+        let path = node.port.clone();
+        async move {
+            if !serial {
+                return Ok(false);
+            }
+            use tokio_serial::{SerialPort, SerialPortBuilderExt};
+            let mut port = tokio_serial::new(&path, meshkeep_companion::SERIAL_BAUD)
+                .open_native_async()
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            port.write_data_terminal_ready(false)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            port.write_request_to_send(true)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+            port.write_request_to_send(false)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok(true)
+        }
+    }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<CliReal> {
         use tokio_serial::SerialPortBuilderExt;
         if !node.port.starts_with('/') && node.port.contains(':') {
@@ -971,6 +1012,21 @@ impl<K: Connector, C: HostClock> Nodes<K, C> {
         self.note(format!("{}: disconnected", self.name(i)));
     }
 
+    /// Whether node `i` has a serial line whose RTS can hardware-reset it.
+    pub fn has_rts(&self, i: usize) -> bool {
+        self.connector.has_rts(&self.nodes[i].spec)
+    }
+
+    /// Pulses node `i`'s serial RTS reset line. Returns `Ok(false)` when the
+    /// node has no serial line.
+    pub async fn pulse_rts(&mut self, i: usize, hold_ms: u64) -> Result<bool, BenchError> {
+        let name = self.name(i);
+        self.connector
+            .pulse_rts(&self.nodes[i].spec, hold_ms)
+            .await
+            .map_err(|e| BenchError::Radio(name, CompError::Io(e)))
+    }
+
     /// Reads the settings of every connected node and runs the guard over them.
     pub fn guard_all(&self, transmit: bool) -> Result<(), Refusal> {
         let radios: Vec<(&str, &SelfInfo)> = self
@@ -1103,6 +1159,15 @@ impl Verdict {
             Verdict::NotRun(not_run.join("; "))
         } else {
             Verdict::Pass
+        }
+    }
+
+    /// `mkhost bench` exit code: 0 PASS, 1 FAIL or INCONCLUSIVE, 3 NOT RUN.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Verdict::Pass => 0,
+            Verdict::Fail(_) | Verdict::Inconclusive(_) => 1,
+            Verdict::NotRun(_) => 3,
         }
     }
 }
@@ -1418,7 +1483,7 @@ pub fn write_evidence<K: Connector, C: HostClock>(
 // ---------------------------------------------------------------------------
 // Command line
 
-pub const USAGE: &str = "mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>] [--under-test depot|companion]";
+pub const USAGE: &str = "mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>] [--rts-seed <n>] [--under-test depot|companion]\nexit codes: 0 PASS or dry run, 1 FAIL, INCONCLUSIVE or refused, 3 NOT RUN (some check did not run)\nc3 uses --invite-file; --rts-seed <n> pulses the serial RTS line at a drawn offset (ms) into the stream, and falls back to CMD_REBOOT where there is no serial line";
 
 /// Tests `mkhost bench` knows.
 pub const TESTS: &[&str] = &[
@@ -1434,10 +1499,11 @@ pub const TESTS: &[&str] = &[
     compat::NAME,
 ];
 
-/// `mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>]`; the invite
-/// is for `compat` only. The run directory is
-/// `<out>/<test>-<unix seconds>`, `out` defaulting to `bench-runs`.
-pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
+/// `mkhost bench <test> --bench <file> [--transmit] [--out <dir>] [--invite-file <file>] [--rts-seed <n>]`; the invite
+/// is for `c1`, `c2`, `c3` and `compat`; `--rts-seed` is for `c3`. The run directory is
+/// `<out>/<test>-<unix seconds>`, `out` defaulting to `bench-runs`. Returns the exit code:
+/// 0 PASS or dry run, 1 FAIL, INCONCLUSIVE or refused, 3 NOT RUN.
+pub async fn cmd_bench(args: &[String]) -> Result<i32, BenchError> {
     let usage = || BenchError::Usage(format!("usage: {USAGE}\ntests: {}", TESTS.join(", ")));
     let test = args
         .first()
@@ -1567,8 +1633,19 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
                 fs::read_to_string(one_flag(args, "--invite-file").map_err(flag)?)?.trim(),
             )
             .map_err(|e| BenchError::Config(format!("invite file: {e:?}")))?;
+            let rts_seed = match flag_values(args, "--rts-seed").as_slice() {
+                [] => None,
+                [v] => Some(v.parse::<u64>().map_err(|_| {
+                    BenchError::Usage(format!("--rts-seed wants a nonnegative integer, got {v:?}"))
+                })?),
+                _ => return Err(BenchError::Usage("--rts-seed given twice".into())),
+            };
+            let mut scn = c3::C3::new(clock.unix(), invite);
+            if let Some(seed) = rts_seed {
+                scn = scn.with_rts_seed(seed);
+            }
             run(
-                &mut c3::C3::new(clock.unix(), invite),
+                &mut scn,
                 &bench,
                 RealConnector,
                 clock,
@@ -1615,14 +1692,14 @@ pub async fn cmd_bench(args: &[String]) -> Result<bool, BenchError> {
         _ => return Err(usage()),
     };
     match outcome {
-        Outcome::DryRun => Ok(true),
+        Outcome::DryRun => Ok(0),
         Outcome::Refused(r) => {
             eprintln!("mkhost: refused, {r}. Evidence in {}", dir.display());
-            Ok(false)
+            Ok(1)
         }
         Outcome::Ran(v) => {
             println!("{v}. Evidence in {}", dir.display());
-            Ok(v == Verdict::Pass)
+            Ok(v.exit_code())
         }
     }
 }

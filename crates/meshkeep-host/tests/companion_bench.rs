@@ -1017,13 +1017,13 @@ fn c3_air() -> FakeAir {
     air
 }
 
-async fn go_c3(air: &FakeAir, tag: &str) -> (Outcome, String) {
+async fn go_c3_scn(air: &FakeAir, mut scn: C3, tag: &str) -> (Outcome, String) {
     let clock = FakeClock::new();
     let dir = temp_dir(tag);
     let r = drive(
         &clock,
         run(
-            &mut C3::new(RUN, invite()),
+            &mut scn,
             &c3_bench(),
             air.clone(),
             clock.clone(),
@@ -1037,6 +1037,10 @@ async fn go_c3(air: &FakeAir, tag: &str) -> (Outcome, String) {
     let notes = fs::read_to_string(dir.join("notes.txt")).unwrap();
     let _ = fs::remove_dir_all(&dir);
     (r, notes)
+}
+
+async fn go_c3(air: &FakeAir, tag: &str) -> (Outcome, String) {
+    go_c3_scn(air, C3::new(RUN, invite()), tag).await
 }
 
 #[tokio::test]
@@ -1072,7 +1076,7 @@ async fn c3_fails_when_the_reset_loses_pushed_events() {
     };
     assert!(why.contains("lost after reset"), "{why}\n{notes}");
     assert!(
-        why.contains("event pushed at seq 59 lost after reset"),
+        why.contains("last pushed event at seq 60 lost after reset"),
         "{why}\n{notes}"
     );
     assert!(notes.contains("journal after reset: FAIL"), "{notes}");
@@ -1137,4 +1141,111 @@ async fn c3_dry_run_opens_nothing() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("bench c3: dry run"), "{text}");
     assert!(text.is_ascii());
+}
+
+#[tokio::test]
+async fn c3_fails_when_next_sequence_goes_backwards_after_reset() {
+    let air = c3_air();
+    air.fault_journal_on_reboot("wio1", JournalFault::LoseEvents(1000));
+    let (r, notes) = go_c3(&air, "c3back").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("went backwards from 1 to 0"), "{why}\n{notes}");
+    assert!(notes.contains("journal after reset: FAIL"), "{notes}");
+}
+
+#[tokio::test]
+async fn c3_fails_on_faults_or_last_error_after_reset() {
+    let air = c3_air();
+    air.set_status_faults("wio1", 0x01, -7);
+    let (r, notes) = go_c3(&air, "c3faults").await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(
+        why.contains("no faults after reset: faults 0x01, last error -7"),
+        "{why}\n{notes}"
+    );
+    assert!(notes.contains("journal after reset: pass"), "{notes}");
+}
+
+#[tokio::test]
+async fn c3_rts_reset_uses_seeded_offset_mid_stream_on_a_fake_serial_line() {
+    let air = c3_air();
+    air.enable_rts_line("wio1");
+    let seed = 20_261_219u64;
+    let offset = c3::seeded_offset_ms(seed);
+    let (r, notes) = go_c3_scn(&air, C3::new(RUN, invite()).with_rts_seed(seed), "c3rts").await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    let head =
+        format!("reset: hardware serial RTS seed {seed}, offset {offset} ms into the stream");
+    assert!(notes.contains(&head), "{notes}");
+    assert!(
+        notes.find(&head).unwrap() < notes.find("starting cursor").unwrap(),
+        "{notes}"
+    );
+    assert!(notes.contains("hardware RTS stream sent"), "{notes}");
+    assert!(!notes.contains("companion pushed 0 events"), "{notes}");
+    assert!(
+        notes.contains("hardware RTS reset over the serial line after"),
+        "{notes}"
+    );
+    assert_eq!(air.rts_resets("wio1"), 1);
+    assert!(
+        air.sent("wio1").iter().all(|f| f.first() != Some(&19)),
+        "no CMD_REBOOT on the RTS path"
+    );
+    assert!(
+        notes.contains("journal after reset: pass, same journal"),
+        "{notes}"
+    );
+}
+
+#[tokio::test]
+async fn c3_rts_reset_reports_lost_events() {
+    let air = c3_air();
+    air.enable_rts_line("wio1");
+    air.fault_journal_on_reboot("wio1", JournalFault::LoseEvents(2));
+    let (r, notes) = go_c3_scn(
+        &air,
+        C3::new(RUN, invite()).with_rts_seed(20_261_219),
+        "c3rtslost",
+    )
+    .await;
+    let Outcome::Ran(Verdict::Fail(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert!(why.contains("lost after reset"), "{why}\n{notes}");
+    assert_eq!(air.rts_resets("wio1"), 1);
+}
+
+#[tokio::test]
+async fn c3_rts_seed_falls_back_to_cmd_reboot_without_a_serial_line() {
+    let air = c3_air();
+    let seed = 20_261_219u64;
+    let offset = c3::seeded_offset_ms(seed);
+    let (r, notes) = go_c3_scn(
+        &air,
+        C3::new(RUN, invite()).with_rts_seed(seed),
+        "c3rtsfallback",
+    )
+    .await;
+    assert_eq!(r, Outcome::Ran(Verdict::Pass), "{notes}");
+    assert!(
+        notes.contains(&format!(
+            "reset: hardware serial RTS seed {seed}, offset {offset} ms requested"
+        )),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("no serial line; using CMD_REBOOT after the stream"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("sent 20 ReportState commands, companion pushed 60 events"),
+        "{notes}"
+    );
+    assert_eq!(air.rts_resets("wio1"), 0);
+    assert!(air.sent("wio1").iter().any(|f| f.first() == Some(&19)));
 }

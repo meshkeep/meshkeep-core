@@ -807,3 +807,17 @@ async fn the_connector_blocks_every_disallowed_code_to_a_meshkeep_companion() {
     assert_eq!(allowed, want);
     assert_eq!(sent, want);
 }
+
+#[test]
+fn bench_exit_codes_and_usage_document_not_run() {
+    assert_eq!(Verdict::Pass.exit_code(), 0);
+    assert_eq!(Verdict::Fail("x".into()).exit_code(), 1);
+    assert_eq!(Verdict::Inconclusive("x".into()).exit_code(), 1);
+    assert_eq!(Verdict::NotRun("x".into()).exit_code(), 3);
+    let usage = meshkeep_host::bench::USAGE;
+    assert!(
+        usage.contains("exit codes: 0 PASS or dry run, 1 FAIL, INCONCLUSIVE or refused, 3 NOT RUN"),
+        "{usage}"
+    );
+    assert!(usage.contains("--rts-seed <n>"), "{usage}");
+}

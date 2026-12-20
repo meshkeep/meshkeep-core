@@ -466,6 +466,14 @@ impl<'a, K: Connector, C: HostClock> LinkSession<'a, K, C> {
         r.status_reply().await.map_err(|f| f.text())
     }
 
+    /// Pulses the node's serial RTS reset line.
+    pub async fn pulse_rts(&mut self, hold_ms: u64) -> Result<bool, String> {
+        self.nodes
+            .pulse_rts(self.idx, hold_ms)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Sends a frame (used for the reset command), re-reading settings first.
     pub async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String> {
         if stock_frame_transmits(frame) {

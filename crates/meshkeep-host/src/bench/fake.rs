@@ -240,6 +240,10 @@ pub struct MkRadio {
     journal_fault: Option<JournalFault>,
     /// Fresh events appended after the next journal open (reused sequence numbers).
     extra_events_on_boot: u32,
+    /// Fault bits reported by STATUS.
+    status_faults: u8,
+    /// Last error reported by STATUS.
+    status_last_error: i32,
 }
 
 struct MkRuntime {
@@ -387,6 +391,8 @@ struct MkBackend<'a> {
     rng: &'a mut TestRng,
     pubkey: [u8; 32],
     faults: FakeFaults,
+    status_faults: u8,
+    status_last_error: i32,
 }
 
 fn append_event(journal: &JournalHandle, ev: &ApiEvent) {
@@ -421,7 +427,8 @@ impl Backend for MkBackend<'_> {
         let m = self.member.as_ref().map(|m| m.status()).unwrap_or_default();
         StatusInfo {
             outbox_messages: m.outbox_messages,
-            faults: u8::from(m.storage_fault),
+            faults: u8::from(m.storage_fault) | self.status_faults,
+            last_error: self.status_last_error,
             ..StatusInfo::default()
         }
     }
@@ -793,6 +800,8 @@ impl MkRadio {
             deferred: Vec::new(),
             journal_fault: None,
             extra_events_on_boot: 0,
+            status_faults: 0,
+            status_last_error: 0,
         }
     }
 
@@ -942,6 +951,8 @@ impl MkRadio {
             rng: &mut self.member_rng,
             pubkey: self.pubkey,
             faults,
+            status_faults: self.status_faults,
+            status_last_error: self.status_last_error,
         };
         server.rx(
             now,
@@ -1255,6 +1266,10 @@ struct Radio {
     settings_on_reboot: Option<FakeSettings>,
     /// Settings to apply on the next open of this link.
     settings_on_open: Option<FakeSettings>,
+    /// This radio has a serial line whose RTS can hardware-reset it.
+    rts_line: bool,
+    /// Times the serial RTS line reset this radio.
+    rts_resets: u32,
 }
 
 /// A fake repeater build (stock repeater or Meshkeep depot) on its CLI.
@@ -1653,6 +1668,17 @@ impl State {
         self.clock.as_ref().map_or(0, |c| c.now_ms())
     }
 
+    fn hard_reset(&mut self, i: usize) {
+        let now = self.now_ms();
+        let faults = self.faults;
+        self.radios[i].queued_air.clear();
+        if let Some(mk) = self.radios[i].mk.as_mut() {
+            mk.reboot(now, faults);
+        }
+        self.radios[i].connected = false;
+        self.radios[i].inbox.clear();
+    }
+
     fn handle(&mut self, i: usize, frame: &[u8]) {
         self.radios[i].sent.push(frame.to_vec());
         if frame.is_empty() {
@@ -1686,15 +1712,10 @@ impl State {
         }
         let act = stock_handle(&mut self.radios[i], frame, faults, now);
         if act.reboot {
-            self.radios[i].queued_air.clear();
-            if let Some(mk) = self.radios[i].mk.as_mut() {
-                mk.reboot(now, faults);
-            }
             if let Some(s) = self.radios[i].settings_on_reboot.take() {
                 self.radios[i].settings_on_open = Some(s);
             }
-            self.radios[i].connected = false;
-            self.radios[i].inbox.clear();
+            self.hard_reset(i);
             return;
         }
         for raw in act.air {
@@ -2277,6 +2298,27 @@ impl FakeAir {
             .journal_fault = Some(fault);
     }
 
+    /// Makes STATUS report these fault bits and last error.
+    pub fn set_status_faults(&self, name: &str, faults: u8, last_error: i32) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        let mk = st.radios[i].mk.as_mut().expect("a Meshkeep radio");
+        mk.status_faults = faults;
+        mk.status_last_error = last_error;
+    }
+
+    /// Gives this fake radio a serial line whose RTS can hardware-reset it.
+    pub fn enable_rts_line(&self, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        let i = st.index(name).expect("fake radio");
+        st.radios[i].rts_line = true;
+    }
+
+    /// Times this fake radio was reset over its serial RTS line.
+    pub fn rts_resets(&self, name: &str) -> u32 {
+        self.with(name, |r| r.rts_resets)
+    }
+
     /// Leaks a Meshkeep code frame into a stock contact sync.
     pub fn leak_meshkeep(&self) {
         self.state.lock().unwrap().faults.leak_meshkeep = true;
@@ -2506,6 +2548,35 @@ impl Connector for FakeAir {
     type Cli = FakeCliLink;
     fn set_fake_clock(&mut self, clock: FakeClock) {
         self.set_clock(clock);
+    }
+    fn has_rts(&self, node: &NodeSpec) -> bool {
+        let st = self.state.lock().unwrap();
+        st.index(&node.name).is_some_and(|i| st.radios[i].rts_line)
+    }
+    async fn pulse_rts(&mut self, node: &NodeSpec, hold_ms: u64) -> io::Result<bool> {
+        let (clock, enabled) = {
+            let st = self.state.lock().unwrap();
+            let Some(i) = st.index(&node.name) else {
+                return Ok(false);
+            };
+            (st.clock.clone(), st.radios[i].rts_line)
+        };
+        if !enabled {
+            return Ok(false);
+        }
+        if let Some(clock) = clock {
+            clock.sleep_ms(hold_ms).await;
+        }
+        let mut st = self.state.lock().unwrap();
+        let Some(i) = st.index(&node.name) else {
+            return Ok(false);
+        };
+        if !st.radios[i].rts_line {
+            return Ok(false);
+        }
+        st.hard_reset(i);
+        st.radios[i].rts_resets += 1;
+        Ok(true)
     }
     async fn open_cli(&mut self, node: &NodeSpec) -> io::Result<FakeCliLink> {
         self.start_ticker();
