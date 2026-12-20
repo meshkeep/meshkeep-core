@@ -660,3 +660,206 @@ fn restart_sweep(prog: u32, seed: u64, evs: Vec<Vec<u8>>) {
         }
     }
 }
+
+/// A sync that fails after the record was programmed leaves a valid record
+/// behind; the retry writes it again in the next segment. Nothing
+/// acknowledged is dropped at the next boot.
+#[test]
+fn failed_sync_then_retry_loses_nothing() {
+    for prog in [1u32, 4] {
+        for at in [0usize, 3, 7, 8, 9, 20, 41, 90] {
+            let evs = events_small(120);
+            let mut d = dev(prog);
+            let mut j = open(&mut d, SEED_ID).unwrap();
+            let mut m = Model {
+                id: Some(j.id()),
+                ..Default::default()
+            };
+            for (i, e) in evs.iter().enumerate() {
+                if i == at {
+                    d.fail_syncs = 1;
+                }
+                let seq = match j.append(&mut d, e) {
+                    Ok(s) => s,
+                    Err(()) => j.append(&mut d, e).unwrap(),
+                };
+                m.acked.insert(seq, e.clone());
+            }
+            let live_first = j.first();
+            check(&mut d, &m, live_first, &std::format!("sync fails at {at}"));
+        }
+    }
+}
+
+/// Weak bits: a torn record fails its CRC at one boot, the retry writes the
+/// same sequence into the next segment, and the torn record reads valid at a
+/// later boot.
+#[test]
+fn torn_record_that_turns_valid_later_loses_nothing() {
+    for seed in [SEED_DEV, SEED_ID, SEED_ID2, SEED_RESTART, SEED_SMALL] {
+        for prog in [1u32, 4] {
+            let evs = events_small(150);
+            let mut d = dev_seeded(prog, seed);
+            let mut j = open(&mut d, SEED_ID).unwrap();
+            let mut m = Model {
+                id: Some(j.id()),
+                ..Default::default()
+            };
+            for (i, e) in evs.iter().enumerate() {
+                if i % 11 == 5 {
+                    d.fail_progs = 1;
+                    d.fail_tears = true;
+                    assert!(j.append(&mut d, e).is_err());
+                    d.reboot();
+                    let first = j.first();
+                    j = check(&mut d, &m, first, "after torn record");
+                }
+                let seq = j.append(&mut d, e).unwrap();
+                m.acked.insert(seq, e.clone());
+            }
+            for _ in 0..4 {
+                let first = j.first();
+                j = check(&mut d, &m, first, "later boots");
+            }
+        }
+    }
+}
+
+/// A torn record that reads valid at one boot may read invalid at the next,
+/// with nothing appended between: next never goes back once it was seen.
+#[test]
+fn torn_record_that_decays_between_boots_does_not_move_next_back() {
+    let mut r = Xs(SEED_RESTART);
+    for _ in 0..60 {
+        let seed = r.next_u64();
+        for prog in [1u32, 4] {
+            let mut d = dev_seeded(prog, seed);
+            let mut j = open(&mut d, SEED_ID).unwrap();
+            for e in events_small(20) {
+                j.append(&mut d, &e).unwrap();
+            }
+            d.fail_progs = 1;
+            d.fail_tears = true;
+            assert!(
+                j.append(&mut d, b"torn record, never acknowledged")
+                    .is_err()
+            );
+            let mut seen_next = 0;
+            let id = j.id();
+            for boot in 0..8 {
+                d.reboot();
+                j = open(&mut d, SEED_ID2).unwrap();
+                assert_eq!(j.id(), id, "boot {boot}");
+                assert!(
+                    j.next() >= seen_next,
+                    "boot {boot}: next {} went back from {seen_next}",
+                    j.next()
+                );
+                assert!(j.next() >= 20, "acknowledged events kept");
+                seen_next = j.next();
+            }
+        }
+    }
+}
+
+/// Torn-tail allowance is the torn record's own length: junk further on is
+/// damage, not one torn record.
+#[test]
+fn torn_tail_allowance_is_the_records_own_length() {
+    let build = |far: bool| {
+        let mut d = dev(4);
+        let mut j = open(&mut d, SEED_ID).unwrap();
+        let id = j.id();
+        for e in events_small(10) {
+            j.append(&mut d, &e).unwrap();
+        }
+        let next = j.next();
+        // The block of the newest segment and the end of its records.
+        let blk = (1..=3u32).find(|&b| d.peek(b, 0, 3) == b"MKJ").unwrap();
+        let used = d.peek(blk, 0, BLOCK as usize);
+        let end = (used.iter().rposition(|&x| x != 0xff).unwrap() as u32 + 1).div_ceil(4) * 4;
+        // A record header for the next sequence, length 40, junk after it.
+        let mut torn = vec![0x5au8; 40];
+        torn[..2].copy_from_slice(&40u16.to_le_bytes());
+        torn[2..6].copy_from_slice(&next.to_le_bytes());
+        d.poke(blk, end, &torn);
+        if far {
+            d.poke(blk, end + 40 + 200, &[0u8; 4]);
+        }
+        d.reboot();
+        (open(&mut d, SEED_ID2).unwrap(), id, next)
+    };
+    let (j, id, next) = build(false);
+    assert_eq!(
+        (j.id(), j.next()),
+        (id, next),
+        "one torn record is kept out"
+    );
+    let (j, id, _) = build(true);
+    assert_ne!(j.id(), id, "junk past the torn record is damage");
+}
+
+/// Two segments with the same first sequence and as many records each: the
+/// lower-numbered block stays.
+#[test]
+fn same_first_equal_counts_keeps_the_lower_block() {
+    use super::journal::{encode_record, header_bytes};
+    let mut d = dev(4);
+    let id = 0x0BAD_CAFE;
+    for (blk, ev) in [(2u32, b"BBB".as_slice()), (1, b"AAA"), (3, b"CCC")] {
+        let mut img = header_bytes(id, 0).to_vec();
+        img.extend_from_slice(&encode_record(id, 0, ev));
+        while !img.len().is_multiple_of(4) {
+            img.push(0xff);
+        }
+        d.poke(blk, 0, &img);
+    }
+    let mut j = open(&mut d, SEED_ID).unwrap();
+    assert_eq!((j.id(), j.first(), j.next()), (id, 0, 1));
+    let mut buf = vec![0u8; MAX_EVENT];
+    let n = j.read(&mut d, 0, &mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..n], b"AAA");
+}
+
+/// A torn last record can read valid at one boot and decay at the next,
+/// after later events went to a new segment. Its copy in that segment keeps
+/// everything: nothing acknowledged is dropped.
+#[test]
+fn last_record_that_decays_after_a_boot_loses_nothing() {
+    for (prog, n) in [(4u32, 8usize), (4, 300), (1, 8), (1, 300)] {
+        let evs = events_small(n + 5);
+        let mut d = dev(prog);
+        let mut j = open(&mut d, SEED_ID).unwrap();
+        let mut m = Model {
+            id: Some(j.id()),
+            ..Default::default()
+        };
+        for e in &evs[..n] {
+            let seq = j.append(&mut d, e).unwrap();
+            m.acked.insert(seq, e.clone());
+        }
+        // The newest segment and where its last record ends.
+        let mut newest = (0u32, 0u32);
+        for b in 1..=3u32 {
+            let h = d.peek(b, 0, 16).to_vec();
+            if h[..3] == *b"MKJ" {
+                let first = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+                if first >= newest.0 {
+                    newest = (first, b);
+                }
+            }
+        }
+        let used = d.peek(newest.1, 0, BLOCK as usize).to_vec();
+        let end = (used.iter().rposition(|&x| x != 0xff).unwrap() as u32 + 1).div_ceil(4) * 4;
+        // Boot, append, then the old last record decays.
+        d.reboot();
+        let mut j = open(&mut d, SEED_ID2).unwrap();
+        for e in &evs[n..] {
+            let seq = j.append(&mut d, e).unwrap();
+            m.acked.insert(seq, e.clone());
+        }
+        d.flip_bit(newest.1, end - 8, 1);
+        let first = j.first();
+        check(&mut d, &m, first, &std::format!("prog {prog} n {n}"));
+    }
+}

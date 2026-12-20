@@ -2168,12 +2168,14 @@ fn read_failure_that_cannot_restart_shows_the_journal_fault() {
     // The stream stopped with the failed restart: nothing goes down it, and
     // the journal takes no append until a restart works.
     assert!(j.append(b"no").is_err());
+    h.s.tick(at(200_000));
     assert!(h.s.poll().is_none());
     // The device comes back: the next append restarts the journal first.
     fail_reset.set(false);
     flag.set(false);
     assert_eq!(j.append(b"new"), Ok(0));
     assert!(!j.needs_restart());
+    h.s.tick(at(300_000));
     assert!(h.s.poll().is_none(), "the old stream stays stopped");
     assert_ne!(j.info().id, old.id);
 }

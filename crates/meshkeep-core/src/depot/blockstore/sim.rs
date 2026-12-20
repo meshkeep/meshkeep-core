@@ -62,11 +62,10 @@ pub struct SimDev {
     /// A failing program still leaves a torn prefix on the medium.
     pub fail_tears: bool,
     /// Weak-bit model (NOR). A torn program leaves the bits it meant to
-    /// clear but did not as weak: at each power-on each drifts to 0 with
-    /// probability one half and stays there, so a torn record can fail its
-    /// CRC at one boot and pass at a later one. A torn erase leaves some
-    /// stretches half erased (bits that revert towards the old value the
-    /// same way) and some weakly erased: they read blank but bits cannot be
+    /// clear but did not as weak: at each power-on each reads as 0 or 1 at
+    /// random, so a torn record can fail its CRC at one boot and pass at a
+    /// later one, or the other way round. A torn erase leaves some
+    /// stretches half erased (bits that read either way at each power-on) and some weakly erased: they read blank but bits cannot be
     /// programmed in them. An erase of the block clears both.
     pub weak_bits: bool,
     weak: BTreeMap<usize, u8>,
@@ -134,15 +133,10 @@ impl SimDev {
     pub fn reboot(&mut self) {
         let weak: Vec<(usize, u8)> = self.weak.iter().map(|(&a, &m)| (a, m)).collect();
         for (a, m) in weak {
-            let drift = (self.next() as u8) & m;
-            self.cur[a] &= !drift;
+            // Each weak bit reads as either value at each power-on.
+            let r = self.next() as u8;
+            self.cur[a] = (self.cur[a] & !m) | (r & m);
             self.dur[a] = self.cur[a];
-            let left = m & !drift;
-            if left == 0 {
-                self.weak.remove(&a);
-            } else {
-                self.weak.insert(a, left);
-            }
         }
         self.dead = false;
         self.cut = None;

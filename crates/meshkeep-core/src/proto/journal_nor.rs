@@ -113,6 +113,9 @@ pub struct NorJournal {
     next_seq: u32,
     hint: Option<Hint>,
     fault: bool,
+    /// The last record of the newest segment has not been copied into a
+    /// new segment since the boot: see [`Self::carry_forward`].
+    carry: bool,
 }
 
 /// Insertion sort: the lists are a handful of entries, and the library
@@ -166,6 +169,7 @@ impl NorJournal {
             next_seq: 0,
             hint: None,
             fault: false,
+            carry: false,
         };
         this.hdr = this.pad(HEADER_LEN);
         let span = this.pad(MAX_RECORD);
@@ -174,6 +178,14 @@ impl NorJournal {
         }
         let mut seen = Vec::new();
         if this.recover(dev, &mut seen)? {
+            // The segment that took the last write is never appended to
+            // again, and its last record, which may be a torn one that
+            // reads valid by luck, is copied into the next segment: now if
+            // a block is free to take it, else with the next append.
+            this.carry = this.next_seq != this.first();
+            if this.carry && this.segs.iter().any(|s| s.state != State::Live) {
+                let _ = this.carry_forward(dev);
+            }
             return Ok(this);
         }
         let mut id = rng.next_u32();
@@ -246,13 +258,27 @@ impl NorJournal {
         sort_by_key(&mut cands, |c| {
             (nf.wrapping_sub(c.first), core::cmp::Reverse(c.count))
         });
+        // An empty newest segment holds nothing and is not appended to:
+        // out of the chain, so that it cannot cut back the one before it
+        // (its first may be the copy of that one's last record).
+        let mut empty_next = None;
+        if cands[0].count == 0 {
+            empty_next = Some(cands[0].first);
+            cands.remove(0);
+        }
+        if cands.is_empty() {
+            self.segs.iter_mut().for_each(|s| *s = Seg::dirty());
+            self.id = id;
+            self.next_seq = empty_next.unwrap_or(0);
+            self.cur = None;
+            self.classify_rest(dev, &[])?;
+            return Ok(true);
+        }
         let mut chain: Vec<usize> = Vec::new();
-        let mut dropped: Vec<usize> = Vec::new();
         let mut broken = false;
         for k in 0..cands.len() {
             let c = &cands[k];
             if broken {
-                dropped.push(c.i);
                 continue;
             }
             if k == 0 {
@@ -263,9 +289,11 @@ impl NorJournal {
             if c.first == tail_first {
                 // The same start twice: a block whose first record failed
                 // to sync was left behind and the retry opened another.
-                // Either holds the same sequences; the one with more
-                // records sorts first and stays.
-                dropped.push(c.i);
+                // The one with more records sorts first and stays; on a
+                // tie the lower-numbered block does, because the stable
+                // sort keeps block order and a new segment always takes the
+                // lowest-numbered block that needs an erase, so the retry's
+                // block is never numbered above the one left behind.
                 continue;
             }
             // The older segment may run past its successor's first: a
@@ -277,13 +305,12 @@ impl NorJournal {
                 chain.push(k);
             } else {
                 broken = true;
-                dropped.push(c.i);
             }
         }
         // The newest segment: a tail past its last record must be one torn
-        // record at most.
+        // record at most. Whatever it is, the segment is sealed: the next
+        // append goes to a new one.
         let (ni, nend, ncount) = (cands[0].i, cands[0].end, cands[0].count);
-        let mut sealed = false;
         if nend < self.block_size {
             let rest = self.block_size - nend;
             if !map(dev.blank(self.block(ni), nend, rest))? {
@@ -300,23 +327,9 @@ impl NorJournal {
                 {
                     return Ok(false);
                 }
-                sealed = true;
             }
-        } else {
-            sealed = true;
         }
-        let mut live: Vec<usize> = chain.clone();
-        let mut cur = Some(ni);
-        let mut empty_next = None;
-        if sealed && ncount == 0 {
-            empty_next = Some(cands[0].first);
-            dropped.push(ni);
-            live.remove(0);
-            cur = None;
-        }
-        if sealed {
-            cur = None;
-        }
+        let live: Vec<usize> = chain.clone();
         self.segs.iter_mut().for_each(|s| *s = Seg::dirty());
         let mut kept = Vec::new();
         for &k in &live {
@@ -330,16 +343,9 @@ impl NorJournal {
             };
             kept.push(c.i);
         }
-        if let Some(i) = cur {
-            self.segs[i].sealed = false;
-        }
-        self.next_seq = match (empty_next, live.first()) {
-            (Some(n), _) => n,
-            (None, Some(&k)) => cands[k].first.wrapping_add(cands[k].count),
-            (None, None) => 0,
-        };
+        self.next_seq = cands[live[0]].first.wrapping_add(cands[live[0]].count);
         self.id = id;
-        self.cur = cur;
+        self.cur = None;
         self.classify_rest(dev, &kept)?;
         Ok(true)
     }
@@ -582,7 +588,26 @@ impl NorJournal {
         if event.len() > MAX_EVENT {
             return Err(());
         }
+        if self.carry && self.carry_forward(dev).is_err() {
+            self.fault = true;
+            return Err(());
+        }
         let seq = self.next_seq;
+        self.write_record(dev, seq, event)?;
+        self.next_seq = seq.wrapping_add(1);
+        self.fault = false;
+        Ok(seq)
+    }
+
+    /// Programs the record for `seq` into the current segment, opening a new
+    /// one first if there is none or it is full. On failure the journal is
+    /// faulted and the tail sealed.
+    fn write_record<S: Storage + ?Sized>(
+        &mut self,
+        dev: &mut S,
+        seq: u32,
+        event: &[u8],
+    ) -> Result<(), ()> {
         let mut rec = encode_record(self.id, seq, event);
         let stride = self.pad(rec.len() as u32);
         rec.resize(stride as usize, 0xff);
@@ -610,9 +635,37 @@ impl NorJournal {
         let s = &mut self.segs[c];
         s.end += stride;
         s.count += 1;
-        self.next_seq = seq.wrapping_add(1);
-        self.fault = false;
-        Ok(seq)
+        Ok(())
+    }
+
+    /// Copies the last record of the newest segment into the first slot of a
+    /// new segment, with the same sequence. A record that was torn can read
+    /// valid at one boot and not at the next; once it is copied, nothing
+    /// depends on the old copy, and the older segment is cut back by one
+    /// (recovery does the same when it finds the overlap).
+    fn carry_forward<S: Storage + ?Sized>(&mut self, dev: &mut S) -> Result<(), ()> {
+        let seq = self.next_seq.wrapping_sub(1);
+        let Some(old) = self.segs.iter().position(|s| {
+            s.state == State::Live && s.count > 0 && s.first.wrapping_add(s.count) == self.next_seq
+        }) else {
+            self.carry = false;
+            return Ok(());
+        };
+        let mut buf = vec![0u8; MAX_EVENT];
+        let Some(n) = self.read(dev, seq, &mut buf)? else {
+            self.carry = false;
+            return Ok(());
+        };
+        self.cur = None;
+        self.write_record(dev, seq, &buf[..n])?;
+        let o = &mut self.segs[old];
+        o.count -= 1;
+        if o.count == 0 {
+            *o = Seg::dirty();
+        }
+        self.hint = None;
+        self.carry = false;
+        Ok(())
     }
 
     /// The current segment may hold a torn tail: it is sealed, or, if it
