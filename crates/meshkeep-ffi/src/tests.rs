@@ -8259,6 +8259,7 @@ impl NorDev {
         }
     }
 
+    #[cfg(feature = "journal-nor")]
     fn reboot(&mut self) {
         self.cut_in = None;
         self.dead = false;
@@ -8344,6 +8345,7 @@ unsafe extern "C" fn nor_sync(ctx: *mut c_void) -> i32 {
 }
 
 #[test]
+#[cfg(feature = "journal-nor")]
 fn nor_journal_round_trips_and_recovers_a_cut_append() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0355_0000_0001);
@@ -8470,6 +8472,7 @@ fn nor_journal_round_trips_and_recovers_a_cut_append() {
 }
 
 #[test]
+#[cfg(feature = "journal-nor")]
 fn nor_journal_open_errors_and_exclusivity() {
     let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut seed = Xorshift(0x5eed_0355_0000_0002);
@@ -8532,4 +8535,21 @@ fn nor_journal_open_errors_and_exclusivity() {
     // Healthy again, and a failed init left no node behind to trip over.
     dev.fail_reads = false;
     assert_eq!(init(&platform, &mut c), MK_OK);
+}
+
+#[test]
+#[cfg(not(feature = "journal-nor"))]
+fn nor_journal_is_refused_when_the_library_is_built_without_it() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0355_0000_0003);
+    let mut dev = NorDev::new(8, 4096);
+    let nor = dev.ops(0, 8, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &nor;
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    // SAFETY: valid platform and pointer.
+    assert_eq!(
+        unsafe { mk_init(0, MK_ABI_MINOR, &platform, &mut c) },
+        MK_ERR_ARG
+    );
 }

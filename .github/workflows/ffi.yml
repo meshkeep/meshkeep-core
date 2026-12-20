@@ -27,6 +27,8 @@ jobs:
         run: crates/meshkeep-ffi/tests/c/run.sh
       - run: cargo build -p meshkeep-ffi --target thumbv7em-none-eabihf
       - run: cargo build -p meshkeep-ffi --profile firmware --target thumbv7em-none-eabihf
+      # The nRF52 images build the library without the NOR journal (app region).
+      - run: cargo test -p meshkeep-ffi --no-default-features
       # The deepest stack of each mk_* entry point in the firmware library
       # (issue 296). Every entry point stays under the 12 KB loop task
       # budget and mk_init under 3 KB; the depot-only graph keeps
@@ -42,3 +44,5 @@ jobs:
           python3 tools/stack-report.py --arch thumb --objdump "$OBJDUMP" \
             --depot-only --check mk_proto_rx:4096 \
             target/thumbv7em-none-eabihf/firmware/libmeshkeep_ffi.a | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Library without the NOR journal, as nRF52 images link it
+        run: cargo build -p meshkeep-ffi --no-default-features --profile firmware --target thumbv7em-none-eabihf
