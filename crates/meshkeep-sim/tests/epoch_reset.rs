@@ -4,11 +4,13 @@
 //! file store on an in-memory device, a fake clock, one fixed seed.
 
 use meshkeep_core::depot::DepotPersist;
+use meshkeep_core::link::{Op, Request};
 use meshkeep_core::message::MessageId;
 use meshkeep_core::outbox::OutboxState;
+use meshkeep_core::raw::{PT_RAW_CUSTOM, RawPacket, Route};
 use meshkeep_core::{
     ChannelSecret, DepotChannelKeys, DepotId, MemberConfig, MemberEvent, MemberKeys, MemberTerms,
-    Millis, StoreEpoch,
+    Millis, Path, StoreEpoch,
 };
 use meshkeep_host::filestore::{Config, FileStore, MemDevice};
 use meshkeep_sim::{
@@ -306,4 +308,110 @@ fn rebooting_a_live_depot_never_changes_its_epoch() {
         reaches_stored(&mut w, &format!("after reboot {k}"));
         assert_eq!(epoch_of(&w), Some(epoch), "reboot {k}");
     }
+}
+
+/// Power-cycles the live depot from its image and keyed record, then puts a
+/// stamped-0 request to it so this start raises its ceiling. Each quick
+/// reboot gains `TIME_RESERVE_S + START_SKIP_S`, 32 minutes.
+fn quick_reboot(w: &mut World, epoch: StoreEpoch) {
+    let (image, record) = snapshot(w);
+    replace_depot(w, depot_node(Some(image), record));
+    let req = Request {
+        tag: [0x35, 0x33, 0x01, 0x00],
+        depot_time: 0,
+        reply_path: Path::empty(2),
+        op: Op::List { since: 0, max: 4 },
+    };
+    let sealed = req.seal(&keys().link, DEPOT, epoch).unwrap();
+    let pkt = RawPacket {
+        route: Route::Direct,
+        payload_type: PT_RAW_CUSTOM,
+        path: Path::empty(2),
+        payload: heapless::Vec::from_slice(&sealed).unwrap(),
+    };
+    w.sim.with_node::<Node, _>(w.depot, |n, now, rng| {
+        let _ = n.depot.on_raw(now, &pkt, rng);
+        ((), Vec::new())
+    });
+}
+
+#[test]
+fn a_stamp_over_24_hours_old_to_a_quickly_rebooted_depot_is_dropped_once_then_zero_is_answered() {
+    let mut w = world();
+    let a = say(&mut w, "one");
+    w.sim.run_for(HOUR).unwrap();
+    assert!(stored(&w, a));
+    let epoch = epoch_of(&w).unwrap();
+    let before = w.sim.node::<Node>(w.depot).depot.running_secs();
+    for _ in 0..48 {
+        quick_reboot(&mut w, epoch);
+    }
+    let ahead = w.sim.node::<Node>(w.depot).depot.running_secs();
+    assert!(
+        ahead >= before + 24 * 3600,
+        "depot only {} s ahead of the held time",
+        ahead - before
+    );
+    assert_eq!(epoch_of(&w), Some(epoch));
+
+    // Requests reach the depot while its announcements and statuses do not,
+    // so Alice's held time ages past 2 h locally and stays under 23 h.
+    w.sim.link(w.alice, w.depot, LinkCfg::perfect());
+    w.sim.link(w.depot, w.alice, LinkCfg::lossy(1.0));
+    let since = w.sim.now();
+    let id = say(&mut w, "over 24 h");
+    w.sim.run_for(3 * HOUR).unwrap();
+
+    let mut held = None;
+    let mut zero_at = None;
+    let mut status_after_zero = false;
+    for e in w.sim.trace() {
+        let meshkeep_sim::TraceEvent::Tx { at, node, raw, .. } = e else {
+            continue;
+        };
+        if *at <= since {
+            continue;
+        }
+        let Ok(pkt) = RawPacket::decode(raw) else {
+            continue;
+        };
+        if pkt.payload_type != PT_RAW_CUSTOM {
+            continue;
+        }
+        let Ok(hdr) = meshkeep_core::link::peek(&pkt.payload) else {
+            continue;
+        };
+        if hdr.depot != DEPOT {
+            continue;
+        }
+        if *node == w.alice && hdr.kind == meshkeep_core::link::LinkKind::Request {
+            let (_, req) = Request::open(&keys().link, &pkt.payload).unwrap();
+            if req.depot_time != 0 {
+                held = Some(req.depot_time);
+            } else if held.is_some() {
+                zero_at = Some(*at);
+            }
+        }
+        if *node == w.depot
+            && hdr.kind == meshkeep_core::link::LinkKind::Status
+            && zero_at.is_some_and(|t| *at >= t)
+        {
+            status_after_zero = true;
+        }
+    }
+    let held = held.expect("Alice stamped the held time");
+    assert!(held <= before, "held {held} above {before}");
+    assert!(
+        zero_at.is_some(),
+        "Alice never stamped 0 after the dropped held stamp"
+    );
+    assert!(status_after_zero, "the depot did not answer a stamp of 0");
+
+    w.sim.link(w.depot, w.alice, LinkCfg::perfect());
+    w.sim.run_for(3 * HOUR).unwrap();
+    assert!(
+        stored(&w, id),
+        "over 24 h: not Stored: {:?}",
+        state_of(&w, id)
+    );
 }

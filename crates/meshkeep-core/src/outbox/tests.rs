@@ -3039,6 +3039,65 @@ fn a_send_sweeps_retired_entries_before_taking_room() {
 }
 
 #[test]
+fn a_lost_held_stamp_try_is_rearmed_by_a_lower_status_and_the_message_is_stored() {
+    // The held time aged past 2 hours while the depot was unreachable. Its
+    // one held-stamp try is lost on air, then a stamp of 0 gets a code 1
+    // status in the same epoch with a lower depot time (a restored depot).
+    // Without re-arming the try the member keeps stamping 0; with it, the
+    // held value is tried again, the depot takes a new epoch, and the
+    // message reaches Stored.
+    let (mut h, mut d, out) = timed_setup(5000);
+    let id =
+        h.ob.messages()
+            .next()
+            .map(|m| m.id)
+            .unwrap_or_else(|| panic!("a message"));
+    let learned = h.now - h.timers.check0;
+    let mut out = out;
+    while h.now <= learned + 2 * 3_600_000 {
+        over_limit_at_zero(&mut h, &out);
+        out = next_check(&mut h, &d);
+    }
+    // First over 2 hours old: the held 5000, lost on air (never answered).
+    let (req, _, _) = d.check_in(&out).unwrap();
+    assert_eq!(req.depot_time, 5000);
+    out = next_check(&mut h, &d);
+    // Then 0, answered by the restored depot at a lower time in E1.
+    let (req, epoch, _) = d.check_in(&out).unwrap();
+    assert_eq!(req.depot_time, 0);
+    assert_eq!(epoch, E1);
+    d.time = 4000;
+    let st = d.answer(&out, StatusCode::Stale).unwrap();
+    let out = h.heard(&st);
+    // The status re-arms the try: the resent check carries the held value.
+    let (req, epoch, _) = d.check_in(&out).expect("resent at once");
+    assert_eq!(req.depot_time, 5000);
+    assert_eq!(epoch, E1);
+
+    // That check reaches the restored depot and makes it take a new epoch.
+    // Member sync confirms E2 (clock 4100, empty store); the outbox
+    // re-supplies the message and it reaches Stored.
+    let mut d2 = Depot::new(D1, E2);
+    d2.time = 4100;
+    let mut out = h.confirm(D1, E2);
+    let mut stored = h.ob.state(&id) == Some(OutboxState::Stored(1));
+    for _ in 0..8 {
+        if stored {
+            break;
+        }
+        d2.store(&out);
+        if d2.check_in(&out).is_some() {
+            let st = d2.answer(&out, StatusCode::Done).unwrap();
+            out = h.heard(&st);
+        } else {
+            out = next_check(&mut h, &d2);
+        }
+        stored = h.ob.state(&id) == Some(OutboxState::Stored(1));
+    }
+    assert!(stored, "not Stored: {:?}", h.ob.state(&id));
+}
+
+#[test]
 fn a_held_time_the_depot_finds_over_24_hours_old_is_dropped_once_then_the_message_is_stored() {
     // The depot's running time moves on faster than the member's clock (each
     // start adds minutes, the member's clock may stop in sleep), so a stamp
