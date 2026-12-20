@@ -9,6 +9,13 @@ description = "Meshkeep core C ABI for firmware: a static library and a cbindgen
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+default = ["journal-nor"]
+# The journal on raw NOR flash (`mk_platform.journal_nor`). A build without it
+# refuses that field with MK_ERR_ARG and leaves out the NOR journal's open and
+# recovery code: for nRF52 images, where the app region is nearly full.
+journal-nor = []
+
 [dependencies]
 meshkeep-core = { path = "../meshkeep-core", features = ["alloc"] }
 heapless = { version = "0.8", default-features = false }

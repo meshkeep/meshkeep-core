@@ -136,7 +136,7 @@ static void test_abi_checks(void) {
     mk_platform p = platform(NULL);
     mk_core *c = NULL;
     CHECK(mk_abi_version() == ((MK_ABI_MAJOR << 16) | MK_ABI_MINOR));
-    CHECK(MK_ABI_MINOR == 9);
+    CHECK(MK_ABI_MINOR == 10);
     CHECK(MK_EV_EARLIER_ON_DEPOT == 14);
     CHECK(mk_init(MK_ABI_MAJOR + 1, 0, &p, &c) == MK_ERR_ABI);
     CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR + 1, &p, &c) == MK_ERR_ABI);
@@ -702,6 +702,117 @@ static void test_journal_events(void) {
     CHECK(pushed == events);
 }
 
+/* The journal on raw NOR flash, on a C memory device: blocks 1 and 2 of 4
+ * hold it, the rest stay blank, and a restart over the same bytes keeps the
+ * journal ID. Also refused together with the two-file journal. */
+#define MN_BLOCK 4096u
+#define MN_BLOCKS 4u
+
+typedef struct {
+    uint8_t bytes[MN_BLOCKS * MN_BLOCK];
+    unsigned syncs;
+} mem_nor;
+
+static int32_t mn_read(void *ctx, uint32_t b, uint32_t off, uint8_t *buf, size_t len) {
+    mem_nor *s = (mem_nor *)ctx;
+    if (b >= MN_BLOCKS || off > MN_BLOCK || len > MN_BLOCK - off) return -1;
+    memcpy(buf, s->bytes + (size_t)b * MN_BLOCK + off, len);
+    return 0;
+}
+
+static int32_t mn_prog(void *ctx, uint32_t b, uint32_t off, const uint8_t *data, size_t len) {
+    mem_nor *s = (mem_nor *)ctx;
+    if (b >= MN_BLOCKS || off > MN_BLOCK || len > MN_BLOCK - off) return -1;
+    for (size_t i = 0; i < len; i++) s->bytes[(size_t)b * MN_BLOCK + off + i] &= data[i];
+    return 0;
+}
+
+static int32_t mn_erase(void *ctx, uint32_t b) {
+    mem_nor *s = (mem_nor *)ctx;
+    if (b >= MN_BLOCKS) return -1;
+    memset(s->bytes + (size_t)b * MN_BLOCK, 0xff, MN_BLOCK);
+    return 0;
+}
+
+static int32_t mn_sync(void *ctx) {
+    ((mem_nor *)ctx)->syncs++;
+    return 0;
+}
+
+static void nor_hello(mk_core *c, uint32_t *id, uint32_t *first, uint32_t *next) {
+    uint8_t r[MK_PROTO_FRAME_MAX], epoch[2] = {0, 0};
+    static const uint8_t hello[8] = {0xD0, 0x01, 0x20, 'M', 'K', 1, MK_FORMAT_2, 173};
+    size_t n = ask(c, 1, MK_TRANSPORT_SERIAL, hello, sizeof hello, r, epoch);
+    CHECK(n == 44 && r[3] == 0);
+    *id = (uint32_t)r[32] | ((uint32_t)r[33] << 8) | ((uint32_t)r[34] << 16) |
+          ((uint32_t)r[35] << 24);
+    *first = (uint32_t)r[36] | ((uint32_t)r[37] << 8) | ((uint32_t)r[38] << 16) |
+             ((uint32_t)r[39] << 24);
+    *next = (uint32_t)r[40] | ((uint32_t)r[41] << 8) | ((uint32_t)r[42] << 16) |
+            ((uint32_t)r[43] << 24);
+}
+
+static void test_journal_nor(void) {
+    static mem_nor nor;
+    memset(nor.bytes, 0xff, sizeof nor.bytes);
+    nor.syncs = 0;
+    mk_journal_nor_ops jops;
+    memset(&jops, 0, sizeof jops);
+    jops.ctx = &nor;
+    jops.block_size = MN_BLOCK;
+    jops.prog_size = 1;
+    jops.first_block = 1;
+    jops.blocks = 2;
+    jops.read = mn_read;
+    jops.prog = mn_prog;
+    jops.erase = mn_erase;
+    jops.sync = mn_sync;
+
+    mk_platform p = platform(NULL);
+    p.max_member_channels = 1;
+    p.journal_nor = &jops;
+    mk_core *c = NULL;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    drain_any_format(c, 0, NULL);
+    CHECK(mk_configure(c, at(0), MK_CFG_INVITE, (const uint8_t *)FIX_INVITE,
+                       strlen(FIX_INVITE)) == MK_OK);
+    int events = 0;
+    drain_any_format(c, 0, &events);
+    CHECK(events >= 1);
+    CHECK(nor.syncs >= 1);
+    uint32_t id = 0, first = 0, next = 0;
+    nor_hello(c, &id, &first, &next);
+    CHECK(first == 0 && next == (uint32_t)events);
+    for (uint32_t b = 0; b < MN_BLOCKS; b++) {
+        int blank = 1;
+        for (uint32_t i = 0; i < MN_BLOCK; i++) blank &= nor.bytes[b * MN_BLOCK + i] == 0xff;
+        if (b == 0 || b == 3) CHECK(blank);
+        if (b == 1) CHECK(!blank);
+    }
+
+    /* The same bytes after a restart: the same journal. */
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    uint32_t id2 = 0, first2 = 1, next2 = 0;
+    nor_hello(c, &id2, &first2, &next2);
+    CHECK(id2 == id && first2 == 0 && next2 >= next);
+
+    /* One journal only. */
+    mem_journal files;
+    memset(&files, 0, sizeof files);
+    mk_journal_ops fops;
+    memset(&fops, 0, sizeof fops);
+    fops.ctx = &files;
+    fops.size_bytes = (uint32_t)(2 * MJ_FILE_CAP);
+    fops.len = mj_len;
+    fops.read = mj_read;
+    fops.append = mj_append;
+    fops.reset = mj_reset;
+    p.journal = &fops;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_ERR_ARG);
+}
+
 static void test_block_depot(void) {
     static fake_dev dev;
     memset(dev.cur, 0xff, sizeof dev.cur);
@@ -861,6 +972,7 @@ int main(void) {
     test_two_member_channels();
     test_proto();
     test_journal_events();
+    test_journal_nor();
     test_block_depot();
     test_block_depot_blank_callback();
     test_card_depot_ceiling_callbacks();

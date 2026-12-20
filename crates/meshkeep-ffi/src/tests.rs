@@ -344,6 +344,7 @@ fn platform_copy(p: &mk_platform) -> mk_platform {
         ceiling: p.ceiling,
         max_member_channels: p.max_member_channels,
         journal: p.journal,
+        journal_nor: p.journal_nor,
     }
 }
 
@@ -397,6 +398,7 @@ fn the_c_entry_points_drive_a_depot() {
         ceiling: core::ptr::null(),
         max_member_channels: 0,
         journal: core::ptr::null(),
+        journal_nor: core::ptr::null(),
     };
     let mut c: *mut mk_core = core::ptr::null_mut();
     unsafe {
@@ -662,6 +664,7 @@ fn a_callback_that_calls_back_in_gets_an_error() {
         ceiling: core::ptr::null(),
         max_member_channels: 0,
         journal: core::ptr::null(),
+        journal_nor: core::ptr::null(),
     };
     let t = mk_now {
         mono_ms: 0,
@@ -1115,6 +1118,7 @@ fn role_platform(seed: &mut Xorshift, max_member_channels: u32) -> mk_platform {
         ceiling: core::ptr::null(),
         max_member_channels,
         journal: core::ptr::null(),
+        journal_nor: core::ptr::null(),
     }
 }
 
@@ -1375,6 +1379,7 @@ fn depot_platform(seed: &mut Xorshift, ops: &mk_storage_ops) -> mk_platform {
         ceiling: core::ptr::null(),
         max_member_channels: 0,
         journal: core::ptr::null(),
+        journal_nor: core::ptr::null(),
     }
 }
 
@@ -8222,5 +8227,329 @@ fn the_arm_build_uses_the_small_profile_and_its_worst_case() {
     assert_eq!(
         crate::node::MEMBER_LIMITS,
         meshkeep_core::member::MemberLimits::radio()
+    );
+}
+
+// ---- event journal on raw NOR flash through the C path (ABI 0.10) ----
+
+/// A NOR device for the journal tests. A program takes effect when it
+/// returns and only clears bits. `cut_in` counts programs: the one that
+/// reaches 0 lands half written and fails, and every write after it fails
+/// (the process is dead) until `reboot`.
+struct NorDev {
+    cur: Vec<u8>,
+    block: usize,
+    cut_in: Option<u32>,
+    dead: bool,
+    fail_reads: bool,
+    syncs: u32,
+    erases: u32,
+}
+
+impl NorDev {
+    fn new(blocks: usize, block: usize) -> Self {
+        Self {
+            cur: alloc::vec![0xff; blocks * block],
+            block,
+            cut_in: None,
+            dead: false,
+            fail_reads: false,
+            syncs: 0,
+            erases: 0,
+        }
+    }
+
+    #[cfg(feature = "journal-nor")]
+    fn reboot(&mut self) {
+        self.cut_in = None;
+        self.dead = false;
+    }
+
+    fn ops(&mut self, first_block: u32, blocks: u32, prog_size: u32) -> mk_journal_nor_ops {
+        mk_journal_nor_ops {
+            ctx: (self as *mut NorDev).cast(),
+            block_size: self.block as u32,
+            prog_size,
+            first_block,
+            blocks,
+            read: Some(nor_read),
+            prog: Some(nor_prog),
+            erase: Some(nor_erase),
+            sync: Some(nor_sync),
+            blank: None,
+        }
+    }
+}
+
+unsafe extern "C" fn nor_read(ctx: *mut c_void, b: u32, off: u32, buf: *mut u8, len: usize) -> i32 {
+    // SAFETY: the test passes a NorDev; the library gives `len` writable bytes.
+    let d = unsafe { &mut *(ctx as *mut NorDev) };
+    if d.fail_reads {
+        return -1;
+    }
+    let at = b as usize * d.block + off as usize;
+    unsafe { core::slice::from_raw_parts_mut(buf, len) }.copy_from_slice(&d.cur[at..at + len]);
+    0
+}
+
+unsafe extern "C" fn nor_prog(
+    ctx: *mut c_void,
+    b: u32,
+    off: u32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    // SAFETY: as above.
+    let d = unsafe { &mut *(ctx as *mut NorDev) };
+    if d.dead {
+        return -1;
+    }
+    let mut n = len;
+    if let Some(left) = d.cut_in {
+        if left == 0 {
+            d.dead = true;
+            n = len / 2;
+        } else {
+            d.cut_in = Some(left - 1);
+        }
+    }
+    let at = b as usize * d.block + off as usize;
+    let src = unsafe { core::slice::from_raw_parts(data, len) };
+    for (o, s) in d.cur[at..at + n].iter_mut().zip(src) {
+        *o &= *s;
+    }
+    if d.dead { -1 } else { 0 }
+}
+
+unsafe extern "C" fn nor_erase(ctx: *mut c_void, b: u32) -> i32 {
+    // SAFETY: as above.
+    let d = unsafe { &mut *(ctx as *mut NorDev) };
+    if d.dead {
+        return -1;
+    }
+    let at = b as usize * d.block;
+    let n = d.block;
+    d.cur[at..at + n].fill(0xff);
+    d.erases += 1;
+    0
+}
+
+unsafe extern "C" fn nor_sync(ctx: *mut c_void) -> i32 {
+    // SAFETY: as above.
+    let d = unsafe { &mut *(ctx as *mut NorDev) };
+    if d.dead {
+        return -1;
+    }
+    d.syncs += 1;
+    0
+}
+
+#[test]
+#[cfg(feature = "journal-nor")]
+fn nor_journal_round_trips_and_recovers_a_cut_append() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0355_0000_0001);
+    let mut dev = NorDev::new(8, 4096);
+    // The journal owns blocks 2 to 5; the rest of the device stays blank.
+    let ops = dev.ops(2, 4, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &ops;
+    let invite = invite_for([7; 16]);
+    let ha = hash_of(7);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let mut recs = Records::default();
+    // SAFETY: valid platform, node and buffers throughout.
+    unsafe {
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        assert_eq!(
+            mk_configure(c, ms(0), MK_CFG_INVITE, invite.as_ptr(), invite.len()),
+            MK_OK
+        );
+        recs.drain(c, 0);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "one");
+        assert_eq!(mk_command(c, ms(1_000), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut events = Vec::new();
+        recs.drain_into(c, 1_000, &mut events);
+        assert!(!events.is_empty());
+        let hello = ask(
+            c,
+            &mut recs,
+            1_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (id, first, next) = hello_journal(&hello);
+        assert_eq!(first, 0);
+        assert!(next >= 1);
+        assert!(dev.syncs >= 1, "every append syncs");
+        assert!(
+            dev.cur[..2 * 4096].iter().all(|&b| b == 0xff)
+                && dev.cur[6 * 4096..].iter().all(|&b| b == 0xff),
+            "blocks outside the region are untouched"
+        );
+
+        // A clean restart keeps the ID and the sequences; the restart may
+        // add events of its own.
+        let next_before = next;
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &recs.0 {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        assert_eq!(mk_start(c, ms(2_000)), MK_OK);
+        recs.drain(c, 2_000);
+        let hello = ask(
+            c,
+            &mut recs,
+            2_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (id_b, first_b, next) = hello_journal(&hello);
+        assert_eq!((id_b, first_b), (id, 0));
+        let start_events = next - next_before;
+
+        // Power fails in the middle of the next event's record: the append
+        // never returns it, and the reopened journal is the same journal at
+        // the same `next`.
+        dev.cut_in = Some(0);
+        let cmd = send_cmd(Some(ha), FORMAT_2, "two");
+        assert_eq!(mk_command(c, ms(2_100), cmd.as_ptr(), cmd.len()), MK_OK);
+        let mut lost = Vec::new();
+        recs.drain_into(c, 2_100, &mut lost);
+        assert!(dev.dead, "the cut landed");
+        dev.reboot();
+        assert_eq!(mk_init(0, MK_ABI_MINOR, &platform, &mut c), MK_OK);
+        for (k, v) in &recs.0 {
+            assert_eq!(mk_restore(c, k.as_ptr(), v.as_ptr(), v.len()), MK_OK);
+        }
+        assert_eq!(mk_start(c, ms(3_000)), MK_OK);
+        recs.drain(c, 3_000);
+        let hello = ask(
+            c,
+            &mut recs,
+            3_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (id2, first2, next2) = hello_journal(&hello);
+        assert_eq!((id2, first2), (id, 0), "a cut append keeps the journal");
+        assert_eq!(
+            next2,
+            next + start_events,
+            "only the restart's own events were added, not the cut one"
+        );
+        let gap = ask(
+            c,
+            &mut recs,
+            3_000,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_read_events(id, next2),
+        );
+        assert_eq!(gap[3], 0, "the phone's cursor is still good");
+
+        // The journal carries on appending after the cut.
+        let cmd = send_cmd(Some(ha), FORMAT_2, "three");
+        assert_eq!(mk_command(c, ms(3_100), cmd.as_ptr(), cmd.len()), MK_OK);
+        recs.drain_into(c, 3_100, &mut Vec::new());
+        let hello = ask(
+            c,
+            &mut recs,
+            3_100,
+            1,
+            MK_TRANSPORT_SERIAL,
+            &proto_hello(173),
+        );
+        let (id3, _, next3) = hello_journal(&hello);
+        assert_eq!(id3, id);
+        assert!(next3 > next2);
+    }
+}
+
+#[test]
+#[cfg(feature = "journal-nor")]
+fn nor_journal_open_errors_and_exclusivity() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0355_0000_0002);
+    let mut dev = NorDev::new(8, 4096);
+    let jstore = RefCell::new(JStore::default());
+    let files = j_ops(&jstore, 64 * 1024);
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    let init = |platform: &mk_platform, c: &mut *mut mk_core| {
+        // SAFETY: valid platform and pointer.
+        unsafe { mk_init(0, MK_ABI_MINOR, platform, c) }
+    };
+
+    // Both journals at once is refused.
+    let nor = dev.ops(0, 8, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal = &files;
+    platform.journal_nor = &nor;
+    assert_eq!(init(&platform, &mut c), MK_ERR_ARG);
+
+    // The NOR journal needs the member role.
+    let mut platform = role_platform(&mut seed, 0);
+    platform.journal_nor = &nor;
+    assert_eq!(init(&platform, &mut c), MK_ERR_ARG);
+
+    // Each callback but `blank` is required; fewer than 2 blocks, a zero
+    // size or a region that wraps are refused.
+    for broken in 0..8 {
+        let mut bad = dev.ops(0, 8, 1);
+        match broken {
+            0 => bad.read = None,
+            1 => bad.prog = None,
+            2 => bad.erase = None,
+            3 => bad.sync = None,
+            4 => bad.blocks = 1,
+            5 => bad.prog_size = 0,
+            6 => bad.block_size = 0,
+            _ => {
+                bad.first_block = u32::MAX;
+                bad.blocks = 2;
+            }
+        }
+        let mut platform = role_platform(&mut seed, 2);
+        platform.journal_nor = &bad;
+        assert_eq!(init(&platform, &mut c), MK_ERR_ARG, "case {broken}");
+    }
+
+    // A block too small for a record and a failing read are store
+    // failures, not argument errors.
+    let mut small = NorDev::new(8, 512);
+    let tiny = small.ops(0, 8, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &tiny;
+    assert_eq!(init(&platform, &mut c), MK_ERR_STORAGE);
+    dev.fail_reads = true;
+    let ok = dev.ops(0, 8, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &ok;
+    assert_eq!(init(&platform, &mut c), MK_ERR_STORAGE);
+
+    // Healthy again, and a failed init left no node behind to trip over.
+    dev.fail_reads = false;
+    assert_eq!(init(&platform, &mut c), MK_OK);
+}
+
+#[test]
+#[cfg(not(feature = "journal-nor"))]
+fn nor_journal_is_refused_when_the_library_is_built_without_it() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0355_0000_0003);
+    let mut dev = NorDev::new(8, 4096);
+    let nor = dev.ops(0, 8, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &nor;
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    // SAFETY: valid platform and pointer.
+    assert_eq!(
+        unsafe { mk_init(0, MK_ABI_MINOR, &platform, &mut c) },
+        MK_ERR_ARG
     );
 }
