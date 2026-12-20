@@ -2032,6 +2032,135 @@ fn read_events_read_failure_keeps_the_stream_for_a_later_poll() {
     assert!(h.s.poll().is_none());
 }
 
+/// Reads fail for as long as `fail_read` is set; a reset fails while
+/// `fail_reset` is.
+struct StuckJournal {
+    inner: VecJournal,
+    fail_reset: Rc<Cell<bool>>,
+}
+
+impl JournalStore for StuckJournal {
+    fn len(&mut self, file: u8) -> Result<u32, ()> {
+        self.inner.len(file)
+    }
+    fn read(&mut self, file: u8, off: u32, buf: &mut [u8]) -> Result<(), ()> {
+        self.inner.read(file, off, buf)
+    }
+    fn append(&mut self, file: u8, bytes: &[u8]) -> Result<(), ()> {
+        self.inner.append(file, bytes)
+    }
+    fn reset(&mut self, file: u8) -> Result<(), ()> {
+        if self.fail_reset.get() {
+            return Err(());
+        }
+        self.inner.reset(file)
+    }
+}
+
+#[test]
+fn read_events_read_that_keeps_failing_ends_in_gap() {
+    let (j, fail) = flaky_journal(64 * 1024, 0x5eed_0355_0000_0001);
+    for e in [b"one".as_slice(), b"two", b"three"] {
+        j.append(e).unwrap();
+    }
+    let old = j.info();
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    h.hello(0, 1, Transport::Serial, 173);
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, old.id, 1),
+    );
+    assert_eq!(r[3], OK);
+    assert_eq!(h.s.faults() & 2, 0);
+    fail.set(true);
+    // Three failed reads of the same event are retried; the fourth ends the
+    // journal.
+    for _ in 0..3 {
+        assert!(h.s.poll().is_none());
+        assert_eq!(j.info().id, old.id, "still the same journal");
+    }
+    assert!(h.s.poll().is_none());
+    let now = j.info();
+    assert_ne!(now.id, old.id, "a new journal");
+    assert_eq!((now.first, now.next), (0, 0));
+    assert_ne!(
+        h.s.faults() & 2,
+        0,
+        "journal fault bit shows until the app reads"
+    );
+    fail.set(false);
+    // The stream does not run on under the old cursor: nothing is pushed,
+    // even for an event of the new journal, until the app asks again.
+    j.append(b"fresh").unwrap();
+    assert!(h.s.poll().is_none());
+    let r = send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(2, old.id, 1),
+    );
+    assert_eq!(r[3], GAP, "the old ID with the old cursor is a GAP");
+    assert_eq!(h.s.faults() & 2, 0, "the app has heard GAP");
+    let (seq, data) = next_pushed_event(&mut h, 173);
+    assert_eq!((seq, data.as_slice()), (0, b"fresh".as_slice()));
+}
+
+#[test]
+fn read_failure_that_cannot_restart_shows_the_journal_fault() {
+    let flag = Rc::new(Cell::new(false));
+    let fail_reset = Rc::new(Cell::new(false));
+    let mut rng = Xorshift(0x5eed_0355_0000_0002);
+    let j = JournalHandle::open(
+        Box::new(StuckJournal {
+            inner: VecJournal {
+                files: [Vec::new(), Vec::new()],
+                fail_read: Some(flag.clone()),
+            },
+            fail_reset: fail_reset.clone(),
+        }),
+        64 * 1024,
+        &mut rng,
+    )
+    .unwrap();
+    j.append(b"one").unwrap();
+    let old = j.info();
+    let mut h = H::new(Config {
+        depot: false,
+        espnow: false,
+        member: true,
+    });
+    h.s.set_journal(j.clone());
+    h.hello(0, 1, Transport::Serial, 173);
+    send_rx(
+        &mut h,
+        0,
+        1,
+        Transport::Serial,
+        &read_events_frame(1, old.id, 0),
+    );
+    flag.set(true);
+    fail_reset.set(true);
+    for _ in 0..4 {
+        assert!(h.s.poll().is_none());
+    }
+    assert_ne!(h.s.faults() & 2, 0, "fault bit while the restart fails");
+    // The device comes back: the next run of failures restarts the journal.
+    fail_reset.set(false);
+    for _ in 0..4 {
+        assert!(h.s.poll().is_none());
+    }
+    assert_ne!(j.info().id, old.id);
+}
+
 // ---- client ops 0x02 to 0x06 and the event reader (S11) ----
 
 use crate::proto::client::{

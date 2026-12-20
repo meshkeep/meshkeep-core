@@ -23,9 +23,12 @@
 pub mod client;
 pub mod client_events;
 pub mod journal;
+pub mod journal_nor;
 pub mod pbkdf2;
 mod writer;
 
+#[cfg(test)]
+mod journal_nor_tests;
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
@@ -40,6 +43,8 @@ use core::cell::RefCell;
 use rand_core::{CryptoRng, RngCore};
 
 use self::journal::{Journal, JournalStore};
+use self::journal_nor::{NorJournal, NorRegion};
+use crate::depot::blockstore::Storage;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -114,6 +119,9 @@ pub const MAX_TRANSFER: u16 = 1024;
 /// Most bytes one chunked transfer may carry here: a `CONFIGURE` kind byte
 /// and a record of up to `MAX_TRANSFER`.
 const TRANSFER_CAP: usize = 1 + MAX_TRANSFER as usize;
+
+/// Failed reads of one event in a row that end a stream's journal.
+const STREAM_READ_TRIES: u8 = 4;
 
 pub const OP_HELLO: u8 = 0x01;
 pub const OP_STATUS: u8 = 0x02;
@@ -245,9 +253,24 @@ pub struct JournalInfo {
     pub next: u32,
 }
 
+enum Engine {
+    /// Two files on a filesystem, or the host's.
+    Files {
+        journal: Journal,
+        store: Box<dyn JournalStore>,
+    },
+    /// A ring of erase blocks on raw NOR flash.
+    Nor {
+        journal: NorJournal,
+        dev: Box<dyn Storage>,
+    },
+}
+
 struct JournalInner {
-    journal: Journal,
-    store: Box<dyn JournalStore>,
+    engine: Engine,
+    /// The ID a restart takes: drawn from the injected generator at open,
+    /// then stepped.
+    spare_id: u32,
 }
 
 /// A shared handle to the event journal: the server reads pushes from it and
@@ -273,30 +296,79 @@ impl JournalHandle {
     ) -> Result<Self, ()> {
         let mut store = store;
         let journal = Journal::open(store.as_mut(), size_bytes, rng)?;
+        let spare_id = rng.next_u32();
         Ok(Self {
-            inner: Rc::new(RefCell::new(JournalInner { journal, store })),
+            inner: Rc::new(RefCell::new(JournalInner {
+                engine: Engine::Files { journal, store },
+                spare_id,
+            })),
+        })
+    }
+
+    /// Opens the journal on raw NOR flash over `region` of `dev`. See
+    /// [`NorJournal::open`].
+    #[inline(never)]
+    pub fn open_nor(
+        dev: Box<dyn Storage>,
+        region: NorRegion,
+        rng: &mut impl RngCore,
+    ) -> Result<Self, ()> {
+        let mut dev = dev;
+        let journal = NorJournal::open(dev.as_mut(), region, rng)?;
+        let spare_id = rng.next_u32();
+        Ok(Self {
+            inner: Rc::new(RefCell::new(JournalInner {
+                engine: Engine::Nor { journal, dev },
+                spare_id,
+            })),
         })
     }
 
     pub fn info(&self) -> JournalInfo {
         let inner = self.inner.borrow();
-        JournalInfo {
-            id: inner.journal.id(),
-            first: inner.journal.first(),
-            next: inner.journal.next(),
-        }
+        let (id, first, next) = match &inner.engine {
+            Engine::Files { journal, .. } => (journal.id(), journal.first(), journal.next()),
+            Engine::Nor { journal, .. } => (journal.id(), journal.first(), journal.next()),
+        };
+        JournalInfo { id, first, next }
     }
 
     pub fn append(&self, event: &[u8]) -> Result<u32, ()> {
         let mut inner = self.inner.borrow_mut();
-        let JournalInner { journal, store } = &mut *inner;
-        journal.append(store.as_mut(), event)
+        match &mut inner.engine {
+            Engine::Files { journal, store } => journal.append(store.as_mut(), event),
+            Engine::Nor { journal, dev } => journal.append(dev.as_mut(), event),
+        }
     }
 
     pub fn read(&self, sequence: u32, out: &mut [u8]) -> Result<Option<usize>, ()> {
         let mut inner = self.inner.borrow_mut();
-        let JournalInner { journal, store } = &mut *inner;
-        journal.read(store.as_mut(), sequence, out)
+        match &mut inner.engine {
+            Engine::Files { journal, store } => journal.read(store.as_mut(), sequence, out),
+            Engine::Nor { journal, dev } => journal.read(dev.as_mut(), sequence, out),
+        }
+    }
+
+    /// Starts a new journal: a new ID and sequences from 0, every held event
+    /// dropped. The server does this when events cannot be read.
+    pub fn restart(&self) -> Result<(), ()> {
+        let mut inner = self.inner.borrow_mut();
+        let mut id = inner.spare_id;
+        let cur = match &inner.engine {
+            Engine::Files { journal, .. } => journal.id(),
+            Engine::Nor { journal, .. } => journal.id(),
+        };
+        while id == 0 || id == cur {
+            id = id.wrapping_mul(0x9e37_79b9).wrapping_add(1);
+        }
+        let r = match &mut inner.engine {
+            Engine::Files { journal, store } => journal.restart(store.as_mut(), id),
+            Engine::Nor { journal, dev } => journal.restart(dev.as_mut(), id),
+        };
+        if r.is_ok() {
+            inner.spare_id = id.wrapping_mul(0x9e37_79b9).wrapping_add(1);
+        }
+        r
     }
 }
 
@@ -415,6 +487,9 @@ struct Session {
     transfer: Option<Transfer>,
     /// Next journal sequence to push, once `READ_EVENTS` has started a stream.
     stream: Option<u32>,
+    /// The journal was restarted under this session's stream: it gets no
+    /// events until it sends `READ_EVENTS` and hears `GAP`.
+    stale: bool,
 }
 
 struct Push {
@@ -464,6 +539,10 @@ pub struct Server {
     member_settled: bool,
     /// The event journal, once the host attached one.
     journal: Option<JournalHandle>,
+    /// The sequence a stream read keeps failing on, and how many times in a row.
+    read_fails: Option<(u32, u8)>,
+    /// A restart of the journal after failed reads has not succeeded yet.
+    read_fault: bool,
     /// The event currently being pushed, one part per poll.
     push: Option<Push>,
 }
@@ -540,6 +619,8 @@ impl Server {
             saw_unix: false,
             member_settled: true,
             journal: None,
+            read_fails: None,
+            read_fault: false,
             push: None,
         }
     }
@@ -680,6 +761,7 @@ impl Server {
     /// row.
     pub fn faults(&self) -> u8 {
         u8::from(self.writer.fault())
+            | (u8::from(self.read_fault || self.sessions.iter().any(|s| s.stale)) << 1)
     }
 
     /// The client's connection ended, its DTR dropped, it sent a stock
@@ -776,6 +858,8 @@ impl Server {
         let mut data = alloc::vec![0u8; MAX_TRANSFER as usize];
         match journal.read(seq, &mut data) {
             Ok(Some(len)) => {
+                self.read_fails = None;
+                self.read_fault = false;
                 data.truncate(len);
                 if let Some(s) = self.sessions.get_mut(idx) {
                     s.stream = Some(seq.wrapping_add(1));
@@ -806,7 +890,38 @@ impl Server {
             Ok(None) | Err(()) => {
                 // Leave the stream cursor where it is and retry on a later
                 // poll, so a transient read failure does not stop the stream.
+                // A read that keeps failing ends the journal instead.
+                self.stream_read_failed(&journal, seq);
                 false
+            }
+        }
+    }
+
+    /// A read of `seq` for a stream failed. After [`STREAM_READ_TRIES`] in a
+    /// row on the same sequence the journal is restarted with a new ID, so
+    /// the next `READ_EVENTS` from any app is answered `GAP`, and every
+    /// stream stops until its app asks again. The journal fault bit shows
+    /// from the failed restart, or from the restart until each affected
+    /// session has read again.
+    fn stream_read_failed(&mut self, journal: &JournalHandle, seq: u32) {
+        let n = match self.read_fails {
+            Some((s, n)) if s == seq => n.saturating_add(1),
+            _ => 1,
+        };
+        if n < STREAM_READ_TRIES {
+            self.read_fails = Some((seq, n));
+            return;
+        }
+        self.read_fails = None;
+        if journal.restart().is_err() {
+            self.read_fault = true;
+            return;
+        }
+        self.read_fault = false;
+        self.push = None;
+        for s in self.sessions.iter_mut() {
+            if s.stream.take().is_some() {
+                s.stale = true;
             }
         }
     }
@@ -1093,6 +1208,7 @@ impl Server {
                 last_depot_op: 0,
                 transfer: None,
                 stream: None,
+                stale: false,
             }),
         }
         let h = backend.hello();
@@ -1153,6 +1269,7 @@ impl Server {
         }
         if let Some(s) = self.session(client) {
             s.stream = Some(from);
+            s.stale = false;
         }
         let mut b = Vec::with_capacity(8);
         b.extend_from_slice(&info.first.to_le_bytes());

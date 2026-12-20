@@ -1,0 +1,736 @@
+//! The event journal on raw NOR flash (meshkeep-spec `docs/companion-protocol.md`,
+//! "Journal on NOR flash").
+//!
+//! The region is a ring of erase blocks, one journal segment per block. A
+//! segment starts with the file header of [`super::journal`] (magic `MKJ`,
+//! version, journal ID, first sequence in the segment, CRC-32), padded to the
+//! program unit, then records in the same format, each padded to the program
+//! unit. Nothing is ever programmed over non-blank flash: a block is erased
+//! before its header is written, and records go one after another into blank
+//! flash.
+//!
+//! The durable end of the journal is found by scanning: segments with a valid
+//! header are ordered by first sequence and must chain (each starts where the
+//! one before it ends); records are walked and CRC-checked. A cut leaves at
+//! most one damaged record, at the end of the newest segment. Such a segment
+//! is sealed: it keeps its valid records, takes no more, and the next append
+//! opens a new segment. A block that was being erased or headed when power
+//! went is not in the chain; an older segment whose erase was cut leaves a
+//! break in the chain, and it and everything before it are dropped (the ring
+//! was evicting them). Damage anywhere else, beyond what one torn record can
+//! leave, starts a new journal with a new ID.
+//!
+//! Ordering of writes: an append is one program and a sync. A new segment is
+//! an erase (if the block is not blank), a header program and sync, then the
+//! append. An evicted segment leaves the in-memory chain before its erase
+//! begins. A new journal erases oldest segment first and writes its header
+//! last, so a cut part way never leaves newer events without the older ones
+//! still being the end of a consistent journal.
+//!
+//! Memory: one 16-byte entry per erase block in the region, plus one
+//! allocation per record written.
+
+#![allow(clippy::result_unit_err)]
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rand_core::RngCore;
+
+use super::journal::{
+    HEADER_LEN, MAX_EVENT, MAX_RECORD, RECORD_OVERHEAD, encode_record, header_bytes, le16, le32,
+    parse_header,
+};
+use crate::depot::blockstore::{Storage, crc_update};
+
+/// The erase blocks the journal owns: `blocks` consecutive blocks from
+/// `first_block`. At least 2; each must hold a header and one largest record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NorRegion {
+    pub first_block: u32,
+    pub blocks: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Known blank: can be headed without an erase.
+    Free,
+    /// Holds something that is not in the chain: erase before use.
+    Dirty,
+    /// A segment of the journal.
+    Live,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Seg {
+    state: State,
+    /// Takes no more records (full, or its tail may hold a torn record).
+    sealed: bool,
+    first: u32,
+    count: u32,
+    /// Offset just past the last valid record.
+    end: u32,
+}
+
+impl Seg {
+    const fn free() -> Self {
+        Self {
+            state: State::Free,
+            sealed: false,
+            first: 0,
+            count: 0,
+            end: 0,
+        }
+    }
+    const fn dirty() -> Self {
+        Self {
+            state: State::Dirty,
+            ..Self::free()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Hint {
+    seq: u32,
+    seg: usize,
+    off: u32,
+}
+
+/// The event journal over a [`NorRegion`]. The same operations as
+/// [`super::journal::Journal`], with the device passed to each call.
+#[derive(Clone, Debug)]
+pub struct NorJournal {
+    id: u32,
+    region: NorRegion,
+    block_size: u32,
+    unit: u32,
+    /// Header size padded to the program unit.
+    hdr: u32,
+    segs: Vec<Seg>,
+    /// Segment receiving the next record, if it can still take one.
+    cur: Option<usize>,
+    next_seq: u32,
+    hint: Option<Hint>,
+    fault: bool,
+}
+
+fn map<T, E>(r: Result<T, E>) -> Result<T, ()> {
+    r.map_err(|_| ())
+}
+
+impl NorJournal {
+    fn pad(&self, n: u32) -> u32 {
+        n.div_ceil(self.unit) * self.unit
+    }
+
+    fn block(&self, i: usize) -> u32 {
+        self.region.first_block + i as u32
+    }
+
+    /// Opens the journal on `dev`. A recoverable state is recovered as it is,
+    /// including a torn last record; anything else starts a new journal with
+    /// an ID drawn from `rng` and sequences from 0. Fails only for a region
+    /// the device cannot hold or a device error.
+    pub fn open<S: Storage + ?Sized>(
+        dev: &mut S,
+        region: NorRegion,
+        rng: &mut impl RngCore,
+    ) -> Result<Self, ()> {
+        let g = dev.geometry();
+        let unit = g.prog_size;
+        let end = region.first_block.checked_add(region.blocks).ok_or(())?;
+        if region.blocks < 2 || end > g.block_count || unit == 0 {
+            return Err(());
+        }
+        let mut this = Self {
+            id: 0,
+            region,
+            block_size: g.block_size,
+            unit,
+            hdr: 0,
+            segs: vec![Seg::dirty(); region.blocks as usize],
+            cur: None,
+            next_seq: 0,
+            hint: None,
+            fault: false,
+        };
+        this.hdr = this.pad(HEADER_LEN);
+        let span = this.pad(MAX_RECORD);
+        if this.block_size < this.hdr + span || !this.block_size.is_multiple_of(unit) {
+            return Err(());
+        }
+        let mut seen = Vec::new();
+        if this.recover(dev, &mut seen)? {
+            return Ok(this);
+        }
+        let mut id = rng.next_u32();
+        while id == 0 || seen.contains(&id) {
+            id = rng.next_u32();
+        }
+        this.create(dev, id)?;
+        Ok(this)
+    }
+
+    /// Reads headers and scans segments. `Ok(true)` when the journal is
+    /// recovered; `Ok(false)` when a new one must be made. `seen` collects
+    /// the journal IDs found.
+    fn recover<S: Storage + ?Sized>(
+        &mut self,
+        dev: &mut S,
+        seen: &mut Vec<u32>,
+    ) -> Result<bool, ()> {
+        struct Cand {
+            i: usize,
+            first: u32,
+            count: u32,
+            end: u32,
+        }
+        let n = self.segs.len();
+        let mut cands: Vec<Cand> = Vec::new();
+        for i in 0..n {
+            let mut h = [0u8; HEADER_LEN as usize];
+            map(dev.read(self.block(i), 0, &mut h))?;
+            if let Some((id, first)) = parse_header(&h) {
+                seen.push(id);
+                cands.push(Cand {
+                    i,
+                    first,
+                    count: 0,
+                    end: 0,
+                });
+            }
+        }
+        if cands.is_empty() {
+            self.classify_rest(dev, &[])?;
+            return Ok(false);
+        }
+        // Remember the headers' order for the erase order of a new journal.
+        for c in &cands {
+            self.segs[c.i] = Seg {
+                state: State::Dirty,
+                sealed: true,
+                first: c.first,
+                count: 0,
+                end: 0,
+            };
+        }
+        let id = seen[0];
+        if seen.iter().any(|&x| x != id) {
+            return Ok(false);
+        }
+        for c in cands.iter_mut() {
+            let (count, end) = self.scan(dev, c.i, id, c.first)?;
+            c.count = count;
+            c.end = end;
+        }
+        let mut newest = 0;
+        for k in 1..cands.len() {
+            if (cands[k].first.wrapping_sub(cands[newest].first) as i32) > 0 {
+                newest = k;
+            }
+        }
+        let nf = cands[newest].first;
+        cands.sort_by_key(|c| (nf.wrapping_sub(c.first), core::cmp::Reverse(c.count)));
+        let mut chain: Vec<usize> = Vec::new();
+        let mut dropped: Vec<usize> = Vec::new();
+        let mut broken = false;
+        for (k, c) in cands.iter().enumerate() {
+            if broken {
+                dropped.push(c.i);
+                continue;
+            }
+            if k == 0 {
+                chain.push(k);
+                continue;
+            }
+            let tail = &cands[*chain.last().unwrap_or(&0)];
+            if c.first == tail.first {
+                if c.count == 0 {
+                    dropped.push(c.i);
+                    continue;
+                }
+                return Ok(false);
+            }
+            if c.first.wrapping_add(c.count) == tail.first {
+                chain.push(k);
+            } else {
+                broken = true;
+                dropped.push(c.i);
+            }
+        }
+        // The newest segment: a tail past its last record must be one torn
+        // record at most.
+        let (ni, nend, ncount) = (cands[0].i, cands[0].end, cands[0].count);
+        let mut sealed = false;
+        if nend < self.block_size {
+            let rest = self.block_size - nend;
+            if !map(dev.blank(self.block(ni), nend, rest))? {
+                let lim = nend.saturating_add(self.pad(MAX_RECORD));
+                if lim < self.block_size
+                    && !map(dev.blank(self.block(ni), lim, self.block_size - lim))?
+                {
+                    return Ok(false);
+                }
+                sealed = true;
+            }
+        } else {
+            sealed = true;
+        }
+        let mut live: Vec<usize> = chain.clone();
+        let mut cur = Some(ni);
+        let mut empty_next = None;
+        if sealed && ncount == 0 {
+            empty_next = Some(cands[0].first);
+            dropped.push(ni);
+            live.remove(0);
+            cur = None;
+        }
+        if sealed {
+            cur = None;
+        }
+        self.segs.iter_mut().for_each(|s| *s = Seg::dirty());
+        let mut kept = Vec::new();
+        for &k in &live {
+            let c = &cands[k];
+            self.segs[c.i] = Seg {
+                state: State::Live,
+                sealed: true,
+                first: c.first,
+                count: c.count,
+                end: c.end,
+            };
+            kept.push(c.i);
+        }
+        if let Some(i) = cur {
+            self.segs[i].sealed = false;
+        }
+        self.next_seq = match (empty_next, live.first()) {
+            (Some(n), _) => n,
+            (None, Some(&k)) => cands[k].first.wrapping_add(cands[k].count),
+            (None, None) => 0,
+        };
+        self.id = id;
+        self.cur = cur;
+        self.classify_rest(dev, &kept)?;
+        Ok(true)
+    }
+
+    /// Marks every block outside `kept` Free if blank, else Dirty.
+    fn classify_rest<S: Storage + ?Sized>(
+        &mut self,
+        dev: &mut S,
+        kept: &[usize],
+    ) -> Result<(), ()> {
+        for i in 0..self.segs.len() {
+            if kept.contains(&i) {
+                continue;
+            }
+            let first = self.segs[i].first;
+            let blank = map(dev.blank(self.block(i), 0, self.block_size))?;
+            self.segs[i] = if blank {
+                Seg::free()
+            } else {
+                Seg {
+                    first,
+                    ..Seg::dirty()
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// Counts valid records in segment `i` and returns the offset past the
+    /// last one.
+    fn scan<S: Storage + ?Sized>(
+        &self,
+        dev: &mut S,
+        i: usize,
+        id: u32,
+        first: u32,
+    ) -> Result<(u32, u32), ()> {
+        let mut off = self.hdr;
+        let mut count = 0u32;
+        let mut expect = first;
+        while let Some(l) = self.record_at(dev, i, off, id, expect)? {
+            off += self.pad(l);
+            count += 1;
+            expect = expect.wrapping_add(1);
+        }
+        Ok((count, off))
+    }
+
+    /// The length of the valid record for sequence `expect` at `off` in
+    /// segment `i`, or `None` if what is there is not one.
+    fn record_at<S: Storage + ?Sized>(
+        &self,
+        dev: &mut S,
+        i: usize,
+        off: u32,
+        id: u32,
+        expect: u32,
+    ) -> Result<Option<u32>, ()> {
+        let blk = self.block(i);
+        if self.block_size.saturating_sub(off) < RECORD_OVERHEAD {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 6];
+        map(dev.read(blk, off, &mut hdr))?;
+        let l = u32::from(le16(&hdr, 0));
+        if !(RECORD_OVERHEAD..=MAX_RECORD).contains(&l)
+            || l > self.block_size - off
+            || le32(&hdr, 2) != expect
+        {
+            return Ok(None);
+        }
+        let mut c = crc_update(0, &id.to_le_bytes());
+        c = crc_update(c, &hdr);
+        let mut at = off + 6;
+        let mut left = l - RECORD_OVERHEAD;
+        let mut chunk = [0u8; 64];
+        while left > 0 {
+            let n = core::cmp::min(left, chunk.len() as u32) as usize;
+            map(dev.read(blk, at, &mut chunk[..n]))?;
+            c = crc_update(c, &chunk[..n]);
+            at += n as u32;
+            left -= n as u32;
+        }
+        let mut crc_b = [0u8; 4];
+        map(dev.read(blk, at, &mut crc_b))?;
+        if c != le32(&crc_b, 0) {
+            return Ok(None);
+        }
+        Ok(Some(l))
+    }
+
+    /// Makes a new journal `id` from sequence 0: every block that is not
+    /// blank is erased, oldest segment first, then block 0 gets its header.
+    fn create<S: Storage + ?Sized>(&mut self, dev: &mut S, id: u32) -> Result<(), ()> {
+        let n = self.segs.len();
+        self.cur = None;
+        self.hint = None;
+        // Reference for ordering: the newest first sequence known.
+        let mut reference = self.next_seq;
+        for s in &self.segs {
+            if s.state != State::Free && (s.first.wrapping_sub(reference) as i32) > 0 {
+                reference = s.first;
+            }
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        // Blocks with no known header have first 0 and sort among the oldest
+        // only by luck; erasing them first is harmless either way, so the
+        // key puts the unknown first and then oldest to newest.
+        order.sort_by_key(|&i| {
+            let s = &self.segs[i];
+            let known = s.state == State::Live || s.sealed;
+            if known {
+                core::cmp::Reverse(reference.wrapping_sub(s.first) as u64)
+            } else {
+                core::cmp::Reverse(u64::MAX)
+            }
+        });
+        for &i in &order {
+            let blank = map(dev.blank(self.block(i), 0, self.block_size))?;
+            if !blank {
+                self.segs[i] = Seg::dirty();
+                map(dev.erase(self.block(i)))?;
+            }
+            self.segs[i] = Seg::free();
+        }
+        self.id = id;
+        self.next_seq = 0;
+        self.write_header(dev, 0, 0)?;
+        self.cur = Some(0);
+        Ok(())
+    }
+
+    /// Writes the header of a new segment in free block `i` and makes it
+    /// durable. On failure the block is left Dirty.
+    fn write_header<S: Storage + ?Sized>(
+        &mut self,
+        dev: &mut S,
+        i: usize,
+        first: u32,
+    ) -> Result<(), ()> {
+        let mut buf = vec![0xffu8; self.hdr as usize];
+        buf[..HEADER_LEN as usize].copy_from_slice(&header_bytes(self.id, first));
+        self.segs[i] = Seg::dirty();
+        map(dev.prog(self.block(i), 0, &buf))?;
+        map(dev.sync())?;
+        self.segs[i] = Seg {
+            state: State::Live,
+            sealed: false,
+            first,
+            count: 0,
+            end: self.hdr,
+        };
+        Ok(())
+    }
+
+    /// Journal ID; changes whenever a new journal is created.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Oldest sequence the journal still holds.
+    pub fn first(&self) -> u32 {
+        let mut best: Option<&Seg> = None;
+        for s in &self.segs {
+            if s.state == State::Live && s.count > 0 {
+                let older = match best {
+                    None => true,
+                    Some(b) => {
+                        self.next_seq.wrapping_sub(s.first) > self.next_seq.wrapping_sub(b.first)
+                    }
+                };
+                if older {
+                    best = Some(s);
+                }
+            }
+        }
+        best.map_or(self.next_seq, |s| s.first)
+    }
+
+    /// Next sequence an append will use.
+    pub fn next(&self) -> u32 {
+        self.next_seq
+    }
+
+    /// True after a device operation failed, until an append succeeds.
+    pub fn fault(&self) -> bool {
+        self.fault
+    }
+
+    /// Starts a new journal with `id`: all events are dropped and sequences
+    /// restart at 0. `id` must be non-zero and differ from the current ID.
+    pub fn restart<S: Storage + ?Sized>(&mut self, dev: &mut S, id: u32) -> Result<(), ()> {
+        match self.create(dev, id) {
+            Ok(()) => {
+                self.fault = false;
+                Ok(())
+            }
+            Err(()) => {
+                self.fault = true;
+                // Forget what the segments held: the flash is mid-erase.
+                for s in self.segs.iter_mut() {
+                    if s.state == State::Live {
+                        *s = Seg::dirty();
+                    }
+                }
+                self.cur = None;
+                self.next_seq = 0;
+                self.id = id;
+                Err(())
+            }
+        }
+    }
+
+    /// Appends `event`, returning its sequence. On a device failure the
+    /// journal keeps the same next sequence, the damaged tail is sealed and
+    /// [`Self::fault`] is set until a later append succeeds.
+    pub fn append<S: Storage + ?Sized>(&mut self, dev: &mut S, event: &[u8]) -> Result<u32, ()> {
+        if event.len() > MAX_EVENT {
+            return Err(());
+        }
+        let seq = self.next_seq;
+        let mut rec = encode_record(self.id, seq, event);
+        let stride = self.pad(rec.len() as u32);
+        rec.resize(stride as usize, 0xff);
+        let fits = self
+            .cur
+            .is_some_and(|c| self.segs[c].end + stride <= self.block_size);
+        if !fits && let Err(()) = self.open_segment(dev, seq) {
+            self.fault = true;
+            return Err(());
+        }
+        let Some(c) = self.cur else {
+            self.fault = true;
+            return Err(());
+        };
+        let off = self.segs[c].end;
+        if map(dev.prog(self.block(c), off, &rec))
+            .and_then(|()| map(dev.sync()))
+            .is_err()
+        {
+            // The tail may hold part of the record: take no more there.
+            self.seal_cur();
+            self.fault = true;
+            return Err(());
+        }
+        let s = &mut self.segs[c];
+        s.end += stride;
+        s.count += 1;
+        self.next_seq = seq.wrapping_add(1);
+        self.fault = false;
+        Ok(seq)
+    }
+
+    /// The current segment may hold a torn tail: it is sealed, or, if it
+    /// holds nothing, left for erasure.
+    fn seal_cur(&mut self) {
+        if let Some(c) = self.cur.take() {
+            if self.segs[c].count == 0 {
+                self.segs[c] = Seg::dirty();
+            } else {
+                self.segs[c].sealed = true;
+            }
+        }
+    }
+
+    /// Opens a new segment starting at `first`: a free block, else a dirty
+    /// one, else the oldest segment is evicted. The new segment is current.
+    fn open_segment<S: Storage + ?Sized>(&mut self, dev: &mut S, first: u32) -> Result<(), ()> {
+        self.seal_cur();
+        let pick = self
+            .segs
+            .iter()
+            .position(|s| s.state == State::Free)
+            .or_else(|| self.segs.iter().position(|s| s.state == State::Dirty));
+        let i = match pick {
+            Some(i) => i,
+            None => {
+                let mut oldest = 0;
+                for k in 1..self.segs.len() {
+                    if self.next_seq.wrapping_sub(self.segs[k].first)
+                        > self.next_seq.wrapping_sub(self.segs[oldest].first)
+                    {
+                        oldest = k;
+                    }
+                }
+                // Out of the chain before the erase starts.
+                self.segs[oldest] = Seg::dirty();
+                if self.hint.is_some_and(|h| h.seg == oldest) {
+                    self.hint = None;
+                }
+                oldest
+            }
+        };
+        if self.segs[i].state == State::Dirty {
+            if self.hint.is_some_and(|h| h.seg == i) {
+                self.hint = None;
+            }
+            map(dev.erase(self.block(i)))?;
+            self.segs[i] = Seg::free();
+        }
+        self.write_header(dev, i, first)?;
+        self.cur = Some(i);
+        Ok(())
+    }
+
+    /// Reads the event at `sequence` into `out`, returning its length.
+    /// `Ok(None)` when the journal does not hold that sequence.
+    pub fn read<S: Storage + ?Sized>(
+        &mut self,
+        dev: &mut S,
+        sequence: u32,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, ()> {
+        let first = self.first();
+        let held = self.next_seq.wrapping_sub(first);
+        if sequence.wrapping_sub(first) >= held {
+            return Ok(None);
+        }
+        let (seg, off) = self.locate(dev, sequence)?;
+        self.read_at(dev, seg, off, sequence, out)
+    }
+
+    fn locate<S: Storage + ?Sized>(
+        &mut self,
+        dev: &mut S,
+        sequence: u32,
+    ) -> Result<(usize, u32), ()> {
+        if let Some(h) = self.hint
+            && h.seq == sequence
+            && self.segs[h.seg].state == State::Live
+            && h.off < self.segs[h.seg].end
+        {
+            return Ok((h.seg, h.off));
+        }
+        let Some(seg) = self.segs.iter().position(|s| {
+            s.state == State::Live && s.count > 0 && sequence.wrapping_sub(s.first) < s.count
+        }) else {
+            self.fault = true;
+            return Err(());
+        };
+        let meta = self.segs[seg];
+        let mut off = self.hdr;
+        let mut left = sequence.wrapping_sub(meta.first);
+        let mut expect = meta.first;
+        while left > 0 {
+            let mut hdr = [0u8; 6];
+            if meta.end.saturating_sub(off) < RECORD_OVERHEAD
+                || dev.read(self.block(seg), off, &mut hdr).is_err()
+            {
+                self.fault = true;
+                return Err(());
+            }
+            let l = u32::from(le16(&hdr, 0));
+            if !(RECORD_OVERHEAD..=MAX_RECORD).contains(&l)
+                || l > meta.end - off
+                || le32(&hdr, 2) != expect
+            {
+                self.fault = true;
+                return Err(());
+            }
+            off += self.pad(l);
+            expect = expect.wrapping_add(1);
+            left -= 1;
+        }
+        Ok((seg, off))
+    }
+
+    fn read_at<S: Storage + ?Sized>(
+        &mut self,
+        dev: &mut S,
+        seg: usize,
+        off: u32,
+        sequence: u32,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, ()> {
+        let end = self.segs[seg].end;
+        let blk = self.block(seg);
+        if end.saturating_sub(off) < RECORD_OVERHEAD {
+            self.fault = true;
+            return Err(());
+        }
+        let mut hdr = [0u8; 6];
+        if dev.read(blk, off, &mut hdr).is_err() {
+            self.fault = true;
+            return Err(());
+        }
+        let l = u32::from(le16(&hdr, 0));
+        if !(RECORD_OVERHEAD..=MAX_RECORD).contains(&l)
+            || l > end - off
+            || le32(&hdr, 2) != sequence
+        {
+            self.fault = true;
+            return Err(());
+        }
+        let ev_len = (l - RECORD_OVERHEAD) as usize;
+        if out.len() < ev_len {
+            return Err(());
+        }
+        if ev_len > 0 && dev.read(blk, off + 6, &mut out[..ev_len]).is_err() {
+            self.fault = true;
+            return Err(());
+        }
+        let mut crc_b = [0u8; 4];
+        if dev.read(blk, off + 6 + ev_len as u32, &mut crc_b).is_err() {
+            self.fault = true;
+            return Err(());
+        }
+        let mut c = crc_update(0, &self.id.to_le_bytes());
+        c = crc_update(c, &hdr);
+        c = crc_update(c, &out[..ev_len]);
+        if c != le32(&crc_b, 0) {
+            self.fault = true;
+            return Err(());
+        }
+        self.hint = Some(Hint {
+            seq: sequence.wrapping_add(1),
+            seg,
+            off: off + self.pad(l),
+        });
+        Ok(Some(ev_len))
+    }
+}
