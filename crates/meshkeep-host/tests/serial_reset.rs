@@ -22,7 +22,7 @@ async fn reset_pulse_uses_the_open_handle_where_a_second_open_is_busy() {
 
     // A second open of the port, which the old pulse did, is refused.
     let second = tokio_serial::new(&path, meshkeep_companion::SERIAL_BAUD).open_native_async();
-    let busy = io::Error::from(second.err().expect("second open of the port is exclusive"));
+    let busy = io::Error::from(second.expect_err("second open of the port is exclusive"));
     // serialport keeps no errno, only a coarse kind; the busy open and the ioctl refusal differ.
     assert_eq!(busy.kind(), io::ErrorKind::NotFound);
 
