@@ -17,7 +17,8 @@
 //! With `--rts-seed <seed>`, and a node on a serial line, the stream runs for a
 //! seeded offset in milliseconds and the radio is reset over the serial RTS
 //! line mid-stream (DTR low, RTS high for 100 ms, RTS low), as the S19 reset
-//! trials did. Without a seed or a serial line, the radio is reset with
+//! trials did. On a native USB CDC port, where RTS resets nothing, the run is
+//! NOT RUN. Without a seed or a serial line, the radio is reset with
 //! `CMD_REBOOT` after 20 commands.
 
 use meshkeep_core::api::Event as ApiEvent;
@@ -37,6 +38,8 @@ pub const RTS_OFFSET_MIN_MS: u64 = 150;
 pub const RTS_OFFSET_MAX_MS: u64 = 2_500;
 /// How long RTS stays high during the hardware reset, as trial.py did.
 pub const RTS_HOLD_MS: u64 = 100;
+/// Why a native USB CDC port cannot run the RTS reset trial.
+pub const RTS_UNAVAILABLE: &str = "RTS reset not available on this port, use CMD_REBOOT";
 const STREAM_PUMP_MS: u64 = 20;
 const STREAM_MAX_COMMANDS: usize = 500;
 const REBOOT_FRAME: [u8; 7] = [19, b'r', b'e', b'b', b'o', b'o', b't'];
@@ -242,6 +245,10 @@ impl C3 {
     ) -> Result<Verdict, BenchError> {
         let mk = nodes.role(MKCOMPANION)?;
         nodes.note(format!("bench c3 run {}", self.run));
+        if self.rts_seed.is_some() && nodes.native_usb_cdc(mk) {
+            nodes.note(RTS_UNAVAILABLE);
+            return Ok(Verdict::NotRun(RTS_UNAVAILABLE.into()));
+        }
         let use_rts = self.rts_seed.is_some() && nodes.has_rts(mk);
         let rts_offset = self.rts_seed.map(seeded_offset_ms);
         match (self.rts_seed, rts_offset) {

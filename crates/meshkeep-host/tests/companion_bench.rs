@@ -1287,6 +1287,33 @@ async fn c3_rts_pulse_that_does_not_reset_is_inconclusive() {
 }
 
 #[tokio::test]
+async fn c3_rts_seed_on_a_native_usb_cdc_port_is_not_run_before_the_stream() {
+    let air = c3_air();
+    air.enable_native_usb_cdc("wio1");
+    let seed = 20_261_219u64;
+    let (r, notes) = go_c3_scn(
+        &air,
+        C3::new(RUN, invite()).with_rts_seed(seed),
+        "c3nativeusb",
+    )
+    .await;
+    let Outcome::Ran(Verdict::NotRun(why)) = r else {
+        panic!("{r:?}\n{notes}")
+    };
+    assert_eq!(why, c3::RTS_UNAVAILABLE, "{notes}");
+    let line = "RTS reset not available on this port, use CMD_REBOOT";
+    assert!(notes.contains(line), "{notes}");
+    assert!(
+        notes.find(line).unwrap() < notes.find("verdict:").unwrap(),
+        "{notes}"
+    );
+    assert!(!notes.contains("starting cursor"), "{notes}");
+    assert!(!notes.contains("ReportState"), "{notes}");
+    assert_eq!(air.rts_resets("wio1"), 0);
+    assert!(air.sent("wio1").iter().all(|f| f.first() != Some(&19)));
+}
+
+#[tokio::test]
 async fn c3_rts_seed_falls_back_to_cmd_reboot_without_a_serial_line() {
     let air = c3_air();
     let seed = 20_261_219u64;

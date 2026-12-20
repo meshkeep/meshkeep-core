@@ -7417,7 +7417,7 @@ fn command_send_one_part_and_seven_parts_at_f64() {
         assert_eq!(r, [0x50, 0x05, 0x40, 0x00]);
 
         // Longest text a long message carries: with the format 2 header
-        // the command is 374 bytes, seven parts at F = 64. With raptorq it
+        // the command is 374 bytes, seven parts at F = 64. With RaptorQ it
         // queues; without it the outbox answers OK and emits Refused TooLong.
         let text = "x".repeat(359);
         let cmd = send_cmd(Some(ha), FORMAT_2, &text);
