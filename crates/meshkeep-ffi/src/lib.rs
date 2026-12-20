@@ -662,6 +662,7 @@ unsafe fn check_journal(platform: *const mk_platform, size: usize) -> Result<(),
         let (Some(_), Some(_), Some(_), Some(_)) = (j.read, j.prog, j.erase, j.sync) else {
             return Err(MK_ERR_ARG);
         };
+        #[cfg(feature = "journal-nor")]
         if j.reset_pending.is_some() != j.set_reset_pending.is_some() {
             return Err(MK_ERR_ARG);
         }
