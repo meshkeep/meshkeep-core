@@ -624,6 +624,8 @@ typedef struct {
    Optional, added in ABI 0.10. The event journal on raw NOR flash, which
    survives a power cut at any point; NULL without one. The same rules as
    `journal` apply, and the two are exclusive: both set is `MK_ERR_ARG`.
+   A library built without its `journal-nor` feature (the nRF52 images)
+   refuses this field with `MK_ERR_ARG`.
    A failure to open is `MK_ERR_ARG` for a bad struct and
    `MK_ERR_STORAGE` for a block too small for a record or a device read
    error. The firmware answers `MK_ERR_STORAGE` by erasing the journal's
