@@ -19,7 +19,7 @@ typedef struct mk_core mk_core;
 /*
  ABI minor version.
  */
-#define MK_ABI_MINOR 10
+#define MK_ABI_MINOR 11
 
 /*
  Largest raw packet from `mk_poll_tx`.
@@ -503,6 +503,18 @@ typedef struct {
  optional, as in `mk_storage_ops`: NULL reads the range and takes all 0xFF
  as blank. The region needs 2 or more blocks, each at least one header and
  one largest record. Added in ABI 0.10.
+
+ `reset_pending` and `set_reset_pending` (ABI 0.11) keep a one-bit
+ "journal reset pending" flag outside the journal region, in storage that
+ survives a power cut (an NVS key; not the journal partition). Both or
+ neither: one alone is `MK_ERR_ARG`. With them, `mk_journal_nor_reset` sets
+ the flag before it erases anything and clears it only after the new
+ header is synced, and `mk_init` reruns the reset first while the flag is
+ set, so a cut during a reset can never bring the old journal back, even
+ when no header can be read. Without them a reset has one residual: with
+ every header read failing, a cut after the first erase and reads
+ recovering afterwards can bring the old journal ID back with a lower next
+ sequence.
  */
 typedef struct {
   void *ctx;
@@ -525,6 +537,20 @@ typedef struct {
    */
   int32_t (*sync)(void*);
   int32_t (*blank)(void*, uint32_t, uint32_t, uint32_t);
+  /*
+   Whether a journal reset was started and not finished: 1 yes, 0 no,
+   negative on failure. Added in ABI 0.11.
+   */
+  int32_t (*reset_pending)(void*);
+  /*
+   Sets (`on` 1) or clears (0) the flag, durable and atomic on return: 0
+   on success, negative on failure. If setting fails the reset runs
+   without the flag, as in ABI 0.10, and the platform log gets a line; if
+   clearing fails the reset still stands, the log gets a line and the
+   next `mk_init` repeats it. A flag that cannot be read counts as set.
+   Added in ABI 0.11.
+   */
+  int32_t (*set_reset_pending)(void*, uint8_t);
 } mk_journal_nor_ops;
 
 /*
@@ -750,9 +776,16 @@ uint32_t mk_abi_version(void);
  then the other segments strictly older than the newest, then blocks whose
  header cannot be read, and last the segments sharing the newest first
  sequence. With no blank block and no two readable headers of different
- first sequence no order is safe; the reset goes ahead, and a cut after
- its first erase, with the headers readable again at the next boot, can
- bring the old ID back with a lower next sequence. It runs
+ first sequence no order is safe on its own; with the platform's
+ `reset_pending` and `set_reset_pending` the flag is set before the first
+ erase and cleared after the new header is synced, and `mk_init` reruns the
+ reset while it is set, so a cut anywhere is finished at the next boot and
+ the old journal never returns. Without the flag, a cut after the first
+ erase, with the headers readable again at the next boot, can bring the old
+ ID back with a lower next sequence. A flag that cannot be set is logged
+ and the reset runs without it; one that cannot be cleared is logged and
+ leaves the reset done (`MK_OK`), and the next `mk_init` repeats it. One
+ that cannot be read counts as set at `mk_init`. It runs
  within the platform's `heap_budget`. The platform needs `random`,
  `alloc`, `free`, `panic`, `max_member_channels` and `journal_nor` as for
  `mk_init`; it drops any node, so call `mk_init` afterwards. Returns

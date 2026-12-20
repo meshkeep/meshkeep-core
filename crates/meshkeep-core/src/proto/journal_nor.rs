@@ -43,6 +43,31 @@ use super::journal::{
 };
 use crate::depot::blockstore::{Storage, crc_update};
 
+/// A flag kept outside the journal region (on the ESP32 an NVS key), set
+/// durably before a journal reset starts and cleared after it has finished.
+/// Both calls are durable on return and atomic: a cut leaves the flag as it
+/// was or as written.
+pub trait ResetMarker {
+    /// Whether a reset was started and not finished.
+    fn pending(&mut self) -> Result<bool, ()>;
+    /// Sets or clears the flag.
+    fn set(&mut self, on: bool) -> Result<(), ()>;
+    /// Called when a marker call failed and the core went on without it, so
+    /// the platform can log it. Does nothing by default.
+    fn note(&mut self, _what: ResetNote) {}
+}
+
+/// What went wrong with the marker, and was worked around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetNote {
+    /// The flag could not be read; taken as pending.
+    ReadFailed,
+    /// The flag could not be set; the reset ran without it.
+    SetFailed,
+    /// The flag could not be cleared; the next open repeats the reset.
+    ClearFailed,
+}
+
 /// The erase blocks the journal owns: `blocks` consecutive blocks from
 /// `first_block`. At least 2; each must hold a header and one largest record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,12 +217,11 @@ impl NorJournal {
     /// hold the acknowledged events), all after the new header exists. The
     /// header goes into the first block erased. That is safe whenever some
     /// block has no valid header, or two readable headers have different
-    /// first sequences. Otherwise no safe order exists, because the readable
-    /// headers may all be the newest segment, and the reset goes ahead
-    /// anyway: refusing would leave the radio without a journal until the
-    /// flash is erased from outside. The residual: a cut after that first
-    /// erase, with those headers unreadable at reset time and readable again
-    /// after the cut, can bring the old ID back with a lower next sequence.
+    /// first sequences. Otherwise (every header read fails) no order is
+    /// safe, because any block may hold the newest segment: a cut after the
+    /// first erase, with reads recovering afterwards, can bring the old ID
+    /// back with a lower next sequence. [`Self::reset_marked`] closes that
+    /// with a marker outside the region; use it wherever a marker exists.
     /// Fails on a device error, with the region left as a cut would leave
     /// it.
     pub fn reset<S: Storage + ?Sized>(
@@ -247,6 +271,59 @@ impl NorJournal {
         this.id = id;
         this.next_seq = 0;
         this.create_in_order(dev, id, &order)
+    }
+
+    /// [`Self::reset`] under a reset-pending marker held outside the region.
+    /// The marker is set (and durable) before the first erase and cleared
+    /// only after the reset has finished and the new header is synced. While
+    /// it is set nobody opens the journal ([`Self::open_marked`] reruns the
+    /// reset first), so a cut at any point, in any order of erases, cannot
+    /// bring the old journal back: the next boot finishes the reset. If the
+    /// marker cannot be set the reset runs without it, as [`Self::reset`]
+    /// does (the all-reads-fail residual applies), and the marker's `note`
+    /// says so: refusing would leave the radio without a journal. If it
+    /// cannot be cleared the reset still stands: `Ok(false)` says the
+    /// marker is left set, `note` says so, and the next open repeats the
+    /// reset (a new journal ID, never lost data that was not already gone).
+    pub fn reset_marked<S: Storage + ?Sized>(
+        dev: &mut S,
+        region: NorRegion,
+        rng: &mut impl RngCore,
+        marker: &mut dyn ResetMarker,
+    ) -> Result<bool, ()> {
+        if marker.set(true).is_err() {
+            marker.note(ResetNote::SetFailed);
+            Self::reset(dev, region, rng)?;
+            return Ok(true);
+        }
+        Self::reset(dev, region, rng)?;
+        if marker.set(false).is_ok() {
+            Ok(true)
+        } else {
+            marker.note(ResetNote::ClearFailed);
+            Ok(false)
+        }
+    }
+
+    /// [`Self::open`] after finishing any reset the marker says was started:
+    /// the reset is rerun before a header is read. A marker that cannot be
+    /// read is taken as pending: the reset is rerun (a new journal and GAP
+    /// for the phone) rather than failing the open, which every caller
+    /// answers with a reset anyway.
+    pub fn open_marked<S: Storage + ?Sized>(
+        dev: &mut S,
+        region: NorRegion,
+        rng: &mut impl RngCore,
+        marker: &mut dyn ResetMarker,
+    ) -> Result<Self, ()> {
+        let pending = marker.pending().unwrap_or_else(|()| {
+            marker.note(ResetNote::ReadFailed);
+            true
+        });
+        if pending {
+            Self::reset_marked(dev, region, rng, marker)?;
+        }
+        Self::open(dev, region, rng)
     }
 
     /// Opens the journal on `dev`. A recoverable state is recovered as it is,

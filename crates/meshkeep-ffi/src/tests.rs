@@ -8414,6 +8414,15 @@ struct NorDev {
     fail_reads: bool,
     syncs: u32,
     erases: u32,
+    /// The reset-pending flag and how its callbacks fail.
+    #[cfg(feature = "journal-nor")]
+    pending: bool,
+    #[cfg(feature = "journal-nor")]
+    fail_get: bool,
+    #[cfg(feature = "journal-nor")]
+    fail_set: bool,
+    #[cfg(feature = "journal-nor")]
+    fail_clear: bool,
 }
 
 impl NorDev {
@@ -8426,7 +8435,24 @@ impl NorDev {
             fail_reads: false,
             syncs: 0,
             erases: 0,
+            #[cfg(feature = "journal-nor")]
+            pending: false,
+            #[cfg(feature = "journal-nor")]
+            fail_get: false,
+            #[cfg(feature = "journal-nor")]
+            fail_set: false,
+            #[cfg(feature = "journal-nor")]
+            fail_clear: false,
         }
+    }
+
+    /// The ops with the reset-pending flag callbacks.
+    #[cfg(feature = "journal-nor")]
+    fn marked_ops(&mut self, first_block: u32, blocks: u32, prog_size: u32) -> mk_journal_nor_ops {
+        let mut o = self.ops(first_block, blocks, prog_size);
+        o.reset_pending = Some(nor_pending);
+        o.set_reset_pending = Some(nor_set_pending);
+        o
     }
 
     #[cfg(feature = "journal-nor")]
@@ -8447,8 +8473,28 @@ impl NorDev {
             erase: Some(nor_erase),
             sync: Some(nor_sync),
             blank: None,
+            reset_pending: None,
+            set_reset_pending: None,
         }
     }
+}
+
+#[cfg(feature = "journal-nor")]
+unsafe extern "C" fn nor_pending(ctx: *mut c_void) -> i32 {
+    // SAFETY: the test passes a NorDev.
+    let d = unsafe { &mut *(ctx as *mut NorDev) };
+    if d.fail_get { -1 } else { i32::from(d.pending) }
+}
+
+#[cfg(feature = "journal-nor")]
+unsafe extern "C" fn nor_set_pending(ctx: *mut c_void, on: u8) -> i32 {
+    // SAFETY: as above.
+    let d = unsafe { &mut *(ctx as *mut NorDev) };
+    if (on != 0 && d.fail_set) || (on == 0 && d.fail_clear) {
+        return -1;
+    }
+    d.pending = on != 0;
+    0
 }
 
 unsafe extern "C" fn nor_read(ctx: *mut c_void, b: u32, off: u32, buf: *mut u8, len: usize) -> i32 {
@@ -8832,4 +8878,126 @@ fn nor_journal_reset_is_refused_without_the_feature() {
         unsafe { mk_journal_nor_reset(0, MK_ABI_MINOR, &platform) },
         MK_ERR_ARG
     );
+}
+
+/// Starts a node on `platform` and returns its journal (ID, first, next).
+#[cfg(feature = "journal-nor")]
+unsafe fn nor_journal_of(platform: &mk_platform) -> (i32, Option<(u32, u32, u32)>) {
+    let mut c: *mut mk_core = core::ptr::null_mut();
+    // SAFETY: valid platform and out pointer; the node is replaced by the next init.
+    let r = unsafe { mk_init(0, MK_ABI_MINOR, platform, &mut c) };
+    if r != MK_OK {
+        return (r, None);
+    }
+    let mut recs = Records::default();
+    // SAFETY: as above.
+    unsafe {
+        assert_eq!(mk_start(c, ms(0)), MK_OK);
+        recs.drain(c, 0);
+        let hello = ask(c, &mut recs, 1, 1, MK_TRANSPORT_SERIAL, &proto_hello(173));
+        (r, Some(hello_journal(&hello)))
+    }
+}
+
+/// The reset-pending flag (ABI 0.11): a reset sets it before the erases and
+/// clears it after; a flag found set at `mk_init` is finished first, even
+/// with every read failing during the cut reset; the callbacks failing are
+/// handled as documented.
+#[test]
+#[cfg(feature = "journal-nor")]
+fn nor_journal_reset_pending_flag() {
+    let _turn = ONE_NODE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seed = Xorshift(0x5eed_0358_0000_0001);
+    let mut dev = NorDev::new(8, 4096);
+    let ops = dev.marked_ops(2, 4, 1);
+    let mut platform = role_platform(&mut seed, 2);
+    platform.journal_nor = &ops;
+    // SAFETY: valid platform and buffers throughout.
+    unsafe {
+        // A first start makes a journal; a plain restart keeps it.
+        let (r, j0) = nor_journal_of(&platform);
+        assert_eq!(r, MK_OK);
+        let (id0, _, _) = j0.unwrap();
+        assert_eq!(nor_journal_of(&platform).1.unwrap().0, id0);
+
+        // A reset clears the flag and gives a new journal.
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &platform), MK_OK);
+        assert!(!dev.pending);
+        let (_, j1) = nor_journal_of(&platform);
+        let (id1, first1, next1) = j1.unwrap();
+        assert_ne!(id1, id0);
+        assert_eq!((first1, next1), (0, 0));
+
+        // A flag left set is finished at mk_init, before the journal is read.
+        dev.pending = true;
+        let (r, j2) = nor_journal_of(&platform);
+        assert_eq!(r, MK_OK);
+        assert!(!dev.pending);
+        assert_ne!(j2.unwrap().0, id1);
+
+        // All reads fail, the reset is cut at its header program, reads come
+        // back: the flag is still set, so the boot repeats the reset and the
+        // old journal does not return.
+        let (_, j3) = nor_journal_of(&platform);
+        let id3 = j3.unwrap().0;
+        dev.fail_reads = true;
+        dev.cut_in = Some(0);
+        assert_eq!(
+            mk_journal_nor_reset(0, MK_ABI_MINOR, &platform),
+            MK_ERR_STORAGE
+        );
+        assert!(dev.pending);
+        dev.reboot();
+        dev.fail_reads = false;
+        let (r, j4) = nor_journal_of(&platform);
+        assert_eq!(r, MK_OK);
+        assert!(!dev.pending);
+        assert_ne!(j4.unwrap().0, id3);
+
+        // A flag that cannot be set: the reset runs without it (ABI 0.10
+        // behaviour) and succeeds.
+        let id4 = nor_journal_of(&platform).1.unwrap().0;
+        dev.fail_set = true;
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &platform), MK_OK);
+        assert!(!dev.pending);
+        dev.fail_set = false;
+        let id4b = nor_journal_of(&platform).1.unwrap().0;
+        assert_ne!(id4b, id4);
+
+        // A flag that cannot be cleared: the reset stands (MK_OK) and the
+        // next mk_init repeats it.
+        dev.fail_clear = true;
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &platform), MK_OK);
+        assert!(dev.pending);
+        let (r, j5) = nor_journal_of(&platform);
+        assert_eq!(r, MK_OK);
+        let id5 = j5.unwrap().0;
+        assert_ne!(id5, id4);
+        assert!(dev.pending, "still not cleared");
+        dev.fail_clear = false;
+        let (_, j6) = nor_journal_of(&platform);
+        assert_ne!(j6.unwrap().0, id5);
+        assert!(!dev.pending);
+        assert_eq!(
+            nor_journal_of(&platform).1.unwrap().0,
+            nor_journal_of(&platform).1.unwrap().0
+        );
+
+        // A flag that cannot be read counts as set: mk_init resets the
+        // journal and starts, it does not fail.
+        let id7 = nor_journal_of(&platform).1.unwrap().0;
+        dev.fail_get = true;
+        let (r, j8) = nor_journal_of(&platform);
+        assert_eq!(r, MK_OK);
+        assert_ne!(j8.unwrap().0, id7);
+        dev.fail_get = false;
+        assert!(!dev.pending);
+
+        // One of the two callbacks alone is refused.
+        let mut half = dev.marked_ops(2, 4, 1);
+        half.set_reset_pending = None;
+        platform.journal_nor = &half;
+        assert_eq!(nor_journal_of(&platform).0, MK_ERR_ARG);
+        assert_eq!(mk_journal_nor_reset(0, MK_ABI_MINOR, &platform), MK_ERR_ARG);
+    }
 }

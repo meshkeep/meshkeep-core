@@ -136,7 +136,7 @@ static void test_abi_checks(void) {
     mk_platform p = platform(NULL);
     mk_core *c = NULL;
     CHECK(mk_abi_version() == ((MK_ABI_MAJOR << 16) | MK_ABI_MINOR));
-    CHECK(MK_ABI_MINOR == 10);
+    CHECK(MK_ABI_MINOR == 11);
     CHECK(MK_EV_EARLIER_ON_DEPOT == 14);
     CHECK(mk_init(MK_ABI_MAJOR + 1, 0, &p, &c) == MK_ERR_ABI);
     CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR + 1, &p, &c) == MK_ERR_ABI);
@@ -711,6 +711,7 @@ static void test_journal_events(void) {
 typedef struct {
     uint8_t bytes[MN_BLOCKS * MN_BLOCK];
     unsigned syncs;
+    int pending;
 } mem_nor;
 
 static int32_t mn_read(void *ctx, uint32_t b, uint32_t off, uint8_t *buf, size_t len) {
@@ -736,6 +737,15 @@ static int32_t mn_erase(void *ctx, uint32_t b) {
 
 static int32_t mn_sync(void *ctx) {
     ((mem_nor *)ctx)->syncs++;
+    return 0;
+}
+
+static int32_t mn_pending(void *ctx) {
+    return ((mem_nor *)ctx)->pending;
+}
+
+static int32_t mn_set_pending(void *ctx, uint8_t on) {
+    ((mem_nor *)ctx)->pending = on;
     return 0;
 }
 
@@ -805,6 +815,29 @@ static void test_journal_nor(void) {
     uint32_t id3 = id, first3 = 1, next3 = 1;
     nor_hello(c, &id3, &first3, &next3);
     CHECK(id3 != id && first3 == 0);
+
+    /* With the reset-pending flag: a reset leaves it clear, and a flag left
+     * set (a reset cut short) is finished by mk_init, which starts another
+     * journal. One of the two callbacks alone is refused. */
+    jops.reset_pending = mn_pending;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_ERR_ARG);
+    jops.set_reset_pending = mn_set_pending;
+    CHECK(mk_journal_nor_reset(MK_ABI_MAJOR, MK_ABI_MINOR, &p) == MK_OK);
+    CHECK(nor.pending == 0);
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    uint32_t id4 = 0, first4 = 1, next4 = 1;
+    nor_hello(c, &id4, &first4, &next4);
+    CHECK(id4 != id3 && first4 == 0);
+    nor.pending = 1;
+    CHECK(mk_init(MK_ABI_MAJOR, MK_ABI_MINOR, &p, &c) == MK_OK);
+    CHECK(nor.pending == 0);
+    CHECK(mk_start(c, at(0)) == MK_OK);
+    uint32_t id5 = 0, first5 = 1, next5 = 1;
+    nor_hello(c, &id5, &first5, &next5);
+    CHECK(id5 != id4 && first5 == 0);
+    jops.reset_pending = NULL;
+    jops.set_reset_pending = NULL;
 
     /* One journal only. */
     mem_journal files;
