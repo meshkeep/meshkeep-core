@@ -57,6 +57,30 @@ def bare(name):
     return re.sub(r"::$", "", short(name).replace("<", "").replace(">", ""))
 
 
+def depot_only(symbol):
+    """Keep depot paths with either toolchain's spelling of Node methods.
+
+    >>> depot_only("<meshkeep_ffi::node::Node>::member_configure")
+    False
+    >>> depot_only("meshkeep_ffi::node::Node::member_command")
+    False
+    >>> depot_only("<meshkeep_ffi::node::Node>::configure_depot")
+    True
+    """
+    name = bare(symbol)
+    return not any(
+        m in name
+        for m in (
+            "meshkeep_core::member",
+            "meshkeep_core::outbox",
+            "meshkeep_core::sync",
+            "Node::member_configure",
+            "Node::member_command",
+            "Node::member_clock_changed",
+        )
+    )
+
+
 def regs(text):
     n = 0
     for part in text.split(","):
@@ -207,21 +231,7 @@ def main():
         sys.exit("stack-report: no mk_* functions in %s" % a.lib)
     names = demangle(sorted(frames))
     if a.depot_only:
-        def depot_only(fn):
-            name = short(names.get(fn, fn))
-            return not any(
-                m in name
-                for m in (
-                    "meshkeep_core::member",
-                    "meshkeep_core::outbox",
-                    "meshkeep_core::sync",
-                    "Node::member_configure",
-                    "Node::member_command",
-                    "Node::member_clock_changed",
-                )
-            )
-
-        frames = {f: v for f, v in frames.items() if depot_only(f)}
+        frames = {f: v for f, v in frames.items() if depot_only(names.get(f, f))}
         calls = {f: {c for c in cs if c in frames} for f, cs in calls.items()}
         entries = sorted(f for f in frames if f.startswith("mk_"))
     memo = {}
