@@ -85,6 +85,8 @@ const CATCH_UP_MS: Millis = 3_600_000;
 /// Where the stations stand.
 #[derive(Clone, Copy, Debug)]
 enum Topology {
+    /// Only the sender and late receiver have a link to the depot.
+    Isolated,
     /// What the passing tests use.
     Near,
     /// Alice and the depot near r1, bob and carol near r2: the recovering member is a repeater
@@ -690,7 +692,7 @@ impl Field {
             let own = NodeOpts {
                 latency_ms: match topology {
                     Topology::Near => opts.latency_ms + 7 * i as u64,
-                    Topology::Far | Topology::Behind => opts.latency_ms,
+                    Topology::Isolated | Topology::Far | Topology::Behind => opts.latency_ms,
                 },
                 ..opts
             };
@@ -703,6 +705,11 @@ impl Field {
         sim.link_both(organiser, r1, LinkCfg::perfect());
         sim.link_both(organiser, r2, LinkCfg::perfect());
         match topology {
+            Topology::Isolated => {
+                for n in [clients[0], clients[1]] {
+                    sim.link_both(n, depot, LinkCfg::perfect());
+                }
+            }
             // CONCESSIONS. Every scenario here fails without them, as tried:
             // - A member that needs the depot's replies (alice for Stored, bob to catch up) near
             //   r2 while the depot is near r1: alice's message never got past Sent, and bob did
@@ -1260,3 +1267,6 @@ fn a_member_who_was_unplugged_catches_up_from_the_depot_at_realistic_settings() 
         recovery(seed, REALISTIC);
     }
 }
+
+#[path = "e2e/custody.rs"]
+mod custody;
