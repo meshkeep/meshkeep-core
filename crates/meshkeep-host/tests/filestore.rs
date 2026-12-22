@@ -1339,3 +1339,19 @@ fn records_keep_the_content_hash_and_canonical_payload_across_a_reopen() {
     assert_eq!(&channel::open(&keys, &buf[..n]).unwrap()[..], &[1u8; 40]);
     assert_eq!(channel::restore_mac(&keys, &buf[..n]).unwrap(), genuine);
 }
+
+#[test]
+fn failed_report_write_can_be_retried_after_reopening_the_log() {
+    let mut s = mem();
+    s.add_channel(A, StoreEpoch(1)).unwrap();
+    put(&mut s, A, 1, 100).unwrap();
+    s.set_fail_writes(true);
+    assert_eq!(put(&mut s, A, 2, 100), Err(StoreError::Write));
+    let (mut s, _) = reopen(s);
+    assert!(s.contains(A, &h(1)).unwrap());
+    assert!(!s.contains(A, &h(2)).unwrap());
+    put(&mut s, A, 2, 100).unwrap();
+    let (mut s, _) = reopen(s);
+    assert_eq!(s.held(A), 2);
+    assert!(s.contains(A, &h(2)).unwrap());
+}
