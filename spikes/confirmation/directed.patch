@@ -1,0 +1,31 @@
+diff --git a/crates/meshkeep-core/src/outbox.rs b/crates/meshkeep-core/src/outbox.rs
+index 87b9d25..5a49e59 100644
+--- a/crates/meshkeep-core/src/outbox.rs
++++ b/crates/meshkeep-core/src/outbox.rs
+@@ -382,2 +382,3 @@ struct Message {
+     /// Resend rounds to `target`, for `DEPOSIT_WAIT` doubling.
++    directed_once: bool,
+     rounds: u8,
+@@ -928,2 +929,3 @@ impl Outbox {
+             next_allowed: None,
++            directed_once: false,
+             rounds: 0,
+@@ -2060,2 +2062,14 @@ impl Outbox {
+         }
++        // Experiment only: one directed resupply on the first usable path.
++        // Reuse the last attempt and let normal checks resume after DEPOSIT_WAIT.
++        if !m.directed_once
++            && m.pieces.len() == 1
++            && m.pieces[0].unheld()
++            && let Some(value) = m.pieces[0].sent().checked_sub(1)
++        {
++            m.directed_once = true;
++            m.timer = Some(now.saturating_add(self.timers.deposit_wait));
++            self.resend_along(i, 0, value, depot, &path, out);
++            return;
++        }
+         // The newest attempt hashes of the pieces not yet held, newest
+@@ -2910,2 +2924,3 @@ fn decode_record(keys: &MemberKeys, r: &mut Reader) -> Result<Message, Error> {
+         next_allowed: None,
++        directed_once: false,
+         rounds: 0,
