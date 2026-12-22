@@ -63,6 +63,7 @@ fn rep(n: u8) -> StockRepeater {
 struct World {
     sim: Sim,
     alice: NodeId,
+    bob: NodeId,
     depot: NodeId,
     reps: Vec<NodeId>,
 }
@@ -101,6 +102,7 @@ fn world(seed: u64, hops: usize, loss: f64) -> World {
     World {
         sim,
         alice,
+        bob,
         depot,
         reps,
     }
@@ -325,4 +327,145 @@ fn seek_evidence() {
             d as f64 / 1000.0 / n,
         );
     }
+}
+
+// A clean idle announcement supplies an actual route and store epoch.
+// Apply the specified packet loss to every link only after this warm-up.
+fn with_path(seed: u64, hops: usize, loss: f64) -> World {
+    let mut w = world(seed, hops, 0.);
+    for _ in 0..8 {
+        w.sim.run_for(31 * 60_000).unwrap();
+        let member = &w.sim.node::<MemberNode>(w.alice).member;
+        if member.best_path(DEPOT).is_some() && !member.epochs(DEPOT).is_empty() {
+            break;
+        }
+    }
+    let member = &w.sim.node::<MemberNode>(w.alice).member;
+    assert!(
+        member.best_path(DEPOT).is_some() && !member.epochs(DEPOT).is_empty(),
+        "no initial path at {seed}, hops={hops}"
+    );
+    let mut from = w.depot;
+    for &to in &w.reps {
+        w.sim.link_both(from, to, LinkCfg::lossy(loss));
+        from = to;
+    }
+    for to in [w.alice, w.bob] {
+        w.sim.link_both(from, to, LinkCfg::lossy(loss));
+    }
+    w
+}
+
+fn airtime(w: &World) -> [u64; 3] {
+    [
+        w.sim.stats(w.alice).tx_airtime_ms,
+        w.reps.iter().map(|&x| w.sim.stats(x).tx_airtime_ms).sum(),
+        w.sim.stats(w.depot).tx_airtime_ms,
+    ]
+}
+
+/// Count the whole population at each decision deadline (meshkeep-spec#374).
+/// MK_SEEDS is the inclusive last seed, as in seek_evidence. The two modes
+/// exercise firmware transmit reports and a host with a stock companion.
+#[test]
+#[ignore = "evidence table for the disconnected delivery experiments"]
+fn confirmation_deadlines() {
+    let last = std::env::var("MK_SEEDS").map_or(2000, |s| s.parse::<u64>().unwrap());
+    println!(
+        "mode,start,hops,loss,minutes,target_pct,runs,path,held,confirmed,unknown_held,unknown_without_path,alice_ms,repeater_ms,depot_ms,path_p50_s,held_p50_s,confirmed_p50_s"
+    );
+    both_ways(|| {
+        let mode = HOST_STYLE.with(|h| if h.get() { "host" } else { "firmware" });
+        for start in ["cold", "warm"] {
+            for (hops, loss, minutes, target) in [
+                (0, 0.0, 5, 99),
+                (1, 0.0, 5, 99),
+                (2, 0.0, 5, 99),
+                (2, 0.1, 10, 95),
+                (1, 0.2, 15, 95),
+                (2, 0.2, 30, 90),
+                (2, 1.0, 40, 0),
+            ] {
+                if start == "warm" && loss == 1.0 {
+                    continue;
+                }
+                let (mut path, mut held, mut confirmed, mut unknown_held, mut unknown_no_path) =
+                    (0, 0, 0, 0, 0);
+                let (mut a, mut r, mut d) = (0u64, 0u64, 0u64);
+                let mut times = [Vec::new(), Vec::new(), Vec::new()];
+                for seed in 0..=last {
+                    let mut w = if start == "warm" {
+                        with_path(seed, hops, loss)
+                    } else {
+                        world(seed, hops, loss)
+                    };
+                    let before = airtime(&w);
+                    let id = say(&mut w, "report").unwrap();
+                    let at = w.sim.now();
+                    let end = at + minutes * 60_000;
+                    let (mut route, mut saved) = (false, false);
+                    // Sample at one-second resolution. Only one user packet is needed
+                    // for this report. A retry may create further physical records.
+                    while w.sim.now() < end && !(route && saved) {
+                        w.sim.run_for(1_000).unwrap();
+                        let sec = (w.sim.now() - at) / 1_000;
+                        let alice = w.sim.node::<MemberNode>(w.alice);
+                        if !route && alice.member.best_path(DEPOT).is_some() {
+                            route = true;
+                            times[0].push(sec);
+                        }
+                        let depot = &w.sim.node::<DepotNode<MemStore>>(w.depot).depot;
+                        if !saved && depot.store().held(depot.slot()) > 0 {
+                            saved = true;
+                            times[1].push(sec);
+                        }
+                    }
+                    w.sim.run_until(end).unwrap();
+                    let events = &w.sim.node::<MemberNode>(w.alice).events;
+                    let seen = events.iter().find(|(_, event)| {
+                    matches!(event, MemberEvent::State { message, state: OutboxState::Stored(_) } if *message == id)
+                });
+                    if let Some((when, _)) = seen {
+                        times[2].push((when - at).div_ceil(1_000));
+                    }
+                    let seen = seen.is_some();
+                    assert!(!seen || saved, "seed {seed}: a receipt without a record");
+                    let after = airtime(&w);
+                    a += after[0] - before[0];
+                    r += after[1] - before[1];
+                    d += after[2] - before[2];
+                    if loss == 1.0 {
+                        assert!(!saved && !seen);
+                        assert!(
+                            last_states(&w)
+                                .iter()
+                                .any(|(m, _, s)| *m == id && *s == OutboxState::Held)
+                        );
+                        let air = w.sim.stats(w.alice).tx_airtime_ms;
+                        w.sim.run_for(60 * 60_000).unwrap();
+                        assert_eq!(air, w.sim.stats(w.alice).tx_airtime_ms);
+                    }
+                    path += u64::from(route);
+                    held += u64::from(saved);
+                    confirmed += u64::from(seen);
+                    unknown_held += u64::from(saved && !seen);
+                    unknown_no_path += u64::from(!route && !seen);
+                }
+                let n = last + 1;
+                // Unconditional median. Missing observations count as later than
+                // the deadline, never silently removed from the denominator.
+                let [tp, th, tc] = times.map(|mut t| {
+                    t.sort_unstable();
+                    t.get((n / 2) as usize)
+                        .map_or("-".to_owned(), |v| v.to_string())
+                });
+                println!(
+                    "{mode},{start},{hops},{loss},{minutes},{target},{n},{path},{held},{confirmed},{unknown_held},{unknown_no_path},{},{},{},{tp},{th},{tc}",
+                    a / n,
+                    r / n,
+                    d / n
+                );
+            }
+        }
+    });
 }
