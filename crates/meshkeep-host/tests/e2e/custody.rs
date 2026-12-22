@@ -202,3 +202,45 @@ fn separated_depots_lose_a_receipt_then_rejoin() {
         b.sim.stats(b.depot).tx_airtime_ms
     );
 }
+
+/// Driver for the optional DAPPS integration fixture in spikes/disconnected.
+/// One line per transfer on stdin/stdout. Only test data crosses this boundary.
+#[test]
+#[ignore = "driven by the external DAPPS integration fixture"]
+fn packet_link() {
+    fn receive() -> Vec<u8> {
+        let mut line = String::new();
+        assert!(std::io::stdin().read_line(&mut line).unwrap() > 0);
+        let line = line.trim();
+        assert!(line.is_ascii() && line.len().is_multiple_of(2));
+        (0..line.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&line[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    let mut a = isolated(SEEDS[0]);
+    let mut b = far_site();
+    let first = send_then_disconnect(&mut a, 0);
+    assert_eq!(first.len(), 1);
+    println!("\nMK send {}", hex(&first[0]));
+    let payload = receive();
+    assert_eq!(payload, first[0]);
+    assert!(offer(&mut b, &payload));
+    restart(&mut b);
+    assert_eq!(records(&mut b), first);
+    println!("MK reopened");
+    let retry = receive();
+    assert_eq!(retry, payload);
+    assert!(offer(&mut b, &retry));
+    assert_eq!(records(&mut b), first);
+    let receipt = meshkeep_core::content_hash(&retry);
+    println!("MK committed {}", hex(&receipt.0));
+    assert_eq!(receive(), meshkeep_core::content_hash(&first[0]).0);
+    println!("MK confirmed");
+    assert_eq!(receive(), b"offline");
+    b.start_client(1);
+    b.run_until_heard(1, REPORT, CATCH_UP_MS);
+    b.run_for(60_000);
+    assert_eq!(count(&b, REPORT), 1);
+    println!("MK recovered");
+}
