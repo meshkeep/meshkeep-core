@@ -604,6 +604,11 @@ impl Field {
     }
 
     fn with(seed: u64, opts: NodeOpts, topology: Topology) -> Self {
+        Self::site(seed, opts, topology, 0)
+    }
+
+    // Identical invite material, independent provisioning and storage for each site.
+    fn site(seed: u64, opts: NodeOpts, topology: Topology, site: u8) -> Self {
         let tmp = TempDir::new("field");
         let mut rng = Xorshift::new(seed);
         let day = parse_date("2027-03-06").unwrap();
@@ -624,6 +629,9 @@ impl Field {
         assert!(v1.depots.is_empty());
         // One area path: out through r1 then r2, so the depot's announcements reach every member.
         let areas = ["2:51526162".to_string()];
+        for _ in 0..site {
+            rng.next_u64();
+        }
         let prov = provision(&v1.to_text(), &areas, &mut rng).expect("depot provisioned");
         // The provisioning file the depot host would read.
         let toml_path = tmp.path().join("depot.toml");
