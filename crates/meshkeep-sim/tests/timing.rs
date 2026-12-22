@@ -395,3 +395,101 @@ fn sweep() {
         );
     }
 }
+
+/// Drive a single short packet through the depot's admission path. No sender
+/// retries and no other path to the late receiver. This fixture isolates
+/// eviction from contention on the uplink.
+fn deposit(
+    sim: &mut Sim,
+    depot: NodeId,
+    sender: &mut MemberNode,
+    rng: &mut SimRng,
+    text: &str,
+) -> meshkeep_core::message::MessageId {
+    let (id, tx) = sender.send_text(sim.now(), text, rng);
+    // Ignore directed retries of older reports that also became due.
+    let mut tx = tx.iter().filter(|t| {
+        let raw = meshkeep_core::RawPacket::decode(&t.raw).unwrap();
+        raw.payload_type == meshkeep_core::PT_GRP_DATA && raw.route != meshkeep_core::Route::Direct
+    });
+    let flood = tx.next().unwrap();
+    assert!(tx.next().is_none());
+    sim.with_node::<DepotNode<MemStore>, _>(depot, |d, now, rng| {
+        let rx = Rx {
+            raw: &flood.raw,
+            snr_x4: 40,
+            rssi: -90,
+        };
+        let slot = d.depot.slot();
+        let before = d.depot.store().newest_index(slot);
+        let replies = d.on_receive(now, &rx, rng);
+        assert_eq!(d.depot.store().newest_index(slot), before + 1);
+        ((), replies)
+    });
+    sim.run_for(5_000).unwrap();
+    id.unwrap()
+}
+
+#[test]
+fn a_partition_outlasts_depot_retention() {
+    let mut sim = Sim::new(SimConfig::new(0));
+    let keys = DepotChannelKeys::for_depot(&MemberKeys::derive(&ChannelSecret(SECRET)), DEPOT);
+    let depot = sim.add_node_with(
+        "small",
+        DepotNode::new(keys, vec![], MemStore::new(5, 4096).unwrap(), None),
+        REALISTIC,
+    );
+    let late = sim.add_node_with("returning", member([0xb2; 4]), REALISTIC);
+    sim.link_both(late, depot, LinkCfg::perfect());
+    sim.with_node::<MemberNode, _>(late, |m, now, rng| ((), m.start(now, rng)));
+    sim.run_for(5_000).unwrap();
+    let mut rng = SimRng::derive(0, 1);
+    let mut alice = member([0xa1; 4]);
+    alice.start(sim.now(), &mut rng);
+    deposit(&mut sim, depot, &mut alice, &mut rng, "before");
+    sim.run_for(600_000).unwrap();
+    assert_eq!(sim.node::<MemberNode>(late).texts(), ["before"]);
+    sim.link_both(late, depot, LinkCfg::lossy(1.0));
+    let missing = deposit(&mut sim, depot, &mut alice, &mut rng, "missing");
+    // Force multiple segment rotations while the member cannot hear the depot.
+    for i in 0..12 {
+        let mut other = member([0xc1, i, 0, 0]);
+        other.start(sim.now(), &mut rng);
+        for j in 0..16 {
+            deposit(
+                &mut sim,
+                depot,
+                &mut other,
+                &mut rng,
+                &format!("traffic {i} {j}"),
+            );
+        }
+    }
+    sim.with_node::<DepotNode<MemStore>, _>(depot, |d, _, _| {
+        let slot = d.depot.slot();
+        let s = d.depot.store_mut();
+        let (entries, _) = s.list_since(slot, 0, 1).unwrap();
+        assert!(entries[0].0 > 2);
+        println!(
+            "admitted={} retained={} oldest={}",
+            s.newest_index(slot),
+            s.held(slot),
+            entries[0].0
+        );
+        ((), vec![])
+    });
+    let stream = (missing.sender_prefix, missing.sender_epoch);
+    let has_gap = |s: &Sim| {
+        s.node::<MemberNode>(late).events.iter().any(|(_,e)|
+        matches!(e,MemberEvent::Gap{stream:k,sequence} if *k==stream && *sequence==missing.sequence))
+    };
+    assert!(!has_gap(&sim));
+    sim.link_both(late, depot, LinkCfg::perfect());
+    let next = deposit(&mut sim, depot, &mut alice, &mut rng, "after");
+    assert_eq!(next.sequence, missing.sequence + 1);
+    sim.run_for(HORIZON).unwrap();
+    let texts = sim.node::<MemberNode>(late).texts();
+    assert!(!texts.iter().any(|t| t == "missing"));
+    assert_eq!(texts.iter().filter(|t| *t == "after").count(), 1);
+    assert!(has_gap(&sim));
+}

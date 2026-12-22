@@ -469,3 +469,141 @@ fn confirmation_deadlines() {
         }
     });
 }
+
+/// Two hidden senders at the far end of the same path through two repeaters.
+/// The late member only has a path to the depot, never to either sender.
+#[test]
+#[ignore = "load and partition evidence (meshkeep-spec#376)"]
+fn interrupted_load() {
+    for loss in [0.0, 0.2] {
+        for stagger in [0, 250, 500, 1_000, 2_000, 5_000, 10_000] {
+            let mut collisions = 0;
+            let (mut confirmed, mut recovered, mut pairs, mut copies) = (0, 0, 0, 0);
+            let (mut outbound, mut relay, mut depot, mut catchup) = (0, 0, 0, 0);
+            for seed in SEEDS {
+                let mut w = world(seed, 2, loss);
+                let far = w.reps[1];
+                let start = w.sim.now();
+                let id1 = say(&mut w, "A at CP4").unwrap();
+                w.sim.run_for(stagger).unwrap();
+                let id2 = w
+                    .sim
+                    .with_node::<MemberNode, _>(w.bob, |m, now, rng| {
+                        m.send_text(now, "B at CP5", rng)
+                    })
+                    .unwrap();
+                w.sim.run_for(30 * 60_000).unwrap();
+                let senders = [(w.alice, id1), (w.bob, id2)];
+                let mut known = Vec::new();
+                for (n, id) in senders {
+                    let events = &w.sim.node::<MemberNode>(n).events;
+                    // Both deadlines are relative to the corresponding submission.
+                    let deadline = start + 30 * 60_000 + if n == w.bob { stagger } else { 0 };
+                    if events.iter().any(|(t, event)| {
+                        *t <= deadline
+                            && matches!(event,
+                            MemberEvent::State { message, state: OutboxState::Stored(_) }
+                            if *message == id)
+                    }) {
+                        known.push(id);
+                    }
+                    outbound += w.sim.stats(n).tx_airtime_ms;
+                    w.sim.link_both(n, far, LinkCfg::lossy(1.0));
+                }
+                collisions += w.sim.stats(far).rx_collisions;
+                confirmed += known.len();
+                let d = &w.sim.node::<DepotNode<MemStore>>(w.depot).depot;
+                copies += d.store().held(d.slot());
+                let [_, r, d] = airtime(&w);
+                relay += r;
+                depot += d;
+
+                let late = w
+                    .sim
+                    .add_node_with("late", member([0xc3, 3, 3, 3]), REALISTIC);
+                w.sim.link_both(late, w.depot, LinkCfg::perfect());
+                w.sim
+                    .with_node::<MemberNode, _>(late, |m, now, rng| ((), m.start(now, rng)));
+                w.sim.run_for(4 * 3_600_000).unwrap();
+                let mut shown = Vec::new();
+                for (_, ev) in &w.sim.node::<MemberNode>(late).events {
+                    if let MemberEvent::Message { id, .. } = ev {
+                        assert!([id1, id2].contains(id));
+                        assert!(!shown.contains(id), "duplicate at seed {seed}");
+                        shown.push(*id);
+                    }
+                }
+                assert!(
+                    known.iter().all(|id| shown.contains(id)),
+                    "missing confirmed report at seed {seed}, loss {loss}, offset {stagger}"
+                );
+                recovered += shown.len();
+                pairs += usize::from(shown.len() == 2);
+                catchup += w.sim.stats(late).tx_airtime_ms;
+            }
+            println!(
+                "loss={loss} offset_ms={stagger} confirmed={confirmed}/402 recovered={recovered}/402 both={pairs}/201 packets={copies} collisions={collisions} mean_ms senders={} repeaters={} depot={} late={}",
+                outbound / 201,
+                relay / 201,
+                depot / 201,
+                catchup / 201
+            );
+        }
+    }
+}
+
+/// Keep both senders connected for four hours with no late receiver to
+/// distinguish a missed deadline from permanent failure.
+#[test]
+#[ignore = "long tail after a simultaneous start"]
+fn simultaneous_recovery() {
+    use meshkeep_sim::TraceEvent;
+    for loss in [0., 0.2] {
+        let mut both = [0; 4];
+        let mut collisions = 0;
+        let mut times = Vec::new();
+        for seed in SEEDS {
+            let mut w = world(seed, 2, loss);
+            let start = w.sim.now();
+            let id1 = say(&mut w, "A at CP4").unwrap();
+            let id2 = w
+                .sim
+                .with_node::<MemberNode, _>(w.bob, |m, now, rng| m.send_text(now, "B at CP5", rng))
+                .unwrap();
+            w.sim.run_for(10_000).unwrap();
+            for sender in [w.alice, w.bob] {
+                let first = w
+                    .sim
+                    .trace()
+                    .iter()
+                    .find_map(|e| match e {
+                        TraceEvent::Tx { node, id, .. } if *node == sender => Some(*id),
+                        _ => None,
+                    })
+                    .unwrap();
+                if w.sim.trace().iter().any(|e|matches!(e,TraceEvent::RxFail{node,id,..} if *node==w.reps[1] && *id==first)) {
+                    collisions+=1;
+                }
+            }
+            w.sim.run_until(start + 4 * 3_600_000).unwrap();
+            let latest=[(w.alice,id1),(w.bob,id2)].map(|(node,id)| {
+                w.sim.node::<MemberNode>(node).events.iter().find_map(|(t,event)| {
+                    matches!(event,MemberEvent::State{message,state:OutboxState::Stored(_)} if *message==id).then_some(*t-start)
+                })
+            });
+            if let [Some(a), Some(b)] = latest {
+                let t = a.max(b);
+                times.push(t);
+                for (count, minutes) in both.iter_mut().zip([30, 40, 60, 240]) {
+                    *count += usize::from(t <= minutes * 60_000);
+                }
+            }
+        }
+        times.sort_unstable();
+        println!(
+            "loss={loss} first_tx_collisions={collisions}/402 both_by_30_40_60_240={both:?} median_pair_ms={:?} last_observed_pair_ms={:?}",
+            times.get(100),
+            times.last()
+        );
+    }
+}
