@@ -13,6 +13,12 @@ The Rust core of Meshkeep: protocol library, host depot and tools.
 - `conformance/rfc6330`: the RFC 6330 conformance suite for `fec`, checked against OpenRQ ([ADR 0028](https://github.com/meshkeep/meshkeep-spec/blob/main/docs/adr/0028-raptorq-licensing.md)). It may not be weakened, skipped or deleted without a new ADR.
 - `tools/crosscheck`: independent Python scripts that compute expected test values.
 
+## Keeping client history
+
+Use a separate state directory for each channel, for example `mkhost client --state ~/.meshkeep-hill --port /dev/ttyUSB0 join "$INVITE"`. Pass the same directory to send, watch, status and history. The default is `~/.meshkeep-client`.
+
+A reissued invite for the same channel keeps your history and pending messages. Joining a different channel in that directory is refused before the client changes the radio. If the saved invite is missing or damaged, preserve the directory and restore its original invite from backup. You can join in a fresh directory while you recover the old one.
+
 ## Test
 
     cargo test --workspace
