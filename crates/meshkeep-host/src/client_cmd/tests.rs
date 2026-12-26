@@ -589,18 +589,60 @@ async fn join_loads_the_channel_into_a_free_slot_and_stores_the_invite() {
     assert_eq!(dir.load_invite().unwrap().secret.0, SECRET, "invite stored");
     assert!(read_stream(&dir).is_some());
 
-    // Joining again finds the slot already loaded.
+    // A reissued invite on the same channel keeps the outbox and slot.
+    let mut reissued = invite();
+    reissued.version += 1;
+    reissued.depots.push(DepotId([0xd2, 2, 2, 2])).unwrap();
+    dir.write("outbox/pending", b"unconfirmed").unwrap();
     join(
         &dir,
         radio.clone(),
         FakeClock::new(),
         &time,
         &mut Xorshift(1),
-        &invite().to_text(),
+        &reissued.to_text(),
     )
     .await
     .unwrap();
+    assert_eq!(dir.load_invite().unwrap().depots, reissued.depots);
+    assert_eq!(dir.read("outbox/pending").unwrap(), b"unconfirmed");
     assert_eq!(radio.commands(codes::cmd::SET_CHANNEL), 1);
+}
+
+#[tokio::test]
+async fn join_preserves_state_if_channel_is_different_or_unknown() {
+    let mut other = invite();
+    other.secret = ChannelSecret([0xb5; 16]);
+    for old in [Some(other.to_text()), Some("damaged".to_string()), None] {
+        let dir = temp("join-preserve");
+        if let Some(text) = &old {
+            dir.write("invite.txt", text.as_bytes()).unwrap();
+        }
+        dir.write("outbox/pending", b"unconfirmed").unwrap();
+        dir.write("log", b"history").unwrap();
+        let radio = ScriptRadio::new();
+        let result = join(
+            &dir,
+            radio.clone(),
+            FakeClock::new(),
+            &FakeTime::new(WALL0),
+            &mut Xorshift(1),
+            &invite().to_text(),
+        )
+        .await;
+        assert_eq!(dir.read("outbox/pending").unwrap(), b"unconfirmed");
+        assert_eq!(dir.read("log").unwrap(), b"history");
+        assert_eq!(dir.read("invite.txt"), old.map(String::into_bytes));
+        assert!(radio.0.lock().unwrap().sent.is_empty());
+        assert!(result.unwrap_err().to_string().contains("--state"));
+    }
+}
+
+#[test]
+fn join_propagates_an_invite_read_error() {
+    let dir = temp("join-read-error");
+    fs::create_dir(dir.path("invite.txt")).unwrap();
+    assert!(matches!(dir.check_join(&invite()), Err(Error::Io(_))));
 }
 
 #[tokio::test]

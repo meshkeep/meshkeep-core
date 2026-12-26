@@ -139,10 +139,6 @@ impl StateDir {
         Ok(())
     }
 
-    fn remove(&self, name: &str) {
-        let _ = fs::remove_file(self.path(name));
-    }
-
     /// Delete a record and make the deletion durable. A record already gone is fine.
     fn delete(&self, name: &str) -> Result<()> {
         let p = self.path(name);
@@ -181,21 +177,43 @@ impl StateDir {
         Ok(())
     }
 
-    fn wipe(&self) {
-        for d in ["outbox", "sync", "checked", "path"] {
-            let _ = fs::remove_dir_all(self.path(d));
+    // An invite can be reissued with different depots. The channel secret
+    // identifies which history and pending messages it is safe to reuse.
+    fn check_join(&self, invite: &Invite) -> Result<()> {
+        if let Some(current) = self.read_invite()? {
+            if current.secret.0 != invite.secret.0 {
+                return Err(Error::Msg(
+                    "this state directory belongs to another channel. Use --state DIR with a separate directory".into(),
+                ));
+            }
+        } else {
+            for name in ["meta", "stream", "log", "outbox", "sync", "checked", "path"] {
+                if self.path(name).try_exists()? {
+                    return Err(Error::Msg(
+                        "existing client state has no invite. Restore invite.txt or use --state DIR with a separate directory".into(),
+                    ));
+                }
+            }
         }
-        for f in ["log", "stream"] {
-            self.remove(f);
-        }
+        Ok(())
+    }
+
+    fn read_invite(&self) -> Result<Option<Invite>> {
+        let text = match fs::read(self.path("invite.txt")) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        Invite::from_text(&String::from_utf8_lossy(&text))
+            .map(Some)
+            .map_err(|_| Error::Msg(
+                "stored invite is damaged. Restore invite.txt or use --state DIR with a separate directory".into(),
+            ))
     }
 
     fn load_invite(&self) -> Result<Invite> {
-        let text = self.read("invite.txt").ok_or_else(|| {
-            Error::Msg("no invite: run `client join <MESHKEEP:...>` first".into())
-        })?;
-        Invite::from_text(&String::from_utf8_lossy(&text))
-            .map_err(|_| Error::Msg("stored invite is damaged; join again".into()))
+        self.read_invite()?
+            .ok_or_else(|| Error::Msg("no invite: run `client join <MESHKEEP:...>` first".into()))
     }
 }
 
@@ -436,6 +454,7 @@ pub async fn join<T: Transport, C: Clock>(
 ) -> Result<Vec<String>> {
     let invite = Invite::from_text(invite_text)
         .map_err(|_| Error::Msg("invite refused: not a valid invite".into()))?;
+    dir.check_join(&invite)?;
     let mut comp = open_companion(transport, clock, Some(COMMAND_TIMEOUT_MS));
     let info = comp.device_query(APP_VER).await?;
     let name: String = if invite.event_name.is_empty() {
@@ -472,14 +491,6 @@ pub async fn join<T: Transport, C: Clock>(
         .ok_or_else(|| Error::Msg("no free channel slot on the companion".into()))?;
     if found.is_none() {
         comp.set_channel(slot, &name, secret).await?;
-    }
-    // A different channel starts afresh; the same one keeps its state.
-    let same = dir
-        .load_invite()
-        .map(|old| old.secret.0 == invite.secret.0)
-        .unwrap_or(false);
-    if !same {
-        dir.wipe();
     }
     dir.write("invite.txt", invite.to_text().as_bytes())?;
     dir.write("meta", format!("slot={slot}\n").as_bytes())?;
@@ -1046,6 +1057,7 @@ fn region_of(invite: &Invite) -> Option<[u8; 16]> {
 
 const CLIENT_USAGE: &str = "usage: mkhost client [--state DIR] (--tcp HOST:PORT | --port PATH) COMMAND\n\
 commands: join INVITE | send TEXT [--wait SECS] | watch | status | history\n\
+use a separate --state DIR for each channel\n\
 status and history need no radio";
 
 enum Link {
