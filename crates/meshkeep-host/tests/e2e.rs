@@ -22,6 +22,8 @@
 // Members are indexed 0 to 2 across parallel arrays (names, nodes, directories).
 #![allow(clippy::needless_range_loop)]
 
+mod common;
+
 use std::cell::RefCell;
 use std::fs;
 use std::future::Future;
@@ -29,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use meshkeep_companion::{Clock, Companion};
@@ -278,19 +280,27 @@ impl Time for SimClock {
     }
 }
 
+#[test]
+fn scratch_roots_leave_another_runs_files_alone() {
+    let parent = TempDir::new("collision");
+    let first = common::Root::claim(parent.path());
+    let marker = first.path().join("pending");
+    fs::write(&marker, b"still in use").unwrap();
+    let second = common::Root::claim(parent.path());
+    assert_ne!(first.path(), second.path());
+    let claimed = second.path().to_owned();
+    drop(second);
+    assert!(!claimed.exists());
+    assert_eq!(fs::read(marker).unwrap(), b"still in use");
+}
+
 /// A temp directory removed when dropped.
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "mkhost-e2e-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
+        let p = common::temp_path(tag);
+        fs::create_dir(&p).unwrap();
         Self(p)
     }
     fn path(&self) -> &Path {

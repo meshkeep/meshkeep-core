@@ -2,9 +2,9 @@
 //! waits. The bench is a companion `wio1`, a stock repeater `wio2` and a depot build `heltec` with
 //! repeat on that stands in for a second repeater.
 
+mod common;
+
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use meshkeep_companion::FakeClock;
 use meshkeep_companion::codes::cmd;
@@ -13,16 +13,7 @@ use meshkeep_host::bench::{BenchFile, Outcome, Scenario, Verdict, b1, b2, b3, b5
 
 const RUN: u32 = 1_765_929_600;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "mkscn-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = fs::remove_dir_all(&d);
-    d
-}
+use common::temp_path as temp_dir;
 
 async fn drive<F: Future>(clock: &FakeClock, f: F) -> F::Output {
     tokio::pin!(f);
