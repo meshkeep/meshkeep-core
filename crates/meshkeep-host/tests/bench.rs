@@ -1,9 +1,9 @@
 //! Bench harness tests: fake radios on a fake channel, a fake clock, a temp directory.
 //! No hardware, no real waits.
 
+mod common;
+
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use meshkeep_companion::codes::cmd;
 use meshkeep_companion::{Event, FakeClock, SelfInfo};
@@ -15,16 +15,7 @@ use meshkeep_host::bench::{
 };
 use meshkeep_host::clock::HostClock;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "mkbench-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = fs::remove_dir_all(&d);
-    d
-}
+use common::temp_path as temp_dir;
 
 /// Polls `f`, advancing the fake clock 10 ms whenever it is waiting.
 async fn drive<F: Future>(clock: &FakeClock, f: F) -> F::Output {

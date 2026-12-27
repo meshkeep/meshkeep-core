@@ -1,8 +1,9 @@
 //! S18 companion bench scenarios on fake radios and a fake clock.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use meshkeep_companion::FakeClock;
 use meshkeep_core::api::{Command, FORMAT_2};
@@ -19,16 +20,7 @@ const RUN: u32 = 1_765_929_600;
 const SECRET: [u8; 16] = [0x5a; 16];
 const DEPOT: DepotId = DepotId([0x32; 4]);
 
-fn temp_dir(tag: &str) -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "mkcmp-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = fs::remove_dir_all(&d);
-    d
-}
+use common::temp_path as temp_dir;
 
 /// A directory removed when dropped, so a failed assertion leaves nothing.
 struct Scratch(PathBuf);

@@ -1,8 +1,8 @@
 //! The compatibility scenario on fake radios and a fake clock. No hardware, no real waits.
 
+mod common;
+
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use meshkeep_companion::FakeClock;
 use meshkeep_core::ChannelSecret;
@@ -13,16 +13,7 @@ use meshkeep_host::clock::HostClock;
 
 const INVITE: [u8; 16] = [0x5a; 16];
 
-fn temp_dir(tag: &str) -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "mkcompat-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = fs::remove_dir_all(&d);
-    d
-}
+use common::temp_path as temp_dir;
 
 async fn drive<F: Future>(clock: &FakeClock, f: F) -> F::Output {
     tokio::pin!(f);

@@ -1,10 +1,11 @@
 //! End to end tests of the host depot: a fake companion transport, a fake
 //! clock, a real file store in a temp directory. No radio, no network.
 
+mod common;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use meshkeep_companion::{Companion, Event, FakeClock, Transport};
@@ -155,36 +156,8 @@ struct Rig {
     restart: u32,
 }
 
-/// Removes the directories made by this test's thread when the thread ends, so reruns and
-/// parallel tests never share or inherit one.
-struct Cleanup(std::cell::RefCell<Vec<PathBuf>>);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        for p in self.0.borrow().iter() {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
-}
-
-thread_local! {
-    static CLEANUP: Cleanup = const { Cleanup(std::cell::RefCell::new(Vec::new())) };
-}
-
-fn unique_dir(prefix: &str) -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let d = std::env::temp_dir().join(format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&d);
-    CLEANUP.with(|c| c.0.borrow_mut().push(d.clone()));
-    d
-}
-
 fn temp_dir() -> PathBuf {
-    unique_dir("mkhost-depot")
+    common::temp_path("mkhost-depot")
 }
 
 fn member() -> MemberKeys {
