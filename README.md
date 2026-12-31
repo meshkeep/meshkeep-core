@@ -1,6 +1,8 @@
 # meshkeep-core
 
-Meshkeep adds guaranteed delivery to MeshCore private channels for event organisers. Guides for organisers and members: https://meshkeep.github.io/guides/. Design: https://github.com/meshkeep/meshkeep-spec.
+The existing radio protocol and host depot implement the earlier MeshCore trials. Their storage receipts record past writes. A promise to keep a complete report through a stated time requires a separate service.
+
+[Local handover design](https://meshkeep.github.io/how-it-works.html) · [Test results](https://meshkeep.github.io/status.html) · [Earlier trial guides](https://meshkeep.github.io/guides/)
 
 The Rust core of Meshkeep: protocol library, host depot and tools.
 
