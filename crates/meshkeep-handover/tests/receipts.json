@@ -1,0 +1,32 @@
+{
+  "task": {
+    "service": "protected", "site": "East", "generation": 4, "period": 8,
+    "report": "r1", "object": "o1", "request": "q1",
+    "started": 28800, "required_until": 72000, "uncertainty": 120
+  },
+  "receipt": {
+    "service": "protected", "site": "East", "generation": 4, "period": 8,
+    "report": "r1", "object": "o1", "request": "q1",
+    "remaining": 85800
+  },
+  "cases": [
+    {"name":"first receipt", "now":28830, "expect":["satisfied",114480]},
+    {"name":"duplicate two hours later", "now":36000, "expect":["satisfied",114480]},
+    {"name":"exact coverage", "now":71999, "receipt":{"remaining":43320}, "expect":["satisfied",72000]},
+    {"name":"one second short", "now":36000, "receipt":{"remaining":43319}, "expect":["insufficient",71999]},
+    {"name":"handover closed", "now":72000, "expect":["late",114480]},
+    {"name":"term elapsed", "now":114480, "expect":["expired",114480]},
+    {"name":"cancelled task", "now":30000, "cancelled":true, "expect":["cancelled",null]},
+    {"name":"clock lost", "now":null, "expect":["unknown",null]},
+    {"name":"clock moved backwards", "now":28799, "expect":["unknown",null]},
+    {"name":"unverified", "now":30000, "verified":false, "expect":["unmatched",null]},
+    {"name":"receipt not yet saved", "now":30000, "persisted":false, "expect":["pending",null]},
+    {"name":"ordinary storage", "now":30000, "receipt":{"service":"cached"}, "expect":["unmatched",null]},
+    {"name":"other site", "now":30000, "receipt":{"site":"West"}, "expect":["unmatched",null]},
+    {"name":"old store", "now":30000, "receipt":{"generation":3}, "expect":["unmatched",null]},
+    {"name":"old keys", "now":30000, "receipt":{"period":7}, "expect":["unmatched",null]},
+    {"name":"other report", "now":30000, "receipt":{"report":"r2"}, "expect":["unmatched",null]},
+    {"name":"different sealed bytes", "now":30000, "receipt":{"object":"o2"}, "expect":["unmatched",null]},
+    {"name":"old request", "now":30000, "receipt":{"request":"q0"}, "expect":["unmatched",null]}
+  ]
+}

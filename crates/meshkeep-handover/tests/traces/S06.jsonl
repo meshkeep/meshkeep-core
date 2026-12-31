@@ -1,0 +1,10 @@
+{"authority":"Alice: committed attempt","bytes":"{\"binding\":{\"service\":\"protected\",\"site\":\"East\",\"generation\":4,\"period\":8,\"report\":\"7-1\",\"object\":\"3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea\",\"request\":\"7-1-1\"},\"bytes\":[101],\"started\":1,\"deadline\":43200}","carrier_id":1}
+{"authority":"East: committed reservation","bytes":"{\"service\":\"protected\",\"site\":\"East\",\"generation\":4,\"period\":8,\"report\":\"7-1\",\"object\":\"3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea\",\"request\":\"7-1-1\",\"remaining\":86400}","carrier_id":2}
+{"authority":"East: authorised history","bytes":"{\"site\":{\"name\":\"East\",\"generation\":4},\"period\":8,\"through\":1,\"records\":[{\"position\":1,\"report\":\"7-1\",\"bytes\":[101]}]}","carrier_id":3}
+{"at":10,"check":"stale generation","cursor":1,"fresh":{"7-1":"South gate locked"},"original":"South gate locked","receipts":0,"reservations":1,"spent":1,"view":"Unconfirmed"}
+{"assessment":["late",86281],"observed_at":43200}
+{"authority":"East: authorised history","bytes":"{\"site\":{\"name\":\"East\",\"generation\":4},\"period\":8,\"through\":1,\"records\":[{\"position\":1,\"report\":\"7-1\",\"bytes\":[101]}]}","carrier_id":6}
+{"at":43200,"check":"late response","cursor":1,"fresh":{"7-1":"South gate locked"},"original":"South gate locked","receipts":1,"reservations":1,"spent":1,"view":"Held"}
+{"assessment":["expired",86281],"observed_at":86281}
+{"authority":"East: authorised history","bytes":"{\"site\":{\"name\":\"East\",\"generation\":4},\"period\":8,\"through\":1,\"records\":[{\"position\":1,\"report\":\"7-1\",\"bytes\":[101]}]}","carrier_id":9}
+{"at":86281,"check":"late response","cursor":1,"fresh":{"7-1":"South gate locked"},"original":"South gate locked","receipts":1,"reservations":1,"spent":1,"view":"Held"}
