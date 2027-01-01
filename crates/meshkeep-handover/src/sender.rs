@@ -19,8 +19,27 @@ pub enum View {
     Cancelled,
 }
 
+/// Experimental upper bound for automatic work, separate from the
+/// protection objective and the lifetime of signed evidence.
+pub const SEARCH: u64 = 33 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Via {
+    ScopedFlood,
+    Directed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    AttemptsSpent,
+    SearchEnded,
+    ClockUncertain,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Attempt {
+    via: Via,
+    retry_at: u64,
     request: Request,
     evidence: Option<Evidence>,
 }
@@ -46,6 +65,7 @@ pub struct Task {
     cancelled: bool,
     settled: Option<u64>,
     observed_through: u64,
+    clock_uncertain: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,6 +130,7 @@ impl Sender {
                 cancelled: false,
                 settled: None,
                 observed_through: now,
+                clock_uncertain: false,
             },
         );
         Ok(report)
@@ -134,7 +155,7 @@ impl Sender {
             return Some(View::Review);
         }
         let now = match now {
-            Some(n) if n >= task.observed_through => n,
+            Some(n) if !task.clock_uncertain && n >= task.observed_through => n,
             _ => return Some(View::Review),
         };
         Some(if let Some(end) = task.settled {
@@ -145,7 +166,7 @@ impl Sender {
             }
         } else if let Some(reason) = task.refusal {
             View::Refused(reason)
-        } else if now >= task.deadline || task.attempts.len() >= ATTEMPTS {
+        } else if task.stop(now).is_some() {
             View::Held
         } else if task.attempts.is_empty() {
             View::Saved
@@ -154,13 +175,44 @@ impl Sender {
         })
     }
 
-    /// Only dispatch the result returned by a successful Store::update.
+    /// Record local time even while no route is available. A missing or
+    /// regressed clock requires review across subsequent restarts. A read-only
+    /// view does not change durable state.
+    pub fn tick(&mut self, key: &str, now: Option<u64>) {
+        if let Some(task) = self.tasks.get_mut(key) {
+            task.record_time(now);
+        }
+    }
+
+    /// Directed, unpaced control used by the abstract failure cases.
     pub fn reserve(&mut self, key: &str, site: &Site, now: Option<u64>) -> Option<Offer> {
+        self.reserve_via(key, site, now, Via::Directed, 0)
+    }
+
+    /// Save the chosen route kind and minimum delay to the next attempt
+    /// together with the spend. Dispatch only after a successful Store::update.
+    /// A committed attempt consumes one maximum-frame allowance even if
+    /// the host crashes before it knows whether the radio sent anything.
+    pub fn reserve_via(
+        &mut self,
+        key: &str,
+        site: &Site,
+        now: Option<u64>,
+        via: Via,
+        wait: u64,
+    ) -> Option<Offer> {
+        self.tick(key, now);
         if !matches!(self.view(key, site, now)?, View::Saved | View::Unconfirmed) {
             return None;
         }
         let started = now?;
         let task = self.tasks.get_mut(key)?;
+        if (via == Via::ScopedFlood && !task.attempts.is_empty())
+            || task.retry_at().is_some_and(|next| started < next)
+        {
+            return None;
+        }
+        let retry_at = started.checked_add(wait)?.min(task.created + SEARCH);
         let binding = Binding {
             site: site.name.clone(),
             generation: site.generation,
@@ -170,8 +222,9 @@ impl Sender {
             object: reference(&task.sealed),
             request: format!("{}-{}", task.report, task.attempts.len() + 1),
         };
-        task.observed_through = started;
         task.attempts.push(Attempt {
+            via,
+            retry_at,
             request: Request {
                 binding: binding.clone(),
                 started,
@@ -222,7 +275,7 @@ impl Sender {
         {
             return unmatched;
         }
-        let now = now.filter(|t| *t >= task.observed_through);
+        let now = now.filter(|t| !task.clock_uncertain && *t >= task.observed_through);
         let assessment = attempt.request.assess(
             &receipt,
             Observation {
@@ -237,9 +290,7 @@ impl Sender {
             first_seen: now,
             assessment,
         });
-        if let Some(t) = now {
-            task.observed_through = t;
-        }
+        task.record_time(now);
         if let Assessment(Decision::Satisfied, Some(end)) = assessment {
             task.settled = Some(task.settled.unwrap_or(end).max(end));
         }
@@ -259,6 +310,37 @@ impl Sender {
 }
 
 impl Task {
+    fn record_time(&mut self, now: Option<u64>) {
+        match now {
+            Some(t) if t >= self.observed_through => self.observed_through = t,
+            _ => self.clock_uncertain = true,
+        }
+    }
+
+    /// Reason the automatic search must stop. The sender view gives
+    /// cancellation, verified proof, policy and refusal precedence.
+    pub fn stop(&self, now: u64) -> Option<Stop> {
+        if self.clock_uncertain || now < self.observed_through {
+            Some(Stop::ClockUncertain)
+        } else if self.spent() >= ATTEMPTS {
+            Some(Stop::AttemptsSpent)
+        } else if now >= self.created + SEARCH {
+            Some(Stop::SearchEnded)
+        } else {
+            None
+        }
+    }
+
+    /// Earliest time allowed by the last reservation. Eligibility still
+    /// requires an authorised route, remaining budget and a live search.
+    pub fn retry_at(&self) -> Option<u64> {
+        self.attempts.last().map(|a| a.retry_at)
+    }
+
+    pub fn initial_route(&self) -> Option<Via> {
+        self.attempts.first().map(|a| a.via)
+    }
+
     pub fn original(&self) -> &str {
         &self.original
     }

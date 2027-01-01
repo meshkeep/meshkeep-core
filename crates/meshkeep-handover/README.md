@@ -44,6 +44,16 @@ The isolation control offers work every five simulated minutes. Across separate 
 
 [Store](src/store.rs) writes a checksummed snapshot, syncs a staging file, replaces the prior file and syncs the directory while holding a writer lock. The harness returns a proposed send or response only after a successful transaction. An I/O error may mean the commit already happened. Reopen before deciding. The child-process test exits at four write boundaries for each of seven attempt reservations. It checks both the retained original and the spent count on reopening. This exercises process failure on a running host. Media failure and power loss remain untested.
 
+## When automatic work stops
+
+The [timed controls](deadlines.md) exposed a gap. A sender that used its one flood and never acquired a route had six attempts left and no useful action. The host reference now stops automatic search at the earlier of seven committed attempts and 33 minutes from the original submission. The clock starts even if the first offer never goes out. The reason is visible through `Task::stop`. A held report can still receive valid proof for outstanding work. Its twelve-hour service objective stays fixed.
+
+Use `Sender::reserve_via` inside a store update. Only the first reservation can use a scoped flood. Supply the next minimum wait in whole seconds. The attempt, route kind and earliest retry survive an ambiguous commit together. The reference charges one maximum frame per spend. The radio tests also check actual airtime. A caller must enforce the chosen transmission kind, frame limit and eligibility of the directed path. The abstract `reserve` control requests a directed attempt with no additional wait.
+
+Record a clock observation with `Sender::tick` in the same durable store even without a send opportunity. Missing or regressed time latches review for the affected job. Reopening or supplying a plausible reading later does not restore authority to transmit. A read-only view cannot record a fault. This experiment assumes a trustworthy clock when provided. It cannot detect a coherent rollback of both time and storage. Reconciliation, path provisioning, actual dispatch observations and shared scheduling remain open.
+
+The cold test reopens at 1, 5, 15 and 45 minute intervals through three hours and repeatedly asks for a flood. Exactly one reservation survives. Further cases check interrupted replacement, early retrial, a response crossing the cutoff and loss of clock continuity.
+
 ## Assumptions and exclusions
 
 - One conversation, one author stream, one selected site. The caller supplies a fresh stream on replacement. Simulated seconds share an origin for request validity. The sender credits only request start plus remaining duration less a 120-second test allowance. Its 12-hour objective stays fixed. The depot reserves for 24 hours from first admission. These are test values.

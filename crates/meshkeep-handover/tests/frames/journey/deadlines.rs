@@ -165,16 +165,15 @@ fn run_policy(
     } else {
         ATTEMPTS
     };
+    let mut start = 0;
     for i in 0..tries {
-        let start = if i == 0 {
-            0
-        } else {
-            i as u64 * PERIOD + jitter.below(10_001)
-        };
+        let next = (i + 1) as u64 * PERIOD + jitter.below(10_001);
         assert!(sim.now() <= start);
         sim.run_until(start + COMMIT).unwrap();
-        let offer = sender.reserve(START + start / 1000).unwrap();
         let cold = i == 0 && source != RouteSource::Warm;
+        let wait = next / 1000 - start / 1000;
+        let offer = sender.reserve(START + start / 1000, cold, wait).unwrap();
+        start = next;
         let raw = make_offer(&offer, &route, cold);
         reserved_ms += RadioParams::UK_NARROW.airtime_ms(raw.len());
         assert!(reserved_ms <= budget);
@@ -196,25 +195,15 @@ fn run_policy(
             break;
         }
     }
-    let view = |ms| {
-        sender
-            .model
-            .view(PRESS, &east(), Some(START + ms / 1000))
-            .unwrap()
-    };
     for at in [40 * 60_000, END] {
         sim.run_until(at).unwrap();
+        let now = Some(START + at / 1000);
+        sender.model.tick(PRESS, now);
+        let view = sender.model.view(PRESS, &east(), now).unwrap();
         if result.recorded.is_none() {
-            assert_eq!(
-                view(at),
-                if source == RouteSource::Cold {
-                    View::Unconfirmed
-                } else {
-                    View::Held
-                }
-            );
+            assert_eq!(view, View::Held);
         } else {
-            assert!(matches!(view(at), View::Protected(_)));
+            assert!(matches!(view, View::Protected(_)));
         }
     }
     // Inspect the other station only after the sender has finished.
