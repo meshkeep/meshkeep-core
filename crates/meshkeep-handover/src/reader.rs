@@ -237,3 +237,49 @@ impl Reader {
         true
     }
 }
+
+impl Reader {
+    /// For the local member's display only. Includes private report text.
+    /// Distinguishes gaps and explicit expiry without iterating over every
+    /// missing position in a potentially sparse inventory.
+    pub fn timeline_text(&self) -> String {
+        use std::fmt::Write;
+        let Some(site) = &self.site else {
+            return "No verified inventory yet.".into();
+        };
+        let mut text = format!(
+            "{:?} generation {} · period {}\nChecked through position {} of {}.",
+            site.name, site.generation, self.period, self.cursor, self.through
+        );
+        if self.replacement {
+            text.push_str("\nSite changed. Earlier saved history is separate.");
+        }
+        if self.conflict {
+            text.push_str("\nConflicting reports observed. Review the stored history.");
+        }
+        let mut entries = BTreeMap::new();
+        for (position, id, body) in self.records() {
+            entries.insert(position, format!("#{position}  {body:?}  ({id:?})"));
+        }
+        for (ranges, description) in [
+            (&self.missing()[..], "Missing"),
+            (self.expired_unread(), "Expired before retrieval"),
+        ] {
+            for &(start, end) in ranges {
+                let range = if start == end {
+                    format!("#{start}")
+                } else {
+                    format!("#{start}–{end}")
+                };
+                entries.insert(start, format!("{range}  [{description}]"));
+            }
+        }
+        if self.through == 0 {
+            text.push_str("\nThis inventory is empty.");
+        }
+        for entry in entries.values() {
+            write!(text, "\n{entry}").unwrap();
+        }
+        text
+    }
+}
