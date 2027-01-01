@@ -38,7 +38,7 @@ fn message(index: usize) -> String {
 }
 
 fn populated() -> Depot {
-    let mut site = Depot::new(east(), access(), N);
+    let mut site = Depot::new(east(), access(), N + 2);
     for i in 0..N {
         let stream = 100 + i as u32;
         let mut sender = author(stream.into());
@@ -135,7 +135,7 @@ impl Visitor {
                 };
                 // This experiment has one static inventory. A change in
                 // expiry or generation would require a new observation.
-                if w.expired != 0 || w.through > N as u32 {
+                if w.expired != 0 || w.through > (N + 2) as u32 {
                     return;
                 }
                 self.boundary = Some(w.through);
@@ -178,7 +178,7 @@ impl Visitor {
         let Some(boundary) = self.boundary else {
             return;
         };
-        if self.visible.pending().is_none() && self.visible.cursor() == 0 {
+        if self.visible.pending().is_none() && self.visible.cursor() < u64::from(boundary) {
             assert!(self.visible.begin(&east(), 8, boundary.into()));
         }
         for w in self.window.iter().chain(self.pages.values()) {
@@ -505,3 +505,6 @@ fn visibility_matrix() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[path = "sharing/mixed.rs"]
+mod mixed;

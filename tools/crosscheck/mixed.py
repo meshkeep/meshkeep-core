@@ -1,0 +1,88 @@
+"""Score the two-author controls by group. No network or radio required."""
+import csv
+import itertools
+from collections import defaultdict
+from pathlib import Path
+from statistics import mean, stdev
+
+TESTS = Path(__file__).resolve().parents[2] / "crates/meshkeep-handover/tests"
+MINUTES = {0: 5, 10: 10, 20: 30}
+MODES = ["Single", "Second", "Listen"]
+TIMINGS = ["Original", "ShiftReaders", "WiderRetries"]
+LOADS = ["Authors", "Both"]
+STARTS = ["false", "true"]
+FIRST, FRESH = 881000, 981000
+
+
+def parse(name, expected):
+    with (TESTS / name).open(encoding="utf8", newline="") as f:
+        for row, key in zip(csv.DictReader(f), expected, strict=True):
+            seed, loss, load, spread, policy = key
+            if (int(row["seed"]), int(row.get("loss", 0)), row["load"], row["spread"],
+                    row.get("policy", row.get("timing"))) != key:
+                raise ValueError((key, row))
+            values = {k: int(v or 0) for k, v in row.items()
+                      if k not in {"spread", "load", "policy", "timing"}}
+            if "site_tx" in values:
+                v = values
+                if not (0 <= v["reader_replies"] <= v["reader_tx"] <= 96
+                        and 0 <= v["author_tx"] <= 14
+                        and 0 <= v["author_replies"] <= min(24, 2 * v["author_tx"])
+                        and v["site_tx"] == v["reader_replies"] + v["author_replies"]):
+                    raise ValueError(row)
+                values["air_ms"] = sum(v[r + "_ms"] for r in ("site", "relay", "author", "reader"))
+            a, b = values["a_ms"], values["b_ms"]
+            values["timely"] = sum(0 < t <= MINUTES[loss] * 60000 for t in (a, b))
+            values["pair"] = int(values["timely"] == 2)
+            values["joint"] = int(values["pair"] and values["old"] == values["both"] == 16)
+            values["confirmed"] = int(a > 0) + int(b > 0)
+            if not (0 <= values["confirmed"] <= values["admitted"] <= 2
+                    and 0 <= values["old"] * 16 <= values["visible"] <= 256
+                    and 0 <= values["both"] * 2 <= values["new"] <= 16 * values["admitted"]
+                    and values["worst"] * 16 <= values["visible"]
+                    and (load != "Authors" or values["visible"] + values["new"] == 0)
+                    and (load != "Readers" or values["admitted"] == 0)):
+                raise ValueError(row)
+            yield key, values
+
+
+def batches():
+    groups = defaultdict(list)
+    cases = [("Readers", "false", "Single"), *itertools.product(LOADS, STARTS, MODES)]
+    keys = ((s, loss, *case) for s in range(FIRST, FIRST + 50) for loss in MINUTES for case in cases)
+    originals = {}
+    for key, v in parse("mixed.csv", keys):
+        seed, loss, load, spread, policy = key
+        groups[FIRST, loss, load, spread, policy].append(v)
+        if loss == 0 and policy == "Single" and load != "Readers":
+            originals[seed, load, spread] = v
+    seeds = [*range(FIRST, FIRST + 50), *range(FRESH, FRESH + 50)]
+    keys = itertools.product(seeds, [0], LOADS, STARTS, TIMINGS)
+    for key, v in parse("timing.csv", keys):
+        seed, loss, load, spread, timing = key
+        base = FIRST if seed < FRESH else FRESH
+        if timing == "Original" and base == FIRST:
+            prior = originals.pop((seed, load, spread))
+            if any(prior[k] != n for k, n in v.items()):
+                raise ValueError(key)
+        groups[base, loss, load, spread, timing].append(v)
+    if originals:
+        raise ValueError(originals.keys())
+    return groups
+
+
+def report():
+    groups = batches()
+    columns = "admitted confirmed timely pair old both joint visible new withheld".split()
+    print("base loss load spread condition", *columns, "air_s paired_timely_per_group")
+    for key, runs in groups.items():
+        reference = "Original" if key[-1] in TIMINGS else "Single"
+        controls = groups[(*key[:-1], reference)]
+        diff = [a["timely"] - b["timely"] for a, b in zip(runs, controls, strict=True)]
+        print(*key, *(sum(r[k] for r in runs) for k in columns),
+              f'{mean(r["air_ms"] for r in runs)/1000:.1f}',
+              f'{mean(diff):+.2f} +/- {2.010*stdev(diff)/len(diff)**.5:.2f}')
+
+
+if __name__ == "__main__":
+    report()

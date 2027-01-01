@@ -73,3 +73,5 @@ python3 tools/crosscheck/sharing.py
 ```
 
 The [300 network comparisons](tests/visibility.csv) have SHA-256 `0e94c56e43a51e138c9173ef2117ced35617524a47207d2c0a56020021cb65b7`. Run the earlier sharing command too to check the original 900 traffic rows.
+
+The [mixed comparison](mixed.md) adds two senders while these readers are catching up.
