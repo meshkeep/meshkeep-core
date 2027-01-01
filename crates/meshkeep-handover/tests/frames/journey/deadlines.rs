@@ -11,24 +11,24 @@ const PERIOD: u64 = 90_000;
 const END: u64 = 3 * 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Replies {
+pub(super) enum Replies {
     Single,
     Identical,
     Second,
     Listen,
 }
 
-struct Pending {
-    at: u64,
-    route: Path,
-    initial: Vec<u8>,
-    repeat: Vec<u8>,
+pub(super) struct Pending {
+    pub(super) at: u64,
+    pub(super) route: Path,
+    pub(super) initial: Vec<u8>,
+    pub(super) repeat: Vec<u8>,
 }
 
 impl Pending {
     // A forwarded direct packet loses exactly the first hash. Hearing this
     // says nothing about what arrived beyond that first repeater.
-    fn forwarded(&self, raw: &[u8]) -> bool {
+    pub(super) fn forwarded(&self, raw: &[u8]) -> bool {
         let (Ok(first), Ok(next)) = (RawPacket::decode(&self.initial), RawPacket::decode(raw))
         else {
             return false;

@@ -43,11 +43,16 @@ impl Reader {
             .map(|(&position, id)| (position, id.as_str(), self.history[id].as_str()))
     }
 
-    /// Establish a fresh reader's boundary from its own verified site
+    /// Establish or refresh a completed boundary from the reader's own verified site
     /// answer. No overheard object can do this. A new scope needs a new
     /// discovery operation or a complete checked page from the new site.
     pub fn begin(&mut self, pinned: &Site, period: u64, through: u64) -> bool {
-        if self.site.is_some() {
+        if let Some(current) = &self.site
+            && (current != pinned
+                || self.period != period
+                || self.pending().is_some()
+                || through < self.through)
+        {
             return false;
         }
         self.site = Some(pinned.clone());

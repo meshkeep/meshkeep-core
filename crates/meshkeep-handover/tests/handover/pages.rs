@@ -291,3 +291,33 @@ fn expiry_excludes_records_already_saved_out_of_order() {
     assert!(empty.begin(&east(), 8, u64::MAX));
     assert_eq!(empty.missing(), [(1, u64::MAX)]);
 }
+
+#[test]
+fn a_refresh_must_wait_for_the_original_boundary_and_keep_its_scope() {
+    let mut r = Run::new(2);
+    add(&mut r, 1);
+    let mut reader = Reader::default();
+    assert!(reader.begin(&east(), 8, 1));
+    assert!(!reader.begin(&east(), 8, 2));
+    assert!(
+        reader.read_page(
+            &east(),
+            8,
+            &r.depot()
+                .read()
+                .unwrap()
+                .page("Bob", 8, 0, None, 1)
+                .unwrap(),
+            decode
+        )
+    );
+    let mut replaced = east();
+    replaced.generation += 1;
+    assert!(!reader.begin(&replaced, 8, 2));
+    assert!(!reader.begin(&east(), 9, 2));
+    assert!(!reader.begin(&east(), 8, 0));
+    assert!(reader.begin(&east(), 8, 2));
+    assert_eq!(reader.cursor(), 1);
+    assert_eq!(reader.missing(), [(2, 2)]);
+    assert_eq!(reader.history()["7-1"], TEXT);
+}
