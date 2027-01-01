@@ -205,3 +205,89 @@ fn cannot_reassign_a_position_or_repeat_a_report_across_pages() {
     assert_eq!(reader.cursor(), 1);
     assert_eq!(reader.history().len(), 1);
 }
+
+#[test]
+fn later_reports_are_visible_with_exact_gaps_across_reopen() {
+    let mut r = Run::new(3);
+    for n in 1..=3 {
+        add(&mut r, n);
+    }
+    let site = r.depot().read().unwrap();
+    let page = |after| site.page("Bob", 8, after, Some(3), 1).unwrap();
+    let mut reader = Reader::default();
+    assert!(!reader.read_later(&east(), 8, &page(2), decode));
+    assert!(reader.begin(&east(), 8, 3));
+    assert!(!reader.begin(&east(), 8, 4));
+    assert!(!reader.read_later(&east(), 8, &page(0), decode));
+    let mut different = page(2);
+    different.inventory.through = 4;
+    assert!(!reader.read_later(&east(), 8, &different, decode));
+    let mut expired = page(2);
+    expired.inventory.expired_through = 2;
+    assert!(!reader.read_later(&east(), 8, &expired, decode));
+    assert_eq!(reader.missing(), [(1, 3)]);
+    r.reader().update(Cut::None, |s| *s = reader).unwrap();
+    assert!(
+        r.reader()
+            .update(Cut::None, |s| s.read_later(&east(), 8, &page(1), decode))
+            .unwrap()
+    );
+    assert!(
+        r.reader()
+            .update(Cut::BeforeRename, |s| s.read_later(
+                &east(),
+                8,
+                &page(2),
+                decode
+            ))
+            .is_err()
+    );
+    let reader = r.reader().read().unwrap();
+    assert_eq!(reader.history()["7-2"], TEXT);
+    assert_eq!(reader.cursor(), 0);
+    assert_eq!(reader.missing(), [(1, 1), (3, 3)]);
+    assert_eq!(reader.records().collect::<Vec<_>>(), vec![(2, "7-2", TEXT)]);
+    assert!(
+        r.reader()
+            .update(Cut::None, |s| s.read_later(&east(), 8, &page(2), decode))
+            .unwrap()
+    );
+    let mut reader = r.reader().read().unwrap();
+    assert_eq!(reader.history()["7-3"], "Road clear");
+    assert_eq!(reader.missing(), [(1, 1)]);
+    assert!(reader.read_page(&east(), 8, &page(0), decode));
+    assert_eq!(reader.cursor(), 3);
+    assert!(reader.missing().is_empty());
+    assert_eq!(reader.history().len(), 3);
+}
+
+#[test]
+fn expiry_excludes_records_already_saved_out_of_order() {
+    let mut r = Run::new(3);
+    for n in 1..=3 {
+        add(&mut r, n);
+    }
+    let mut site = r.depot().read().unwrap();
+    let mut reader = Reader::default();
+    assert!(reader.begin(&east(), 8, 3));
+    assert!(reader.read_later(
+        &east(),
+        8,
+        &site.page("Bob", 8, 1, None, 1).unwrap(),
+        decode
+    ));
+    site.compact(Some(TERM + 3)).unwrap();
+    assert!(reader.read_page(
+        &east(),
+        8,
+        &site.page("Bob", 8, 0, Some(3), 1).unwrap(),
+        decode
+    ));
+    assert_eq!(reader.expired_unread(), [(1, 1), (3, 3)]);
+    assert!(reader.missing().is_empty());
+    assert_eq!(reader.cursor(), 3);
+    assert_eq!(reader.history()["7-2"], TEXT);
+    let mut empty = Reader::default();
+    assert!(empty.begin(&east(), 8, u64::MAX));
+    assert_eq!(empty.missing(), [(1, u64::MAX)]);
+}

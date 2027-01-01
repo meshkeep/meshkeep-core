@@ -48,3 +48,28 @@ python3 tools/crosscheck/sharing.py
 ```
 
 Expected SHA-256 `3a6bfb59688ee3b0bae154a92e56f0cf010f9a0d328d11397fc210e9083f76c5`. The script checks the complete matrix and uses the sample standard deviation of the 50 differences with a 2.010 multiplier on the standard error.
+
+## Showing a later report with a gap
+
+Replaying the same cached traffic makes it possible to separate two things a reader cares about. A station may have verified report 2 while still missing report 1. It can show report 2 alongside an explicit gap. The checked cursor stays at zero. When report 1 arrives, the cursor covers both. If the depot explicitly expires both reports first, only report 1 counts as expired unread.
+
+The second view has no input to the scheduler. It requires the reader's own signed boundary before using later signed pages, matching full digests and opened objects in that inventory. The [host tests](tests/handover/pages.rs) reopen after a failed write and check the exact positions, including expiry across an already saved record. An object without a page, a page without an object, a changed boundary or an earlier scope cannot fill a gap.
+
+These are exploratory replays of the second batch above. No new independent sample was drawn.
+
+| Loss | Contiguous pairs | Verified pairs visible | Readers seeing anything | Mean wait to see anything |
+| --- | ---: | ---: | ---: | ---: |
+| Clean | 12,800 | 12,800 | 800 of 800 | 611 s |
+| 10% | 6,854 | 7,851 | 786 of 800 | 1,186 s |
+| 20% | 1,826 | 2,119 | 618 of 800 | 2,125 s |
+
+The 10% runs gained an average 19.94 reader/report pairs per group (approximate paired 95% interval ±2.28). At 20% the gain was 5.86 (±1.15). The earlier requests, traffic, checked cursors and whole-history results stayed unchanged. **No lossy history became complete.** No reader-facing wording or interface has been tested with people.
+
+```sh
+out=$(mktemp -d)
+HANDOVER_RESULTS="$out/raw.csv" cargo test --release --locked -p meshkeep-handover --test frames visibility_matrix -- --ignored
+cmp crates/meshkeep-handover/tests/visibility.csv "$out/raw.csv"
+python3 tools/crosscheck/sharing.py
+```
+
+The [300 network comparisons](tests/visibility.csv) have SHA-256 `0e94c56e43a51e138c9173ef2117ced35617524a47207d2c0a56020021cb65b7`. Run the earlier sharing command too to check the original 900 traffic rows.

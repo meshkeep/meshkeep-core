@@ -62,6 +62,10 @@ enum Policy {
 
 #[derive(Default)]
 struct Visitor {
+    // A second view consumes the same authenticated inputs. It never
+    // participates in scheduling or sends requests.
+    visible: Reader,
+    visible_first: Option<u64>,
     pages: BTreeMap<u32, Window>,
     objects: BTreeMap<[u8; 32], (Query, Vec<u8>)>,
     reader: Reader,
@@ -161,7 +165,53 @@ impl Visitor {
             }
             _ => return,
         }
+        if cached {
+            self.show_available(at);
+        }
         self.advance(at);
+        if cached {
+            assert_eq!(self.visible.cursor(), self.reader.cursor());
+        }
+    }
+
+    fn show_available(&mut self, at: u64) {
+        let Some(boundary) = self.boundary else {
+            return;
+        };
+        if self.visible.pending().is_none() && self.visible.cursor() == 0 {
+            assert!(self.visible.begin(&east(), 8, boundary.into()));
+        }
+        for w in self.window.iter().chain(self.pages.values()) {
+            let Some(digest) = w.digest else {
+                continue;
+            };
+            let pos = u64::from(w.position().unwrap());
+            if !self
+                .visible
+                .missing()
+                .iter()
+                .any(|&(a, b)| a <= pos && pos <= b)
+            {
+                continue;
+            }
+            let Some((token, raw)) = self.objects.get(&digest) else {
+                continue;
+            };
+            let query = Query {
+                reader: token.reader,
+                serial: token.serial,
+                ..w.query
+            };
+            let Some(page) = (Window { query, ..*w }).complete(Some(raw)) else {
+                continue;
+            };
+            if page.after == self.visible.cursor() {
+                assert!(self.visible.read_page(&east(), 8, &page, member_open));
+            } else {
+                assert!(self.visible.read_later(&east(), 8, &page, member_open));
+            }
+            self.visible_first.get_or_insert(at);
+        }
     }
 
     fn advance(&mut self, at: u64) {
@@ -202,6 +252,10 @@ impl Visitor {
 
 #[derive(Default, Debug)]
 struct Group {
+    visible: usize,
+    visible_useful: usize,
+    visible_worst: usize,
+    visible_wait: u64,
     anchored: usize,
     useful: usize,
     complete: usize,
@@ -271,6 +325,7 @@ fn trial(seed: u64, loss: u8, policy: Policy) -> Group {
     }
     let mut outcome = Group {
         worst: N,
+        visible_worst: N,
         ..Group::default()
     };
     for visitor in readers {
@@ -283,6 +338,30 @@ fn trial(seed: u64, loss: u8, policy: Policy) -> Group {
         }
         assert_eq!(visitor.reader.cursor(), count as u64);
         assert_eq!(visitor.finished.is_some(), count == N);
+        if policy == Policy::Cached {
+            let visible = visitor.visible.history().len();
+            assert!(visible >= count && visible <= N);
+            assert_eq!(visible == N, count == N);
+            let gaps = visitor.visible.missing();
+            if visitor.boundary.is_some() {
+                assert_eq!(
+                    gaps.iter().map(|(a, b)| b - a + 1).sum::<u64>() as usize,
+                    N - visible
+                );
+                for i in 0..N {
+                    let missing = gaps.iter().any(|&(a, b)| (a..=b).contains(&(1 + i as u64)));
+                    let id = format!("{}-1", 100 + i);
+                    assert_eq!(
+                        visitor.visible.history().get(&id),
+                        (!missing).then(|| message(i)).as_ref()
+                    );
+                }
+            }
+            outcome.visible += visible;
+            outcome.visible_useful += usize::from(visible > 0);
+            outcome.visible_worst = outcome.visible_worst.min(visible);
+            outcome.visible_wait += visitor.visible_first.unwrap_or(120 * SLOT);
+        }
         outcome.anchored += usize::from(visitor.boundary.is_some());
         outcome.useful += usize::from(visitor.first.is_some());
         outcome.complete += usize::from(count == N);
@@ -387,10 +466,42 @@ fn no_passive_start_or_advancing_over_a_gap() {
     v.hear(500, &two, None, Policy::Cached, &key);
     v.hear(600, &next, None, Policy::Cached, &key);
     assert_eq!(v.reader.cursor(), 0);
+    assert_eq!(v.visible.cursor(), 0);
+    assert_eq!(v.visible.history()["101-1"], message(1));
+    assert_eq!(v.visible.missing(), [(1, 1), (3, 16)]);
     assert!(v.reader.history().is_empty());
     assert_eq!((v.pages.len(), v.objects.len()), (1, 1));
     v.hear(700, &one, None, Policy::Cached, &key);
     assert_eq!(v.reader.cursor(), 2);
     assert_eq!(v.reader.history()["101-1"], message(1));
     assert_eq!(v.first, Some(700));
+}
+
+#[test]
+#[ignore = "replay scheduled cache input with the alternative view"]
+fn visibility_matrix() -> io::Result<()> {
+    let mut output = fs::File::create_new(std::env::var_os("HANDOVER_RESULTS").unwrap())?;
+    writeln!(
+        output,
+        "seed,loss,contiguous,visible,used_prefix,used_visible,worst_prefix,worst_visible,prefix_wait_ms,visible_wait_ms,complete"
+    )?;
+    for seed in (681000..681050).chain(781000..781050) {
+        for loss in [0, 10, 20] {
+            let g = trial(seed, loss, Policy::Cached);
+            writeln!(
+                output,
+                "{seed},{loss},{},{},{},{},{},{},{},{},{}",
+                g.copies,
+                g.visible,
+                g.useful,
+                g.visible_useful,
+                g.worst,
+                g.visible_worst,
+                g.first_capped_ms,
+                g.visible_wait,
+                g.complete
+            )?;
+        }
+    }
+    Ok(())
 }
