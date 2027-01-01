@@ -4,7 +4,7 @@ The existing radio protocol and host depot implement the earlier MeshCore trials
 
 [Local handover design](https://meshkeep.github.io/how-it-works.html) · [Test results](https://meshkeep.github.io/status.html) · [Earlier trial guides](https://meshkeep.github.io/guides/)
 
-The Rust core of Meshkeep: protocol library, host depot and tools.
+The [offline handover reference](crates/meshkeep-handover/README.md) exercises the proposed service using independent host files and simulated messages. It is separate from the earlier trial protocol, host depot and tools below.
 
 - `crates/meshkeep-core`: the `no_std` library. Shared types, key derivation, packet framing and identity, the protocol state machines. Features: `alloc`, `std` (implies `alloc`), `raptorq` (implies `alloc`; RFC 6330 FEC in `fec`), `serde`.
 - `crates/meshkeep-companion`: client for the MeshCore companion radio protocol (USB serial and TCP).

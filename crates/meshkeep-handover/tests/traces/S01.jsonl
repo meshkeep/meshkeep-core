@@ -1,0 +1,4 @@
+{"original_at_caller":"South gate locked","saved":false}
+{"original_at_caller":"South gate locked","saved":false}
+{"authority":"East: authorised history","bytes":"{\"site\":{\"name\":\"East\",\"generation\":4},\"period\":8,\"through\":0,\"records\":[]}","carrier_id":3}
+{"at":0,"check":"command recovered","cursor":0,"fresh":{},"original":"South gate locked","receipts":0,"reservations":0,"spent":0,"view":"Saved"}
