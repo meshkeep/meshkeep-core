@@ -11,3 +11,13 @@ description = "Offline reference for the single-site protected handover contract
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[dev-dependencies]
+meshkeep-core = { path = "../meshkeep-core" }
+meshkeep-sim = { path = "../meshkeep-sim" }
+aes = "0.8"
+hmac = "0.12"
+chacha20poly1305 = "0.10"
+ed25519-dalek = "2.2"
+meshkeep-companion = { path = "../meshkeep-companion" }
+tokio = { version = "1", features = ["rt", "macros"] }
