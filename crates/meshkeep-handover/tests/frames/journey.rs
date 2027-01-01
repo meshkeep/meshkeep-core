@@ -46,7 +46,7 @@ fn body(data: &[u8], kind: u8) -> Option<&[u8]> {
     (msg.get(..18)? == &fields[..18] && msg.get(30..32)? == &fields[30..]).then_some(msg)
 }
 
-fn extract_cold(raw: &[u8]) -> Option<(Vec<u8>, Path)> {
+pub(super) fn extract_cold(raw: &[u8]) -> Option<(Vec<u8>, Path)> {
     let packet = RawPacket::decode(raw).ok()?;
     let payload = packet.payload.as_slice();
     let expected = Route::ScopedFlood {
@@ -125,7 +125,7 @@ fn split_path(data: &[u8]) -> Option<(Path, &[u8])> {
 // The site learns a digest, scope and expiry. It has neither the sender
 // journal nor the key that opens the report. Never use the test oracle to
 // supply the report ID, text or sender clock.
-fn parse_offer(raw: &[u8]) -> Option<(Offer, Path, [u8; 12])> {
+pub(super) fn parse_offer(raw: &[u8]) -> Option<(Offer, Path, [u8; 12])> {
     let (fields, route) = if let Some(pair) = extract_cold(raw) {
         pair
     } else {

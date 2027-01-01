@@ -99,6 +99,10 @@ fn group(body: &[u8]) -> Vec<u8> {
     let mut data = ENVELOPE.to_le_bytes().to_vec();
     data.push(body.len().try_into().unwrap());
     data.extend_from_slice(body);
+    group_envelope(data)
+}
+
+fn group_envelope(mut data: Vec<u8>) -> Vec<u8> {
     data.resize(data.len().next_multiple_of(16), 0);
     let cipher = Aes128::new((&CHANNEL).into());
     for block in data.chunks_exact_mut(16) {
@@ -417,3 +421,6 @@ async fn connected_companion_can_carry_each_raw_packet_without_a_channel_slot() 
 
 #[path = "frames/journey.rs"]
 mod journey;
+
+#[path = "frames/coexistence.rs"]
+mod coexistence;
