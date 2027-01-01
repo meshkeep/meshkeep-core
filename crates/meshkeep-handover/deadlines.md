@@ -71,3 +71,5 @@ sha256sum "$out/raw.csv"
 ```
 
 Expected 144,072 data rows and SHA-256 `72c5d0cf44252ee97a1ce85793305e08148439aa10c5d2354150a28b5cd448a8`.
+
+See [the return comparison](returns.md) for the cost of saving one attempt and the conditions under which a restored link helps.
