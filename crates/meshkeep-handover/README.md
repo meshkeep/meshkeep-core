@@ -2,6 +2,8 @@
 
 Offline Rust reference for [ADR 0040](https://github.com/meshkeep/meshkeep-spec/blob/b41af442b08c02a6f062069a7a91e13c5a9af09d/docs/adr/0040-local-handover.md) and the [first ten scenarios](https://github.com/meshkeep/meshkeep-spec/blob/b41af442b08c02a6f062069a7a91e13c5a9af09d/handover/scenarios.json). Development is tracked in [issue 380](https://github.com/meshkeep/meshkeep-spec/issues/380). This host-only crate is separate from the embedded trial library. It neither opens radios nor reads trial stores.
 
+See the separate [packet fit experiment](frames.md) for measured encoded lengths and simulated forwarding.
+
 ## Reproduce
 
 From the workspace root on Linux with Rust 1.93.1, run
