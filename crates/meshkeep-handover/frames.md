@@ -59,3 +59,25 @@ The test takes the author's directory offline, advances East's clock ten hours a
 Run `cargo test --locked -p meshkeep-handover --test frames journey::`. The 30-second steps flush queued simulation events. They are not latency measurements. The staged journey uses the raw packet endpoints. The companion and independently decoded fixtures above remain separate controls.
 
 The harness maps a pre-provisioned scope to one period and member role. The depot keys an opaque object by its full digest. The member learns the stream and sequence only inside the opened object. For this comparison the request's twelve bytes carry a four-byte common simulation deadline and eight bytes derived from the local attempt identifier. The original sender time and authority are not proof supplied by a peer. Ambiguous matches are refused. Before deployment resolve freshness across unsynchronised clocks, real selector allocation, authorisation of requests, multiple pages, duplicate costs, concurrent traffic, physical storage and recovery. No claim of service reliability follows from this run.
+
+## Sharing a repeater
+
+How much time between two button presses would avoid interference? In one run even five seconds was insufficient. The relay started forwarding just **nine milliseconds** before the other transmitter started. The model needs twenty milliseconds to sense that the channel is busy. This is a counterexample to a spacing rule in this model. It cannot determine an operating rule for real receivers.
+
+The [coexistence test](tests/frames/coexistence.rs) puts two senders out of earshot of one another, each in two-way contact with one shared repeater. A fourth station hears the repeater. There is no random link loss. The offer has no reply in this experiment. One background case uses group chat with the same outer channel selector and key. The other uses a 36-byte synthetic payload on a directed text path. The latter measures forwarding only, without an addressed peer decoding the text.
+
+Hold the ordinary send at ten seconds and move the offer in 250 ms steps from ten seconds earlier to ten seconds later. For each offset, run seeds 0 through 100 both with and without the offer. In all 16,362 controls the ordinary packet reached the far endpoint. Counts below are per 101 paired runs. They count packet reception. No member display, depot acceptance or deadline follows from them.
+
+| Offer starts relative to ordinary traffic | Chat received | Offer received with chat | Directed packet received | Offer received with directed packet |
+| --- | ---: | ---: | ---: | ---: |
+| 5 seconds earlier | 100 | 101 | 100 | 101 |
+| 1 second earlier | 0 | 0 | 0 | 0 |
+| Together | 0 | 0 | 0 | 0 |
+| 1 second later | 101 | 100 | 101 | 96 |
+| 5 seconds later | 101 | 101 | 101 | 101 |
+
+The first sweep assumed all five-second offsets would work. After the failure, extend the range in both directions and retain the original point. On seed 74 the offer starts at 5,000 ms, reaches the repeater at 6,460 ms and is forwarded at 9,991 ms. The other station starts at 10,000 ms, before carrier sense registers the transmission. Test only the other station's sensing delay at 1, 5, 9, 10, 20 and 40 ms. Both packets arrive for the first three settings. Only the offer survives for the last three. These are paired counterfactuals. There is no distribution of real button presses in this sample. More repeats of the same model cannot settle actual sensing or capture.
+
+There is a separate application check. The old trial opener rejects the new group data. The test reader rejects old trial data, ordinary chat and directed text. The companion client decodes successive data types in the same slot without conflating them. We inject the two firmware responses explicitly because the simulator's offline queue only understands the earlier Meshkeep format. Actual receiver behaviour with other applications, independent keys sharing a short selector and a busy queue remains untested.
+
+Run `cargo test --locked -p meshkeep-handover --test frames coexistence`. The test checks [all 162 rows](tests/frames/coexistence.csv) including collisions and repeater transmissions. To refresh after an intentional model change, set `WRITE_HANDOVER_COEXISTENCE=1` in a separate checkout, then review the differences and repeat without the variable.
