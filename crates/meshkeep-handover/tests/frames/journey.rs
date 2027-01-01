@@ -177,7 +177,7 @@ fn deposit(dir: &std::path::Path, raw: &[u8], now: u64, cut: Cut) -> io::Result<
     };
     let mut disk = Store::<Depot>::open(dir)?;
     let outcome = disk.update(cut, |s| s.admit("Alice", &offer, Some(now)))?;
-    Ok(answer(&offer, &route, token, outcome))
+    Ok(answer(&offer, &route, token, outcome, false))
 }
 
 fn answer(
@@ -185,9 +185,13 @@ fn answer(
     route: &Path,
     token: [u8; 12],
     outcome: Result<Receipt, Refusal>,
+    second: bool,
 ) -> Option<Vec<u8>> {
     let (code, seconds) = match outcome {
-        Ok(r) => (1u16, u32::try_from(r.remaining).unwrap()),
+        Ok(r) => (
+            if second { 3u16 } else { 1u16 },
+            u32::try_from(r.remaining).unwrap(),
+        ),
         Err(Refusal::Full) => (2, 0),
         Err(_) => return None,
     };
@@ -244,7 +248,7 @@ fn verify_answer(
         return None;
     }
     match (outcome, seconds) {
-        (1, 1..=TERM) => Some(Ok(Receipt {
+        (1 | 3, 1..=TERM) => Some(Ok(Receipt {
             binding: sent.binding.clone(),
             remaining: seconds,
         })),

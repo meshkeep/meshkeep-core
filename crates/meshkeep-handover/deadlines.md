@@ -39,3 +39,35 @@ sha256sum "$out/raw.csv"
 ```
 
 Expected 72,036 data rows and SHA-256 `338773afcd2a32462e4316118564d2f8efef1d3ef3cd6a392f97453f6f4b2e83`.
+
+## Can the depot repair the return path?
+
+**Yes in isolation, at a cost to the site.** We repeated the supplied-route case above with three alternatives. Every variant met the other five isolated targets in all three batches. The last row remains decisive. These are timely confirmations through two repeaters with 20% loss, target 1,801 of 2,001 by 30 minutes. Time columns are mean seconds transmitting per submission in the fresh batch, including unsuccessful work.
+
+| Depot policy | First | Second | Fresh | Site alone | All radios combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single reply | 1,785 | 1,765 | 1,742 | 2.40 | 18.23 |
+| Identical repeat | 1,875 | 1,860 | 1,845 | 4.18 | 18.61 |
+| Second signed encoding | 1,939 | 1,945 | 1,929 | 3.52 | 17.63 |
+| Listen before second encoding | 1,894 | 1,891 | 1,879 | 2.79 | 17.17 |
+
+A repeated packet can repair a loss on the first link. Once that repeater has forwarded it, its seen table blocks the same packet. The second encoding uses a different signed outcome code (3 instead of 1) for **the same commitment**. It changes the packet hash. The sender verifies both against the original request, counts at most one confirmation and ages each from the same request time. The reservation never moves.
+
+The listening variant skips this second encoding if the depot heard the first reply forwarded with exactly the first path hash removed. That observation cannot prove delivery. A direct path has no repeater to overhear. On clean direct links this policy wasted 1.263 seconds per submission. On clean two-repeater links it matched the single reply at 8.496 seconds across radios, while always sending the second encoding used 12.515 seconds.
+
+In the fresh hard case the second encoding gained 203 seeds and lost 16 against single replies. Its Wilson interval was 95.49–97.13%. Only this variant reached a finite 95th percentile over all submissions in this case (557.516 s). Listening gained 153 and lost 16. The shared random stream means changed transmissions can change later losses. Gains and losses compare whole runs with the same seed. They cannot identify individual packets that would otherwise have arrived.
+
+The [complete results](replies.csv) include a third batch on 581000–583000. All 24,012 single-reply rows on the two earlier batches matched the original supplied-route observations. Each additional response is due 30 seconds after admission of that attempt, even if the sender already has proof. The comparison uses the existing rolling limits of 32 replies per path in ten minutes and 120 per site per hour. One isolated task can consume 14 site replies and up to 28 relay forwards for those replies. No competing work draws on that allowance here.
+
+**No default selected.** The busiest site may have less capacity left for other authors and readers even when summed airtime falls. Repeat under concurrent load with explicit reader and ordinary traffic measurements. These results still depend on the supplied route, simulated commits and uninterrupted contact.
+
+```sh
+out=$(mktemp -d)
+cargo test --locked -p meshkeep-handover --test frames reply_controls
+HANDOVER_RESULTS="$out/raw.csv" cargo test --release --locked -p meshkeep-handover --test frames reply_matrix -- --ignored
+python3 tools/crosscheck/deadlines.py --replies "$out/raw.csv" > "$out/summary.csv"
+diff -u crates/meshkeep-handover/replies.csv "$out/summary.csv"
+sha256sum "$out/raw.csv"
+```
+
+Expected 144,072 data rows and SHA-256 `72c5d0cf44252ee97a1ce85793305e08148439aa10c5d2354150a28b5cd448a8`.

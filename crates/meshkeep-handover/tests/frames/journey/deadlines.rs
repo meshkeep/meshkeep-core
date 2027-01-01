@@ -1,6 +1,7 @@
 //! Isolated simulated sender. All commits succeed after an assumed 100 ms.
 //! Separate file tests cover interrupted writes. No service can see the oracle.
 use super::*;
+use meshkeep_core::depot::limits::{Grant, ReplyLimits};
 use meshkeep_handover::ATTEMPTS;
 use meshkeep_sim::{Rx, SimNode, SimRng, Tx};
 use std::io::{BufWriter, Write};
@@ -9,13 +10,54 @@ const COMMIT: u64 = 100;
 const PERIOD: u64 = 90_000;
 const END: u64 = 3 * 3_600_000;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Replies {
+    Single,
+    Identical,
+    Second,
+    Listen,
+}
+
+struct Pending {
+    at: u64,
+    route: Path,
+    initial: Vec<u8>,
+    repeat: Vec<u8>,
+}
+
+impl Pending {
+    // A forwarded direct packet loses exactly the first hash. Hearing this
+    // says nothing about what arrived beyond that first repeater.
+    fn forwarded(&self, raw: &[u8]) -> bool {
+        let (Ok(first), Ok(next)) = (RawPacket::decode(&self.initial), RawPacket::decode(raw))
+        else {
+            return false;
+        };
+        let width = usize::from(self.route.hash_size());
+        next.route == Route::Direct
+            && next.payload_type == PT_RAW_CUSTOM
+            && next.path.hash_size() == self.route.hash_size()
+            && self.route.bytes().get(width..) == Some(next.path.bytes())
+            && first.payload == next.payload
+    }
+}
+
 struct East {
     depot: Depot,
     first: Option<u64>,
+    policy: Replies,
+    limits: ReplyLimits,
+    pending: Option<Pending>,
 }
 
 impl SimNode for East {
     fn on_receive(&mut self, now: u64, rx: &Rx<'_>, _: &mut SimRng) -> Vec<Tx> {
+        if self.policy == Replies::Listen
+            && self.pending.as_ref().is_some_and(|p| p.forwarded(rx.raw))
+        {
+            self.pending = None;
+            return vec![];
+        }
         let Some((offer, route, token)) = parse_offer(rx.raw) else {
             return vec![];
         };
@@ -23,14 +65,39 @@ impl SimNode for East {
         let result = self.depot.admit("Alice", &offer, Some(START + at / 1000));
         assert!(result.is_ok());
         self.first.get_or_insert(at);
-        let raw = answer(&offer, &route, token, result).unwrap();
+        assert!(matches!(self.limits.grant(at, &route, 1), Grant::Send(1)));
+        let raw = answer(&offer, &route, token, result.clone(), false).unwrap();
+        if self.policy != Replies::Single {
+            assert!(self.pending.is_none());
+            let repeat = if self.policy == Replies::Identical {
+                raw.clone()
+            } else {
+                // Same request, duration and storage commitment. Only the
+                // signed response code changes. Never renew the reservation.
+                answer(&offer, &route, token, result, true).unwrap()
+            };
+            self.pending = Some(Pending {
+                at: at + 30_000,
+                route,
+                initial: raw.clone(),
+                repeat,
+            });
+        }
         vec![Tx::new(raw, 0).delayed(COMMIT)]
     }
-    fn on_timer(&mut self, _: u64, _: &mut SimRng) -> Vec<Tx> {
+    fn on_timer(&mut self, now: u64, _: &mut SimRng) -> Vec<Tx> {
+        if self.pending.as_ref().is_some_and(|p| now >= p.at) {
+            let p = self.pending.take().unwrap();
+            assert!(matches!(
+                self.limits.grant(now, &p.route, 1),
+                Grant::Send(1)
+            ));
+            return vec![Tx::new(p.repeat, 0)];
+        }
         vec![]
     }
     fn next_deadline(&self) -> Option<u64> {
-        None
+        self.pending.as_ref().map(|p| p.at)
     }
 }
 
@@ -50,10 +117,24 @@ struct Outcome {
 }
 
 fn run(seed: u64, hops: u8, loss: u8, source: RouteSource, deaf: bool) -> Outcome {
+    run_policy(seed, hops, loss, source, deaf, Replies::Single)
+}
+
+fn run_policy(
+    seed: u64,
+    hops: u8,
+    loss: u8,
+    source: RouteSource,
+    deaf: bool,
+    policy: Replies,
+) -> Outcome {
     let route = path(3, hops);
     let site = East {
         depot: Depot::new(east(), access(), 1),
         first: None,
+        policy,
+        limits: ReplyLimits::new(),
+        pending: None,
     };
     let link = LinkCfg::lossy(f64::from(loss) / 100.);
     let Line {
@@ -155,7 +236,12 @@ fn run(seed: u64, hops: u8, loss: u8, source: RouteSource, deaf: bool) -> Outcom
         result.traffic[role].0 += stats.tx_packets;
         result.traffic[role].1 += stats.tx_airtime_ms;
     }
+    assert!(result.traffic[2].0 <= 2 * result.traffic[0].0);
     let task = sender.model.task(PRESS).unwrap();
+    assert_eq!(
+        task.evidence_count(),
+        usize::from(result.recorded.is_some())
+    );
     assert_eq!(task.original(), TEXT);
     assert_eq!(result.traffic[0], (task.spent() as u64, reserved_ms));
     result
@@ -181,6 +267,46 @@ fn isolated_controls() {
 #[test]
 #[ignore = "isolated sender evidence, run optimised with HANDOVER_RESULTS set to a new file"]
 fn isolated_matrix() -> io::Result<()> {
+    use RouteSource::*;
+    matrix(
+        &[381000, 481000],
+        &[
+            (Cold, Replies::Single),
+            (Supplied, Replies::Single),
+            (Warm, Replies::Single),
+        ],
+        false,
+    )
+}
+
+#[test]
+fn reply_controls() {
+    use Replies::*;
+    let test = |policy| run_policy(581000, 2, 0, RouteSource::Supplied, false, policy);
+    let single = test(Single);
+    assert_eq!(test(Listen), single);
+    for (policy, relays) in [(Identical, 4), (Second, 6)] {
+        let out = test(policy);
+        assert_eq!(out.recorded, single.recorded);
+        assert_eq!(out.traffic.map(|t| t.0), [1, relays, 2]);
+    }
+    let blocked = run_policy(581000, 2, 0, RouteSource::Supplied, true, Listen);
+    assert_eq!(blocked.traffic.map(|t| t.0), [7, 14, 14]);
+    assert!(blocked.admission.is_some() && blocked.recorded.is_none());
+}
+
+#[test]
+#[ignore = "reply comparison, run optimised with HANDOVER_RESULTS set to a new file"]
+fn reply_matrix() -> io::Result<()> {
+    use Replies::*;
+    matrix(
+        &[381000, 481000, 581000],
+        &[Single, Identical, Second, Listen].map(|p| (RouteSource::Supplied, p)),
+        true,
+    )
+}
+
+fn matrix(bases: &[u64], variants: &[(RouteSource, Replies)], replies: bool) -> io::Result<()> {
     let file = fs::File::create_new(std::env::var_os("HANDOVER_RESULTS").unwrap())?;
     let mut output = BufWriter::new(file);
     writeln!(
@@ -188,14 +314,19 @@ fn isolated_matrix() -> io::Result<()> {
         "seed,hops,loss,route,admission_ms,recorded_ms,sender_tx,sender_ms,relay_tx,relay_ms,site_tx,site_ms"
     )?;
     let value = |v: Option<u64>| v.map(|t| t.to_string()).unwrap_or_default();
-    for base in [381000, 481000] {
+    for &base in bases {
         for (hops, loss) in [(0, 0), (1, 0), (2, 0), (2, 10), (1, 20), (2, 20)] {
             for seed in base..=base + 2000 {
-                for source in [RouteSource::Cold, RouteSource::Supplied, RouteSource::Warm] {
-                    let result = run(seed, hops, loss, source, false);
+                for &(source, policy) in variants {
+                    let result = run_policy(seed, hops, loss, source, false, policy);
+                    let label = if replies {
+                        format!("{policy:?}")
+                    } else {
+                        format!("{source:?}")
+                    };
                     write!(
                         output,
-                        "{seed},{hops},{loss},{source:?},{},{}",
+                        "{seed},{hops},{loss},{label},{},{}",
                         value(result.admission),
                         value(result.recorded)
                     )?;
