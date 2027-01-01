@@ -105,6 +105,7 @@ impl SimNode for East {
 enum RouteSource {
     Cold,
     Supplied,
+    SaveLast,
     Warm,
 }
 
@@ -155,15 +156,16 @@ fn run_policy(
         model,
         offers: vec![],
         answers: vec![],
+        last_contact: None,
     };
     let mut result = Outcome::default();
     let mut jitter = SimRng::derive(seed, 0x3810);
     let mut reserved_ms = 0;
     let budget = ATTEMPTS as u64 * RadioParams::UK_NARROW.airtime_ms(RAW);
-    let tries = if source == RouteSource::Cold {
-        1
-    } else {
-        ATTEMPTS
+    let tries = match source {
+        RouteSource::Cold => 1,
+        RouteSource::SaveLast => ATTEMPTS - 1,
+        RouteSource::Supplied | RouteSource::Warm => ATTEMPTS,
     };
     let mut start = 0;
     for i in 0..tries {
@@ -291,6 +293,17 @@ fn reply_matrix() -> io::Result<()> {
     matrix(
         &[381000, 481000, 581000],
         &[Single, Identical, Second, Listen].map(|p| (RouteSource::Supplied, p)),
+        true,
+    )
+}
+
+#[test]
+#[ignore = "reserve the final author attempt for a contact that never comes"]
+fn reserve_matrix() -> io::Result<()> {
+    use Replies::*;
+    matrix(
+        &[381000, 481000, 581000],
+        &[Single, Identical, Second, Listen].map(|p| (RouteSource::SaveLast, p)),
         true,
     )
 }

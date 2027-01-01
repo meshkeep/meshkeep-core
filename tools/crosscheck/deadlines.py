@@ -53,9 +53,12 @@ def layout(replies):
 
 
 def validate(directory):
-    """CI entry point. Check both summaries without generating radio traces."""
+    """CI entry point. Check the summaries without generating radio traces."""
     overlap = {}
-    for replies, filename in enumerate(("deadlines.csv", "replies.csv")):
+    seven = {}
+    for filename in ("deadlines.csv", "replies.csv", "reserved.csv"):
+        replies = filename != "deadlines.csv"
+        budget = 6 if filename == "reserved.csv" else 7
         variants, reference, bases = layout(replies)
         with (directory / filename).open(newline="", encoding="utf8") as handle:
             rows = list(csv.DictReader(handle))
@@ -80,17 +83,23 @@ def validate(directory):
                     and [row["low95"], row["high95"]] == wilson(timely)
                     and 0 <= gain <= N - baseline and 0 <= lost <= baseline
                     and baseline + gain - lost == timely
-                    and N <= int(row["sender_tx"]) <= 7 * N):
+                    and N <= int(row["sender_tx"]) <= budget * N):
                 raise ValueError((filename, key, row))
             common = {k: v for k, v in row.items()
                       if k != "route" and "_vs_" not in k}
             if variant == "Supplied":
                 overlap[key[:3]] = common
-            if variant == "Single" and base != 581000 and overlap.pop(key[:3]) != common:
+            if filename == "replies.csv":
+                seven[key] = timely, admitted, int(row["sender_tx"])
+            if filename == "reserved.csv":
+                full, copies, packets = seven.pop(key)
+                if timely > full or admitted > copies or int(row["sender_tx"]) > packets:
+                    raise ValueError(("unexpected gain from stopping earlier", key))
+            if filename == "replies.csv" and variant == "Single" and base != 581000 and overlap.pop(key[:3]) != common:
                 raise ValueError(("baseline mismatch", key))
     if overlap:
         raise ValueError(overlap.keys())
-    print("handover: 36 sender rows and 72 reply rows checked")
+    print("handover: 36 sender, 72 reply and 72 reserved-attempt rows checked")
 
 
 def main(path, replies):

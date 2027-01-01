@@ -390,6 +390,7 @@ struct Journal {
     model: Sender,
     offers: Vec<Offer>,
     answers: Vec<Vec<u8>>,
+    last_contact: Option<u64>,
 }
 
 impl Journal {
@@ -465,6 +466,7 @@ impl Stations {
                 model: sender,
                 offers: Vec::new(),
                 answers: Vec::new(),
+                last_contact: None,
             },
         )
         .unwrap();
@@ -655,3 +657,6 @@ fn signed_refusal_and_failed_write_are_different_observations() {
 
 #[path = "journey/deadlines.rs"]
 mod deadlines;
+
+#[path = "journey/returns.rs"]
+mod returns;
