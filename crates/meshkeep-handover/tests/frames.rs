@@ -288,9 +288,19 @@ struct Line {
 
 impl Line {
     fn new(path: &Path, allow_flood: bool) -> Self {
-        let mut sim = Sim::new(SimConfig::new(380));
+        Self::configured(path, allow_flood, 380, LinkCfg::perfect(), Endpoint::new())
+    }
+
+    fn configured(
+        path: &Path,
+        allow_flood: bool,
+        seed: u64,
+        link: LinkCfg,
+        depot: impl meshkeep_sim::SimNode,
+    ) -> Self {
+        let mut sim = Sim::new(SimConfig::new(seed));
         let left = sim.add_node("member", Endpoint::new());
-        let right = sim.add_node("depot", Endpoint::new());
+        let right = sim.add_node("depot", depot);
         let mut last = left;
         for hop in path.bytes().chunks(path.hash_size() as usize) {
             let mut hash = [0; 3];
@@ -301,10 +311,10 @@ impl Line {
                 allow_flood,
             });
             let id = sim.add_node("repeater", StockRepeater::new(cfg));
-            sim.link_both(last, id, LinkCfg::perfect());
+            sim.link_both(last, id, link);
             last = id;
         }
-        sim.link_both(last, right, LinkCfg::perfect());
+        sim.link_both(last, right, link);
         Self {
             sim,
             left,

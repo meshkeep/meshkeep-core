@@ -81,3 +81,5 @@ The first sweep assumed all five-second offsets would work. After the failure, e
 There is a separate application check. The old trial opener rejects the new group data. The test reader rejects old trial data, ordinary chat and directed text. The companion client decodes successive data types in the same slot without conflating them. We inject the two firmware responses explicitly because the simulator's offline queue only understands the earlier Meshkeep format. Actual receiver behaviour with other applications, independent keys sharing a short selector and a busy queue remains untested.
 
 Run `cargo test --locked -p meshkeep-handover --test frames coexistence`. The test checks [all 162 rows](tests/frames/coexistence.csv) including collisions and repeater transmissions. To refresh after an intentional model change, set `WRITE_HANDOVER_COEXISTENCE=1` in a separate checkout, then review the differences and repeat without the variable.
+
+See the [isolated sender comparison](deadlines.md) for the first timed runs and missed targets.

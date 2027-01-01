@@ -177,10 +177,19 @@ fn deposit(dir: &std::path::Path, raw: &[u8], now: u64, cut: Cut) -> io::Result<
     };
     let mut disk = Store::<Depot>::open(dir)?;
     let outcome = disk.update(cut, |s| s.admit("Alice", &offer, Some(now)))?;
+    Ok(answer(&offer, &route, token, outcome))
+}
+
+fn answer(
+    offer: &Offer,
+    route: &Path,
+    token: [u8; 12],
+    outcome: Result<Receipt, Refusal>,
+) -> Option<Vec<u8>> {
     let (code, seconds) = match outcome {
         Ok(r) => (1u16, u32::try_from(r.remaining).unwrap()),
         Err(Refusal::Full) => (2, 0),
-        Err(_) => return Ok(None),
+        Err(_) => return None,
     };
     let digest = Sha256::digest(&offer.bytes);
     let mut fields = header(3, 0);
@@ -191,7 +200,7 @@ fn deposit(dir: &std::path::Path, raw: &[u8], now: u64, cut: Cut) -> io::Result<
     fields.extend_from_slice(&code.to_le_bytes());
     fields.extend(path_field(&route.reversed()));
     let reply = signed(fields, b"handover-receipt/v1", &digest);
-    Ok(Some(direct(&route, &reply)))
+    Some(direct(route, &reply))
 }
 
 fn proof<'a>(
@@ -629,3 +638,6 @@ fn signed_refusal_and_failed_write_are_different_observations() {
         );
     }
 }
+
+#[path = "journey/deadlines.rs"]
+mod deadlines;
