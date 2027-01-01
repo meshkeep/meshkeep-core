@@ -5,6 +5,7 @@ import csv
 import math
 import sys
 from collections import defaultdict
+from pathlib import Path
 from statistics import NormalDist
 
 N = 2001
@@ -44,10 +45,56 @@ def score(rows, baseline, minutes, percentage):
     ]
 
 
-def main(path, replies):
+def layout(replies):
     variants = ("Single", "Identical", "Second", "Listen") if replies else ROUTES
     reference = variants[0].lower()
     bases = (381000, 481000, 581000) if replies else (381000, 481000)
+    return variants, reference, bases
+
+
+def validate(directory):
+    """CI entry point. Check both summaries without generating radio traces."""
+    overlap = {}
+    for replies, filename in enumerate(("deadlines.csv", "replies.csv")):
+        variants, reference, bases = layout(replies)
+        with (directory / filename).open(newline="", encoding="utf8") as handle:
+            rows = list(csv.DictReader(handle))
+        expected = [(base, h, loss, variant) for base in bases
+                    for h, loss in PROFILES for variant in variants]
+        for key, row in zip(expected, rows, strict=True):
+            base, hops, loss, variant = key
+            actual = (int(row["base"]), int(row["hops"]), int(row["loss"]), row["route"])
+            if actual != key:
+                raise ValueError((filename, key, actual))
+            timely = int(row["timely"])
+            admitted = int(row["admitted"])
+            if variant == variants[0]:
+                baseline = timely
+            gain = int(row[f"gain_vs_{reference}"])
+            lost = int(row[f"loss_vs_{reference}"])
+            required = (N * PROFILES[hops, loss][1] + 99) // 100
+            if not (0 <= timely <= admitted <= N
+                    and int(row["required"]) == required
+                    and admitted + int(row["no_copy"]) == N
+                    and admitted == timely + int(row["late"]) + int(row["no_proof"])
+                    and [row["low95"], row["high95"]] == wilson(timely)
+                    and 0 <= gain <= N - baseline and 0 <= lost <= baseline
+                    and baseline + gain - lost == timely
+                    and N <= int(row["sender_tx"]) <= 7 * N):
+                raise ValueError((filename, key, row))
+            common = {k: v for k, v in row.items()
+                      if k != "route" and "_vs_" not in k}
+            if variant == "Supplied":
+                overlap[key[:3]] = common
+            if variant == "Single" and base != 581000 and overlap.pop(key[:3]) != common:
+                raise ValueError(("baseline mismatch", key))
+    if overlap:
+        raise ValueError(overlap.keys())
+    print("handover: 36 sender rows and 72 reply rows checked")
+
+
+def main(path, replies):
+    variants, reference, bases = layout(replies)
     by_run = defaultdict(dict)
     with open(path, newline="", encoding="utf8") as handle:
         for row in csv.DictReader(handle):
@@ -84,6 +131,11 @@ def main(path, replies):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replies", action="store_true")
-    parser.add_argument("path")
+    parser.add_argument("path", nargs="?", help="raw CSV, omit to check committed tables")
     args = parser.parse_args()
-    main(args.path, args.replies)
+    if args.path:
+        main(args.path, args.replies)
+    elif args.replies:
+        parser.error("--replies needs a raw CSV")
+    else:
+        validate(Path(__file__).resolve().parents[2] / "crates" / "meshkeep-handover")
