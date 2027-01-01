@@ -1,5 +1,6 @@
 """Score the isolated simulated sender matrix. Standard library only."""
 
+import argparse
 import csv
 import math
 import sys
@@ -43,7 +44,10 @@ def score(rows, baseline, minutes, percentage):
     ]
 
 
-def main(path):
+def main(path, replies):
+    variants = ("Single", "Identical", "Second", "Listen") if replies else ROUTES
+    reference = variants[0].lower()
+    bases = (381000, 481000, 581000) if replies else (381000, 481000)
     by_run = defaultdict(dict)
     with open(path, newline="", encoding="utf8") as handle:
         for row in csv.DictReader(handle):
@@ -58,24 +62,28 @@ def main(path):
 
     output = csv.writer(sys.stdout, lineterminator="\n")
     output.writerow("base hops loss route required admitted timely low95 high95 late "
-                    "no_proof no_copy gain_vs_cold loss_vs_cold p95_ms sender_tx "
+                    f"no_proof no_copy gain_vs_{reference} loss_vs_{reference} p95_ms sender_tx "
                     "sender_ms relay_tx relay_ms site_tx site_ms".split())
-    for base in (381000, 481000):
+    for base in bases:
         for (hops, loss), target in PROFILES.items():
-            cold = set()
-            for route in ROUTES:
+            baseline = set()
+            for route in variants:
                 key = (base, hops, loss, route)
                 rows = by_run.pop(key)
                 if len(rows) != N:
                     raise ValueError(key)
-                timely, values = score(rows, cold, *target)
-                if route == "Cold":
-                    cold = timely
-                    _, values = score(rows, cold, *target)
+                timely, values = score(rows, baseline, *target)
+                if route == variants[0]:
+                    baseline = timely
+                    _, values = score(rows, baseline, *target)
                 output.writerow([*key, *values])
     if by_run:
         raise ValueError(by_run.keys())
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replies", action="store_true")
+    parser.add_argument("path")
+    args = parser.parse_args()
+    main(args.path, args.replies)
