@@ -414,3 +414,6 @@ async fn connected_companion_can_carry_each_raw_packet_without_a_channel_slot() 
     assert_eq!(radio.rx_dropped(), 1);
     assert!(radio.slot(0).unwrap().0.is_empty());
 }
+
+#[path = "frames/journey.rs"]
+mod journey;
