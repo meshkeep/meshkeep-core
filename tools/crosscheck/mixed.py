@@ -17,9 +17,16 @@ FIRST, FRESH = 881000, 981000
 def parse(name, expected):
     with (TESTS / name).open(encoding="utf8", newline="") as f:
         for row, key in zip(csv.DictReader(f), expected, strict=True):
-            seed, loss, load, spread, policy = key
+            if name in {"orders.csv", "first-read.csv"}:
+                seed, loss, policy, order = key
+                if row.pop("order") != order:
+                    raise ValueError(key)
+                load, spread = "Both", "true"
+                row.update(load=load, spread=spread)
+            else:
+                seed, loss, load, spread, policy = key
             if (int(row["seed"]), int(row.get("loss", 0)), row["load"], row["spread"],
-                    row.get("policy", row.get("timing"))) != key:
+                    row.get("policy", row.get("timing"))) != (seed, loss, load, spread, policy):
                 raise ValueError((key, row))
             values = {k: int(v or 0) for k, v in row.items()
                       if k not in {"spread", "load", "policy", "timing"}}
@@ -80,6 +87,44 @@ def report():
         controls = groups[(*key[:-1], reference)]
         diff = [a["timely"] - b["timely"] for a, b in zip(runs, controls, strict=True)]
         print(*key, *(sum(r[k] for r in runs) for k in columns),
+              f'{mean(r["air_ms"] for r in runs)/1000:.1f}',
+              f'{mean(diff):+.2f} +/- {2.010*stdev(diff)/len(diff)**.5:.2f}')
+
+
+    reader_order(groups)
+
+
+def reader_order(controls):
+    orders = ["Oldest", "Recent", "Alternate"]
+    later = 1081000
+    seeds = [*range(FIRST, FIRST + 50), *range(later, later + 50)]
+    cases = itertools.product(seeds, MINUTES, MODES[:2], orders)
+    groups = defaultdict(list)
+    for (seed, loss, policy, order), v in parse("orders.csv", cases):
+        base = FIRST if seed < later else later
+        if base == FIRST and order == "Oldest":
+            old = controls[FIRST, loss, "Both", "true", policy][seed - FIRST]
+            if any(old[k] != n for k, n in v.items()):
+                raise ValueError((seed, loss, policy))
+        groups[base, loss, policy, order].append(v)
+    columns = "timely pair old both joint visible new".split()
+    fresh = 1181000
+    seeds = [*range(later, later + 50), *range(fresh, fresh + 50)]
+    cases = itertools.product(seeds, MINUTES, MODES[:2], [*orders, "FirstRead"])
+    for (seed, loss, policy, order), v in parse("first-read.csv", cases):
+        if seed < fresh and order != "FirstRead":
+            if groups[later, loss, policy, order][seed - later] != v:
+                raise ValueError((seed, loss, policy, order))
+            continue
+        base = later if seed < fresh else fresh
+        groups[base, loss, policy, order].append(v)
+    print("base loss reply order", *columns, "worst wait_s air_s paired_both_per_group")
+    for key, runs in groups.items():
+        reference = groups[(*key[:-1], "Oldest")]
+        diff = [a["both"] - b["both"] for a, b in zip(runs, reference, strict=True)]
+        print(*key, *(sum(r[k] for r in runs) for k in columns),
+              f'{mean(r["worst"] for r in runs):.2f}',
+              f'{mean(r["first_wait_ms"] for r in runs)/16000:.1f}',
               f'{mean(r["air_ms"] for r in runs)/1000:.1f}',
               f'{mean(diff):+.2f} +/- {2.010*stdev(diff)/len(diff)**.5:.2f}')
 

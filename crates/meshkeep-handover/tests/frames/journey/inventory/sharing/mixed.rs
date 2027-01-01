@@ -222,6 +222,70 @@ fn timed(
     policy: Replies,
     timing: Timing,
 ) -> ResultRow {
+    run_order(seed, loss, load, spread, policy, timing, Order::Oldest)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Order {
+    Oldest,
+    Recent,
+    Alternate,
+    FirstRead,
+}
+
+fn request_in_order(
+    reader: &Visitor,
+    route: &Path,
+    mut query: Query,
+    order: Order,
+    recent_turn: &mut bool,
+) -> (Query, Vec<u8>) {
+    if let Some(last) = query.boundary {
+        let recent = match order {
+            Order::Oldest => false,
+            Order::Recent => true,
+            Order::FirstRead => reader.visible_first.is_some(),
+            Order::Alternate => {
+                let turn = *recent_turn;
+                *recent_turn = !turn;
+                turn
+            }
+        };
+        if recent {
+            let gaps = reader.visible.missing();
+            for position in (1..=last).rev().take(2) {
+                if gaps
+                    .iter()
+                    .any(|&(a, b)| (a..=b).contains(&u64::from(position)))
+                {
+                    let after = position - 1;
+                    if after == query.after {
+                        break;
+                    }
+                    query.after = after;
+                    let raw = if let Some(w) = reader.pages.get(&after) {
+                        Window { query, ..*w }.fetch(route).unwrap()
+                    } else {
+                        query.list(route)
+                    };
+                    return (query, raw);
+                }
+            }
+        }
+    }
+    (query, reader.request(route, query))
+}
+
+fn run_order(
+    seed: u64,
+    loss: u8,
+    load: Load,
+    spread: bool,
+    policy: Replies,
+    timing: Timing,
+    order: Order,
+) -> ResultRow {
+    let mut recent_turn = [true; N];
     let route = path(3, 2);
     let link = LinkCfg::lossy(f64::from(loss) / 100.);
     let radio = MixedSite {
@@ -285,8 +349,8 @@ fn timed(
                     reader.objects.clear();
                 }
                 let q = reader.query(i as u32, at / SLOT + 1);
+                let (q, packet) = request_in_order(reader, &route, q, order, &mut recent_turn[i]);
                 own[i] = Some(q);
-                let packet = reader.request(&route, q);
                 sim.with_node::<Endpoint, _>(stations[i], |node, _, _| ((), node.send(packet)));
             }
             Event::Write(i) => {
@@ -425,6 +489,104 @@ fn timing_matrix() -> io::Result<()> {
                     writeln!(
                         output,
                         "{seed},{load:?},{spread},{timing:?},{},{a},{b},{},{},{},{},{},{},{},{}",
+                        g.admitted,
+                        g.old,
+                        g.both,
+                        g.worst,
+                        g.visible,
+                        g.reads,
+                        g.first_wait,
+                        g.air.iter().sum::<u64>(),
+                        g.replies[2]
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn later_requests_stay_inside_the_readers_own_snapshot() {
+    let site = populated();
+    let key = SigningKey::from_bytes(&SITE_SEED).verifying_key();
+    let mut v = Visitor::default();
+    let direct = path(3, 0);
+    let mut turn = true;
+    let q = v.query(1, 1);
+    let (_, list) = request_in_order(&v, &direct, q, Order::Recent, &mut turn);
+    let anchor = respond(&site, &list).unwrap();
+    v.hear(100, &anchor, Some(q), Policy::Cached, &key);
+    assert_eq!(v.boundary, Some(16));
+    let (prior, _) = request_in_order(&v, &direct, v.query(1, 2), Order::FirstRead, &mut turn);
+    assert_eq!(prior.after, 0);
+    let (q, request) = request_in_order(&v, &direct, v.query(1, 2), Order::Alternate, &mut turn);
+    assert_eq!((q.after, q.boundary), (15, Some(16)));
+    let later = respond(&site, &request).unwrap();
+    v.hear(200, &later, Some(q), Policy::Cached, &key);
+    let (q, _) = request_in_order(&v, &direct, v.query(1, 3), Order::Alternate, &mut turn);
+    assert_eq!(q.after, 0);
+    let (q, request) = request_in_order(&v, &direct, v.query(1, 4), Order::Alternate, &mut turn);
+    assert_eq!(q.after, 15);
+    let data = respond(&site, &request).unwrap();
+    v.hear(400, &data, Some(q), Policy::Cached, &key);
+    assert_eq!(v.visible.cursor(), 0);
+    assert_eq!(v.visible.missing(), [(1, 15)]);
+    assert_eq!(v.visible.history()["115-1"], message(15));
+    let (q, _) = request_in_order(&v, &direct, v.query(1, 5), Order::Recent, &mut turn);
+    assert_eq!((q.after, q.boundary), (14, Some(16)));
+    let (next, _) = request_in_order(&v, &direct, v.query(1, 6), Order::FirstRead, &mut turn);
+    assert_eq!(next.after, 14);
+}
+
+#[test]
+#[ignore = "reader order comparison; set HANDOVER_RESULTS to a new file"]
+fn order_matrix() -> io::Result<()> {
+    compare_orders(
+        [881000, 1081000],
+        &[Order::Oldest, Order::Recent, Order::Alternate],
+    )
+}
+
+#[test]
+#[ignore = "first useful item comparison; set HANDOVER_RESULTS to a new file"]
+fn first_read_matrix() -> io::Result<()> {
+    compare_orders(
+        [1081000, 1181000],
+        &[
+            Order::Oldest,
+            Order::Recent,
+            Order::Alternate,
+            Order::FirstRead,
+        ],
+    )
+}
+
+fn compare_orders(batches: [u64; 2], orders: &[Order]) -> io::Result<()> {
+    let mut output = fs::File::create_new(std::env::var_os("HANDOVER_RESULTS").unwrap())?;
+    writeln!(
+        output,
+        "seed,loss,policy,order,admitted,a_ms,b_ms,old,both,worst,visible,new,first_wait_ms,air_ms,withheld"
+    )?;
+    for seed in batches.into_iter().flat_map(|start| start..start + 50) {
+        for loss in [0, 10, 20] {
+            for policy in [Replies::Single, Replies::Second] {
+                for &order in orders {
+                    let g = run_order(
+                        seed,
+                        loss,
+                        Load::Both,
+                        true,
+                        policy,
+                        Timing::Original,
+                        order,
+                    );
+                    let [a, b] = g
+                        .confirmed
+                        .map(|t| t.map(|n| n.to_string()).unwrap_or_default());
+                    writeln!(
+                        output,
+                        "{seed},{loss},{policy:?},{order:?},{},{a},{b},{},{},{},{},{},{},{},{}",
                         g.admitted,
                         g.old,
                         g.both,
