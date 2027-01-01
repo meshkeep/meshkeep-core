@@ -161,10 +161,44 @@ def check(case):
         rejects(response, bodies["accept"], "accept", digest, descriptor + back)
 
 
+def continuation():
+    frames = json.loads(VECTORS.with_name("continuation.json").read_text())
+    path = bytes(range(1, 7))
+    back = path[3:] + path[:3]
+    bodies = {}
+    for kind, (name, size) in enumerate(zip(("list", "page", "fetch", "data"),
+                                            (79, 157, 107, 149), strict=True), 9):
+        packet = bytes.fromhex(frames[name])
+        require(len(packet) == size)
+        wire = raw(b"\x41\0" + packet, True, False, back if kind % 2 == 0 else path, 3)
+        if name == "page":
+            SITE_KEY.verify(wire[-64:], b"handover-window/v1" + wire[:-64])
+            wire = wire[:-64]
+        else:
+            check_mac(ADMISSION, wire[:-16], wire[-16:])
+            wire = wire[:-16]
+        expected = struct.pack("<BB8s8sIQH", 1, kind, b"east0004", b"period08", 3, 21, 1)
+        require(wire.startswith(expected))
+        bodies[name] = wire[32:]
+
+    sealed = bodies["data"]
+    digest = hashlib.sha256(sealed).digest()
+    route = b"\x82" + back
+    require(bodies["list"] == route + struct.pack("<QII", 4, 1, 2))
+    require(bodies["page"] == struct.pack("<QIIIB", 4, 1, 2, 0, 1) + digest)
+    require(bodies["fetch"] == route + struct.pack("<QI", 4, 2) + digest)
+    require(sealed[:12] == struct.pack("<IQ", 17, 2))
+    clear = ChaCha20Poly1305(MEMBER).decrypt(
+        sealed[:12], sealed[12:], b"handover-object/v1period08")
+    text = "Water at 51°N".encode("utf8")
+    require(clear == struct.pack("<12sQQIB32s", b"stream000017", 2, 28800, 8, len(text), text))
+
+
 if __name__ == "__main__":
+    continuation()
     cases = json.loads(VECTORS.read_text())
     require(sorted((c["width"], c["hops"]) for c in cases) ==
             [(w, h) for w in range(1, 4) for h in range(3)])
     for case in cases:
         check(case)
-    print(f"handover: {len(cases)} paths, {len(KINDS)*len(cases)} frame pairs verified")
+    print(f"handover: {len(cases)} paths, {len(KINDS)*len(cases)} frame pairs and a four-packet continuation verified")
