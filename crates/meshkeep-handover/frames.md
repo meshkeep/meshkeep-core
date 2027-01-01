@@ -100,3 +100,5 @@ An initial request omits the four-byte boundary. An empty page omits the 32-byte
 One control serialises two author streams through a single endpoint. A third write arrives while the reader is working through an inventory of two. A torn reader update keeps the first cursor. Completing the original inventory leaves the third report for a new request. A second control expires the report between list and fetch. A fresh signed inventory records the missed position. The depot and reader use reopened directories. The two sender models in this control are in memory.
 
 Short messages have an explicit byte length and zero padding inside the sealed object. The additional fixtures assign one text per stream and sequence, using that pair as a public test nonce. The same reader role, keys, scope and path are supplied throughout. This is a capacity and correctness test with sequential transmissions. Concurrent service, unique credentials, safe allocation across device replacement, large cursors and real discovery still need tests.
+
+See [sixteen readers on one last hop](sharing.md) for scheduled sharing, out-of-order caching and the remaining gaps under loss.
