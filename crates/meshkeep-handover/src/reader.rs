@@ -7,6 +7,12 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+enum Input {
+    Whole,
+    Next(u64),
+    Later(u64),
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Reader {
     site: Option<Site>,
@@ -29,9 +35,54 @@ impl Reader {
         &self.history
     }
 
-    /// Inclusive range still to check in the active snapshot.
+    /// Verified reports in the active site's order, including later
+    /// items. Render with missing() and expired_unread() for this scope.
+    pub fn records(&self) -> impl Iterator<Item = (u64, &str, &str)> {
+        self.positions
+            .iter()
+            .map(|(&position, id)| (position, id.as_str(), self.history[id].as_str()))
+    }
+
+    /// Establish a fresh reader's boundary from its own verified site
+    /// answer. No overheard object can do this. A new scope needs a new
+    /// discovery operation or a complete checked page from the new site.
+    pub fn begin(&mut self, pinned: &Site, period: u64, through: u64) -> bool {
+        if self.site.is_some() {
+            return false;
+        }
+        self.site = Some(pinned.clone());
+        self.period = period;
+        self.through = through;
+        true
+    }
+
+    /// Envelope of unresolved progress. Call missing() for exact gaps.
     pub fn pending(&self) -> Option<(u64, u64)> {
         (self.cursor < self.through).then(|| (self.cursor + 1, self.through))
+    }
+
+    /// Inclusive positions still missing, without expanding a large
+    /// advertised inventory into one entry per position.
+    pub fn missing(&self) -> Vec<(u64, u64)> {
+        self.gaps_until(self.through)
+    }
+
+    fn gaps_until(&self, end: u64) -> Vec<(u64, u64)> {
+        let mut gaps = vec![];
+        let mut previous = self.cursor;
+        if previous >= end {
+            return gaps;
+        }
+        for (&known, _) in self.positions.range((previous + 1)..=end) {
+            if known > previous + 1 {
+                gaps.push((previous + 1, known - 1));
+            }
+            previous = known;
+        }
+        if previous < end {
+            gaps.push((previous + 1, end));
+        }
+        gaps
     }
 
     /// Positions missed before expiry in the current site, generation and
@@ -47,7 +98,7 @@ impl Reader {
         snapshot: &Snapshot,
         open: impl Fn(&[u8]) -> Option<(String, String)>,
     ) -> bool {
-        self.apply(pinned, period, snapshot, None, open)
+        self.apply(pinned, period, snapshot, Input::Whole, open)
     }
 
     /// Call inside a Store update after verifying the page and its fetched
@@ -59,7 +110,37 @@ impl Reader {
         page: &Page,
         open: impl Fn(&[u8]) -> Option<(String, String)>,
     ) -> bool {
-        self.apply(pinned, period, &page.inventory, Some(page.after), open)
+        self.apply(
+            pinned,
+            period,
+            &page.inventory,
+            Input::Next(page.after),
+            open,
+        )
+    }
+
+    /// Accept a later, independently verified page inside the current
+    /// inventory. It cannot select a new boundary or declare expiry. The
+    /// caller must have authenticated its position and object digest.
+    pub fn read_later(
+        &mut self,
+        pinned: &Site,
+        period: u64,
+        page: &Page,
+        open: impl Fn(&[u8]) -> Option<(String, String)>,
+    ) -> bool {
+        let s = &page.inventory;
+        if self.site.as_ref() != Some(pinned)
+            || self.period != period
+            || page.after <= self.cursor
+            || page.after >= self.through
+            || self.through != s.through
+            || self.expired_through != s.expired_through
+            || s.records.is_empty()
+        {
+            return false;
+        }
+        self.apply(pinned, period, s, Input::Later(page.after), open)
     }
 
     fn apply(
@@ -67,7 +148,7 @@ impl Reader {
         pinned: &Site,
         period: u64,
         snapshot: &Snapshot,
-        after: Option<u64>,
+        input: Input,
         open: impl Fn(&[u8]) -> Option<(String, String)>,
     ) -> bool {
         if *pinned != snapshot.site
@@ -83,13 +164,17 @@ impl Reader {
         {
             return false;
         }
-        if let Some(start) = after
+        if let Input::Next(start) = input
             && (start != prior
                 || (same && self.pending().is_some() && snapshot.through != self.through))
         {
             return false;
         }
-        let mut checked = after.unwrap_or(0).max(snapshot.expired_through);
+        let mut checked = match input {
+            Input::Whole => 0,
+            Input::Next(start) | Input::Later(start) => start,
+        }
+        .max(snapshot.expired_through);
         let mut staged = BTreeMap::new();
         for record in &snapshot.records {
             if checked.checked_add(1) != Some(record.position) || record.position > snapshot.through
@@ -108,7 +193,10 @@ impl Reader {
                         .is_some_and(|old| old != &id))
                 || (same
                     && record.position > prior
-                    && self.positions.values().any(|old| old == &id))
+                    && self
+                        .positions
+                        .iter()
+                        .any(|(&pos, old)| pos != record.position && old == &id))
                 || staged.insert(id, (record.position, text)).is_some()
             {
                 self.conflict = true;
@@ -116,27 +204,31 @@ impl Reader {
             }
             checked = record.position;
         }
-        if checked < snapshot.through && (after.is_none() || checked == prior) {
+        if checked < snapshot.through && (matches!(input, Input::Whole) || checked == prior) {
             return false;
         }
         if !same {
             self.replacement |= self.site.as_ref().is_some_and(|old| old != pinned);
             self.site = Some(pinned.clone());
             self.period = period;
+            self.cursor = 0;
             self.expired_unread.clear();
             self.positions.clear();
         }
-        if snapshot.expired_through > prior {
-            self.expired_unread
-                .push((prior + 1, snapshot.expired_through));
-        }
+        self.expired_unread
+            .extend(self.gaps_until(snapshot.expired_through));
         for (id, (position, text)) in staged {
             self.positions.insert(position, id.clone());
             self.history.insert(id, text);
         }
         self.expired_through = snapshot.expired_through;
         self.through = snapshot.through;
-        self.cursor = checked;
+        if !matches!(input, Input::Later(_)) {
+            self.cursor = checked;
+            while self.cursor < self.through && self.positions.contains_key(&(self.cursor + 1)) {
+                self.cursor += 1;
+            }
+        }
         true
     }
 }

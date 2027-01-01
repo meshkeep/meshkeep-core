@@ -34,8 +34,29 @@ def read():
     return trials
 
 
+def visibility(trials):
+    expected = {(s, loss): r for (s, loss, mode), r in trials.items() if mode == "Cached"}
+    with FILE.with_name("visibility.csv").open(encoding="utf8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            r = {key: int(v) for key, v in row.items()}
+            key = r["seed"], r["loss"]
+            old = expected.pop(key)
+            if not (old["copies"] == r["contiguous"] <= r["visible"] <= 256
+                    and old["complete"] == r["complete"]
+                    and old["useful"] == r["used_prefix"] <= r["used_visible"] <= old["anchored"]
+                    and old["worst"] == r["worst_prefix"] <= r["worst_visible"] <= 16
+                    and old["first_capped_ms"] == r["prefix_wait_ms"] >= r["visible_wait_ms"]
+                    and 16 * r["worst_visible"] <= r["visible"] <= 16 * r["used_visible"]):
+                raise ValueError(key)
+            old["visible"] = r["visible"]
+            old["visible_wait_ms"] = r["visible_wait_ms"]
+    if expected:
+        raise ValueError(expected.keys())
+
+
 def report():
     trials = read()
+    visibility(trials)
     for start in (681000, 781000):
         for loss in (0, 10, 20):
             baseline = []
@@ -55,6 +76,12 @@ def report():
                       f'worst {mean(r["worst"] for r in batch):.2f}',
                       f'wait {mean(r["first_capped_ms"] for r in batch)/16000:.1f}s',
                       f'air {air:.1f}s', f'paired gain {mean(delta):.2f} +/- {half:.2f}')
+                if mode == "Cached":
+                    extra = [r["visible"] - r["copies"] for r in batch]
+                    wait = mean(r["visible_wait_ms"] for r in batch) / 16000
+                    half = 2.010 * stdev(extra) / len(extra)**0.5
+                    print(start, loss, "visible", sum(copies) + sum(extra),
+                          f'wait {wait:.1f}s', f'gain {mean(extra):.2f} +/- {half:.2f}')
     if trials:
         raise ValueError(trials.keys())
 

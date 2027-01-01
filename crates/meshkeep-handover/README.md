@@ -60,6 +60,8 @@ The [host page tests](tests/handover/pages.rs) use verified metadata and injecte
 
 The reader stages the whole page before changing its history or cursor. A missing object, invalid continuation or failed opening leaves the previous progress intact. Conflicting content also sets a warning. The store commits all accepted changes together. Reopen after an ambiguous failure before continuing. The checked cursor includes explicit expiry. The reader separately records the range still pending and positions that expired unread in the active scope. Changing scope resets this progress while retaining the text already saved.
 
+A caller may pin a fresh boundary with `begin` after verifying its own site answer and pass independently verified later pages to `read_later`. Use `records` with `missing` and `expired_unread` to show explicit gaps. The cursor covers the checked prefix only. The [replayed comparison](sharing.md#showing-a-later-report-with-a-gap) measures the additional text available while the radio schedule stays unchanged.
+
 With one fixed retention term, monotonic site time and no early removal, expiry advances in position order within each period. Only completed reclamation advances the explicit expiry prefix. A missing fetch cannot do so. Mixed terms or out-of-order removal would require more than a prefix. The host lists and sorts matching records in memory and puts no byte limit on metadata. The page limit counts records. These tests establish neither wire capacity nor reader latency.
 
 ## Assumptions and exclusions
