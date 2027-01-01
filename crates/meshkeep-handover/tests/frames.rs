@@ -49,17 +49,21 @@ fn mac(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 fn object(text: &str) -> Option<Vec<u8>> {
-    if text.is_empty() || text.len() > meshkeep_handover::MAX_TEXT {
+    // The original vector uses exactly one message under this nonce.
+    sealed_report(7, 1, text, [16; 12])
+}
+
+fn sealed_report(stream: u32, seq: u64, text: &str, nonce: [u8; 12]) -> Option<Vec<u8>> {
+    if stream > 999999 || text.is_empty() || text.len() > meshkeep_handover::MAX_TEXT {
         return None;
     }
-    let mut clear = b"stream000007".to_vec();
-    clear.extend_from_slice(&1u64.to_le_bytes());
+    let mut clear = format!("stream{stream:06}").into_bytes();
+    clear.extend_from_slice(&seq.to_le_bytes());
     clear.extend_from_slice(&28800u64.to_le_bytes());
     clear.extend_from_slice(&8u32.to_le_bytes());
     clear.push(text.len() as u8);
     clear.extend_from_slice(text.as_bytes());
-    // One fixed test vector, exactly one message under this fixture key.
-    let nonce = [16u8; 12];
+    clear.resize(65, 0);
     let mut sealed = nonce.to_vec();
     let cipher = ChaCha20Poly1305::new((&MEMBER).into());
     let aad = [b"handover-object/v1".as_slice(), SCOPE].concat();

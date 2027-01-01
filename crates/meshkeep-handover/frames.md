@@ -83,3 +83,20 @@ There is a separate application check. The old trial opener rejects the new grou
 Run `cargo test --locked -p meshkeep-handover --test frames coexistence`. The test checks [all 162 rows](tests/frames/coexistence.csv) including collisions and repeater transmissions. To refresh after an intentional model change, set `WRITE_HANDOVER_COEXISTENCE=1` in a separate checkout, then review the differences and repeat without the variable.
 
 See the [isolated sender comparison](deadlines.md) for the first timed runs and missed targets.
+
+## A continuation and a late write
+
+[The radio page experiment](tests/frames/journey/inventory.rs) adds four directed messages to the single-entry controls above. The [independent fixture](tests/continuation.json) fetches position two of two, following the first position through two three-byte repeaters. Run `cargo test --locked -p meshkeep-handover --test frames inventory` and `python3 tools/crosscheck/handover.py`. Python independently opens the sealed text, checks the route, admission, counter, padding, request context and full digest and verifies the site signature.
+
+| Kind | Raw bytes on first link | Contents after the common header |
+| --- | ---: | --- |
+| 9 · Continue | 79 | Return path, site generation, checked position, fixed snapshot boundary and admission tag |
+| 10 · Inventory | 157 | Generation, checked position, boundary, explicit expiry prefix, presence byte, full object digest and site signature |
+| 11 · Fetch | 107 | Return path, generation, position, full digest and admission tag |
+| 12 · Object | 149 | Sealed object and admission tag |
+
+An initial request omits the four-byte boundary. An empty page omits the 32-byte digest. Positions on air are limited to 32 bits and wider values fail conversion. The signed answer echoes a reader and request number. The position is the first one after both the checked and expired prefixes. Fetch requires the full digest at that position. The reader verifies the object against the signed digest before opening it. A different report with a valid admission tag fails. A failed fetch cannot establish expiry.
+
+One control serialises two author streams through a single endpoint. A third write arrives while the reader is working through an inventory of two. A torn reader update keeps the first cursor. Completing the original inventory leaves the third report for a new request. A second control expires the report between list and fetch. A fresh signed inventory records the missed position. The depot and reader use reopened directories. The two sender models in this control are in memory.
+
+Short messages have an explicit byte length and zero padding inside the sealed object. The additional fixtures assign one text per stream and sequence, using that pair as a public test nonce. The same reader role, keys, scope and path are supplied throughout. This is a capacity and correctness test with sequential transmissions. Concurrent service, unique credentials, safe allocation across device replacement, large cursors and real discovery still need tests.

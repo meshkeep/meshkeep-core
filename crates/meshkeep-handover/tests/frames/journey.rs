@@ -271,7 +271,11 @@ fn member_open(bytes: &[u8]) -> Option<(String, String)> {
             },
         )
         .ok()?;
-    if &clear[..6] != b"stream" || clear[28..32] != 8u32.to_le_bytes() || clear[32] != 32 {
+    if &clear[..6] != b"stream"
+        || clear[28..32] != 8u32.to_le_bytes()
+        || !(1..=32).contains(&clear[32])
+        || !clear[6..12].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     let stream = std::str::from_utf8(&clear[6..12])
@@ -279,7 +283,11 @@ fn member_open(bytes: &[u8]) -> Option<(String, String)> {
         .parse::<u64>()
         .ok()?;
     let seq = u64::from_le_bytes(clear[12..20].try_into().ok()?);
-    let text = String::from_utf8(clear[33..].to_vec()).ok()?;
+    let end = 33 + usize::from(clear[32]);
+    if clear[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let text = String::from_utf8(clear[33..end].to_vec()).ok()?;
     Some((format!("{stream}-{seq}"), text))
 }
 
@@ -661,3 +669,6 @@ mod deadlines;
 
 #[path = "journey/returns.rs"]
 mod returns;
+
+#[path = "journey/inventory.rs"]
+mod inventory;
