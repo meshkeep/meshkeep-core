@@ -6,7 +6,7 @@ use meshkeep_handover::{
     membership::{Membership, Period},
     reader::Reader,
     receipt::{Assessment, Decision, Receipt},
-    sender::{Sender, View},
+    sender::{SEARCH, Sender, Stop, Via, View},
     store::{Cut, Store},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -829,5 +829,127 @@ fn three_hours_of_isolation_under_periodic_restarts() {
             }
         }
         assert_eq!(sends, [0, 5, 10, 15, 20, 25, 30]);
+    }
+}
+
+#[test]
+fn cold_start_spend_and_next_wait_survive_ambiguous_commit() {
+    let r = Run::new(1);
+    r.start();
+    let attempt = |cut, at, via| {
+        r.sender()
+            .update(cut, |s| s.reserve_via(KEY, &east(), Some(at), via, 90))
+    };
+    assert!(attempt(Cut::BeforeRename, 0, Via::ScopedFlood).is_err());
+    assert_eq!(r.sender().read().unwrap().task(KEY).unwrap().spent(), 0);
+    assert!(attempt(Cut::AfterCommit, 1, Via::ScopedFlood).is_err());
+    let state = r.sender().read().unwrap();
+    let task = state.task(KEY).unwrap();
+    assert_eq!(task.initial_route(), Some(Via::ScopedFlood));
+    assert_eq!(task.retry_at(), Some(91));
+    assert_eq!(task.spent(), 1);
+    assert!(attempt(Cut::None, 90, Via::Directed).unwrap().is_none());
+    assert!(attempt(Cut::None, 91, Via::ScopedFlood).unwrap().is_none());
+    let retry = attempt(Cut::None, 91, Via::Directed).unwrap().unwrap();
+    assert_eq!(retry.deadline, WINDOW);
+    assert_eq!(r.sender().read().unwrap().task(KEY).unwrap().spent(), 2);
+}
+
+#[test]
+fn cold_search_ends_even_with_unused_attempts_and_restarts() {
+    for interval in [1, 5, 15, 45] {
+        let r = Run::new(1);
+        r.start();
+        let mut disk = r.sender();
+        for minute in 0..=180 {
+            if minute > 0 && minute % interval == 0 {
+                drop(disk);
+                disk = r.sender();
+            }
+            let now = minute * 60;
+            let result = disk
+                .update(Cut::None, |s| {
+                    // No directed route. Repeated opportunities to flood cannot
+                    // buy a second flood, even after a restart.
+                    s.reserve_via(KEY, &east(), Some(now), Via::ScopedFlood, 60)
+                })
+                .unwrap();
+            assert_eq!(result.is_some(), minute == 0);
+            let state = disk.read().unwrap();
+            let task = state.task(KEY).unwrap();
+            assert_eq!(task.original(), TEXT);
+            assert_eq!(task.spent(), 1);
+            let (expected, reason) = if now < SEARCH {
+                (View::Unconfirmed, None)
+            } else {
+                (View::Held, Some(Stop::SearchEnded))
+            };
+            assert_eq!(state.view(KEY, &east(), Some(now)), Some(expected));
+            assert_eq!(task.stop(now), reason);
+        }
+        // A newly available route cannot revive an expired search.
+        assert!(
+            disk.update(Cut::None, |s| s.reserve(KEY, &east(), Some(10801)))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn automatic_cutoff_is_independent_of_receipt_eligibility() {
+    let mut r = Run::new(1);
+    r.start();
+    let offer = r.dispatch(KEY, SEARCH - 1);
+    let receipt = r.receive(&offer, SEARCH, Cut::None).unwrap().unwrap();
+    assert!(
+        r.sender()
+            .update(Cut::None, |s| s.reserve(KEY, &east(), Some(SEARCH)))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        r.sender().read().unwrap().view(KEY, &east(), Some(SEARCH)),
+        Some(View::Held)
+    );
+    assert_eq!(
+        r.observe(KEY, receipt, SEARCH + 1, Cut::None).unwrap().0,
+        Decision::Satisfied
+    );
+    let reopened = r.sender().read().unwrap();
+    assert!(matches!(
+        reopened.view(KEY, &east(), Some(SEARCH + 2)),
+        Some(View::Protected(_))
+    ));
+    assert_eq!(reopened.task(KEY).unwrap().spent(), 1);
+}
+
+#[test]
+fn clock_fault_does_not_clear_on_reopen_or_a_plausible_later_reading() {
+    for clock in [None, Some(4)] {
+        let mut r = Run::new(1);
+        r.start();
+        let offer = r.dispatch(KEY, 5);
+        let receipt = r.receive(&offer, 6, Cut::None).unwrap().unwrap();
+        r.sender()
+            .update(Cut::None, |s| s.tick(KEY, clock))
+            .unwrap();
+        assert!(
+            r.sender()
+                .update(Cut::None, |s| s.reserve(KEY, &east(), Some(8)))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            r.observe(KEY, receipt, 9, Cut::None).unwrap().0,
+            Decision::Unknown
+        );
+        let state = r.sender().read().unwrap();
+        assert_eq!(state.view(KEY, &east(), Some(10)), Some(View::Review));
+        let task = state.task(KEY).unwrap();
+        assert_eq!(task.stop(10), Some(Stop::ClockUncertain));
+        assert_eq!(task.spent(), 1);
+        assert_eq!(task.original(), TEXT);
+        assert_eq!(task.evidence_count(), 1);
     }
 }

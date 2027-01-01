@@ -10,7 +10,7 @@ use meshkeep_handover::{
     reader::Reader,
     receipt::{Assessment, Binding, Decision, Receipt},
     reference,
-    sender::{Sender, View},
+    sender::{Sender, Via, View},
     store::{Cut, Store},
 };
 use std::{fs, io, path::PathBuf};
@@ -393,8 +393,18 @@ struct Journal {
 }
 
 impl Journal {
-    fn reserve(&mut self, now: u64) -> Option<Offer> {
-        let offer = self.model.reserve(PRESS, &east(), Some(now))?;
+    fn reserve(&mut self, now: u64, cold: bool, wait: u64) -> Option<Offer> {
+        let offer = self.model.reserve_via(
+            PRESS,
+            &east(),
+            Some(now),
+            if cold {
+                Via::ScopedFlood
+            } else {
+                Via::Directed
+            },
+            wait,
+        )?;
         self.offers.push(offer.clone());
         Some(offer)
     }
@@ -485,7 +495,7 @@ fn cold_offer_lost_reply_direct_retry_and_late_read() {
     let mut line = Line::new(&path, true);
     let first = stations
         .sender()
-        .update(Cut::None, |s| s.reserve(START))
+        .update(Cut::None, |s| s.reserve(START, true, 60))
         .unwrap()
         .unwrap();
     let sent = make_offer(&first, &path, true);
@@ -507,7 +517,7 @@ fn cold_offer_lost_reply_direct_retry_and_late_read() {
     // does not imply that a route exists or that a report has arrived.
     let second = stations
         .sender()
-        .update(Cut::None, |s| s.reserve(START + 60))
+        .update(Cut::None, |s| s.reserve(START + 60, false, 60))
         .unwrap()
         .unwrap();
     let input = line.send(false, &make_offer(&second, &path, false));
@@ -604,7 +614,7 @@ fn signed_refusal_and_failed_write_are_different_observations() {
         let mut line = Line::new(&route, true);
         let first = s
             .sender()
-            .update(Cut::None, |a| a.reserve(START))
+            .update(Cut::None, |a| a.reserve(START, true, 60))
             .unwrap()
             .unwrap();
         let inbound = line.send(false, &make_offer(&first, &route, true));
