@@ -440,3 +440,6 @@ fn signed_continuation_fixture() {
     }
     assert_eq!(fs::read_to_string(file).unwrap(), encoded);
 }
+
+#[path = "inventory/sharing.rs"]
+mod sharing;
