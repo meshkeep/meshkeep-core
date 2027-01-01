@@ -4,6 +4,40 @@ Offline Rust reference for [ADR 0040](https://github.com/meshkeep/meshkeep-spec/
 
 See the separate [packet fit experiment](frames.md) for measured encoded lengths and simulated forwarding.
 
+## Try the local walkthrough
+
+On a Linux development host, use these commands from the workspace root. Each starts a separate process. The exercise writes three private directories under a new path. It refuses to initialise over an existing directory. Messages and identities are fixed examples. No real credentials, radio, background retries or live clocks are involved.
+
+```sh
+base=$(mktemp -d)
+exercise="$base/visit"
+handover_lab() {
+    cargo run --quiet --locked -p meshkeep-handover --bin handover-lab -- "$@"
+}
+handover_lab start "$exercise"
+handover_lab lose-reply "$exercise"
+handover_lab read "$exercise"
+handover_lab status "$exercise"
+handover_lab exchange "$exercise"
+handover_lab age "$exercise"
+```
+
+East saves a copy but the reply goes missing. Bob can see the report. On the author's station the original remains saved with **no confirmation**. The next exchange returns proof. Read the site name, generation, elapsed time and conservative protection bound. Advancing the author's clock by a day leaves the proof on file and shows current availability as unknown. This says nothing about when Bob read the report.
+
+For a second exercise try the following commands.
+
+```sh
+handover_lab start "$base/gaps"
+handover_lab exchange "$base/gaps"
+handover_lab gap "$base/gaps"
+handover_lab history "$base/gaps"
+handover_lab read "$base/gaps"
+```
+
+Bob first retrieves position two. The history shows that text and the gaps on either side. His cursor is still at zero. The final command checks the complete inventory. Bob's own history and the author's status each work with the other two station directories offline.
+
+Use `handover_lab --help` for the lost offer, full site, stop, clock fault and cancellation controls. Treat the output of `history`, `gap` and `read` as member content. Author status omits the report text and the sealed object. The [walkthrough](src/bin/handover-lab.rs) injects the opening and verification steps and uses scripted elapsed time. Its separate stores and [subprocess tests](tests/walk.rs) exercise the local decisions. Packet and signature checks run in the separate radio experiments.
+
 ## Reproduce
 
 From the workspace root on Linux with Rust 1.93.1, run

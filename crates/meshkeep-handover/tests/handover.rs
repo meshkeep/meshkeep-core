@@ -956,3 +956,52 @@ fn clock_fault_does_not_clear_on_reopen_or_a_plausible_later_reading() {
 
 #[path = "handover/pages.rs"]
 mod pages;
+
+#[test]
+fn local_status_preserves_historical_evidence_without_renewing_a_promise() {
+    let mut r = Run::new(1);
+    r.start();
+    let offer = r.dispatch(KEY, 1);
+    let receipt = r.receive(&offer, 2, Cut::None).unwrap().unwrap();
+    r.observe(KEY, receipt, 3, Cut::None).unwrap();
+    let state = r.sender().read().unwrap();
+    let mut new = east();
+    new.generation += 1;
+    let changed = state.status_text(KEY, &new, Some(4)).unwrap();
+    assert!(changed.contains("Needs review"));
+    assert!(changed.contains("generation 4"));
+    assert!(changed.contains("generation 5"));
+    for label in [
+        changed,
+        state.status_text(KEY, &east(), None).unwrap(),
+        state.status_text(KEY, &east(), Some(TERM)).unwrap(),
+    ] {
+        assert!(label.contains("Site proof recorded at +00:00:03"));
+        assert!(!label.contains("period is covered"));
+        assert!(!label.contains(TEXT));
+    }
+}
+
+#[test]
+fn local_history_escapes_control_characters_and_names_explicit_expiry() {
+    let mut r = Run::new(2);
+    r.start();
+    let first = r.dispatch(KEY, 1);
+    r.receive(&first, 1, Cut::None).unwrap().unwrap();
+    r.save("next", &[102], Cut::None).unwrap().unwrap();
+    let second = r.dispatch("next", 2);
+    r.receive(&second, 2, Cut::None).unwrap().unwrap();
+    let mut site = r.depot().read().unwrap();
+    site.compact(Some(TERM + 1)).unwrap();
+    let mut reader = Reader::default();
+    assert!(
+        reader.read(&east(), 8, &site.snapshot("Bob", 8).unwrap(), |_| Some((
+            "7-2".into(),
+            "x\n\x1b[2J".into()
+        )))
+    );
+    let text = reader.timeline_text();
+    assert!(text.contains("#1  [Expired before retrieval]"));
+    assert!(!text.contains('\x1b'));
+    assert_eq!(text.lines().count(), 4);
+}
