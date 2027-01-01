@@ -54,9 +54,17 @@ Record a clock observation with `Sender::tick` in the same durable store even wi
 
 The cold test reopens at 1, 5, 15 and 45 minute intervals through three hours and repeatedly asks for a flood. Exactly one reservation survives. Further cases check interrupted replacement, early retrial, a response crossing the cutoff and loss of clock continuity.
 
+## Reading a changing inventory
+
+The [host page tests](tests/handover/pages.rs) use verified metadata and injected opening operations. Run `cargo test --locked -p meshkeep-handover --test handover pages`. A reader pins a site, generation and period. A new period starts at zero. Its cursor no longer exposes an earlier period's report count. The first page fixes an upper boundary. Later writes wait for the next inventory. The site checks membership again on each request.
+
+The reader stages the whole page before changing its history or cursor. A missing object, invalid continuation or failed opening leaves the previous progress intact. Conflicting content also sets a warning. The store commits all accepted changes together. Reopen after an ambiguous failure before continuing. The checked cursor includes explicit expiry. The reader separately records the range still pending and positions that expired unread in the active scope. Changing scope resets this progress while retaining the text already saved.
+
+With one fixed retention term, monotonic site time and no early removal, expiry advances in position order within each period. Only completed reclamation advances the explicit expiry prefix. A missing fetch cannot do so. Mixed terms or out-of-order removal would require more than a prefix. The host lists and sorts matching records in memory and puts no byte limit on metadata. The page limit counts records. These tests establish neither wire capacity nor reader latency.
+
 ## Assumptions and exclusions
 
 - One conversation, one author stream, one selected site. The caller supplies a fresh stream on replacement. Simulated seconds share an origin for request validity. The sender credits only request start plus remaining duration less a 120-second test allowance. Its 12-hour objective stays fixed. The depot reserves for 24 hours from first admission. These are test values.
 - Identities, sealing, opening and access statements are injected. The fixture maps synthetic bytes to text. The depot never receives that mapping. No actual encryption, site authentication, packet format, radio timing or interoperability follows from this test. JSON transport sizes say nothing about network fit.
 - The model counts slots and attempts. A physical implementation must reserve actual data, metadata, staging and recovery space and account for shared traffic. Run in fresh private directories. Snapshot checksums detect accidental changes. The store has no migration, rollback protection, secure erasure or recovery from loss of the whole directory.
-- No pruning of sender originals, including at the 30-day comparison point. The reader consumes an authorised whole snapshot. Pagination, gap and expiry reporting, negotiated historical grants, multi-author service and the live scheduler remain open. No user-visible time guarantee or release is inferred.
+- No pruning of sender originals, including at the 30-day comparison point. The first radio fixture still uses a single record. Negotiated historical grants, multi-author radio service and the live scheduler remain open. No user-visible time guarantee or release is inferred.

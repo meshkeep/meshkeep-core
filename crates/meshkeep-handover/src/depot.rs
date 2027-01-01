@@ -24,7 +24,8 @@ pub struct Depot {
     slots: usize,
     protected: BTreeMap<String, Reservation>,
     cache: Vec<Vec<u8>>,
-    position: u64,
+    positions: BTreeMap<u64, u64>,
+    expired: BTreeMap<u64, u64>,
     high_water: u64,
 }
 
@@ -33,6 +34,8 @@ pub struct Snapshot {
     pub site: Site,
     pub period: u64,
     pub through: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub expired_through: u64,
     pub records: Vec<Record>,
 }
 
@@ -43,6 +46,18 @@ pub struct Record {
     pub bytes: Vec<u8>,
 }
 
+fn zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Verified host metadata plus successfully fetched objects. The snapshot
+/// boundary remains fixed for a sequence of pages, even as new work arrives.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Page {
+    pub after: u64,
+    pub inventory: Snapshot,
+}
+
 impl Depot {
     pub fn new(site: Site, membership: Membership, slots: usize) -> Self {
         Self {
@@ -51,7 +66,8 @@ impl Depot {
             slots,
             protected: BTreeMap::new(),
             cache: Vec::new(),
-            position: 0,
+            positions: BTreeMap::new(),
+            expired: BTreeMap::new(),
             high_water: 0,
         }
     }
@@ -74,7 +90,16 @@ impl Depot {
             .filter(|t| *t >= self.high_water)
             .ok_or(Refusal::Unavailable)?;
         self.high_water = now;
-        self.protected.retain(|_, slot| slot.end > now);
+        // One fixed term and nondecreasing admission time make expiry a
+        // prefix within each period. Never infer expiry from a missing fetch.
+        self.protected.retain(|_, slot| {
+            if slot.end > now {
+                return true;
+            }
+            let prefix = self.expired.entry(slot.period).or_default();
+            *prefix = (*prefix).max(slot.position);
+            false
+        });
         Ok(())
     }
 
@@ -122,11 +147,12 @@ impl Depot {
                 return Err(Refusal::Full);
             }
             let end = now.checked_add(TERM).ok_or(Refusal::Unavailable)?;
-            let position = self.position.checked_add(1).ok_or(Refusal::Unavailable)?;
+            let counter = self.positions.entry(b.period).or_default();
+            let position = counter.checked_add(1).ok_or(Refusal::Unavailable)?;
             if self.cache.len() + self.protected.len() >= self.slots {
                 self.cache.remove(0);
             }
-            self.position = position;
+            *counter = position;
             self.protected.insert(
                 b.report.clone(),
                 Reservation {
@@ -163,25 +189,57 @@ impl Depot {
 
     /// Complete inventory for one authorised period in this small model.
     pub fn snapshot(&self, member: &str, period: u64) -> Result<Snapshot, Refusal> {
-        if !self.membership.allows(member, period) {
+        Ok(self.page(member, period, 0, None, usize::MAX)?.inventory)
+    }
+
+    /// Supply the boundary returned by the first page on subsequent calls.
+    /// Authorization is checked again for every page.
+    pub fn page(
+        &self,
+        member: &str,
+        period: u64,
+        after: u64,
+        boundary: Option<u64>,
+        limit: usize,
+    ) -> Result<Page, Refusal> {
+        if !self.membership.allows(member, period) || limit == 0 {
             return Err(Refusal::Invalid);
         }
-        let mut records: Vec<_> = self
+        let last = self.positions.get(&period).copied().unwrap_or_default();
+        let through = boundary.unwrap_or(last);
+        if after > through || through > last {
+            return Err(Refusal::Invalid);
+        }
+        let expired_through = self
+            .expired
+            .get(&period)
+            .copied()
+            .unwrap_or_default()
+            .min(through);
+        let mut entries: Vec<_> = self
             .protected
             .iter()
-            .filter(|(_, r)| r.period == period)
+            .filter(|(_, r)| r.period == period && r.position > after && r.position <= through)
+            .collect();
+        entries.sort_by_key(|(_, r)| r.position);
+        let records = entries
+            .into_iter()
+            .take(limit)
             .map(|(id, r)| Record {
                 position: r.position,
                 report: id.clone(),
                 bytes: r.bytes.clone(),
             })
             .collect();
-        records.sort_by_key(|r| r.position);
-        Ok(Snapshot {
-            site: self.site.clone(),
-            period,
-            through: self.position,
-            records,
+        Ok(Page {
+            after,
+            inventory: Snapshot {
+                site: self.site.clone(),
+                period,
+                through,
+                expired_through,
+                records,
+            },
         })
     }
 }

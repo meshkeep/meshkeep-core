@@ -369,6 +369,7 @@ fn visit(depot: &std::path::Path, reader: &std::path::Path, pinned: &VerifyingKe
         site: east(),
         period: 8,
         through: u64::from(through),
+        expired_through: 0,
         records: vec![Record {
             report,
             bytes: bytes.to_vec(),

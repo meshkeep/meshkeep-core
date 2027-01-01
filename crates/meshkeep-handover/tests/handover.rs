@@ -953,3 +953,6 @@ fn clock_fault_does_not_clear_on_reopen_or_a_plausible_later_reading() {
         assert_eq!(task.evidence_count(), 1);
     }
 }
+
+#[path = "handover/pages.rs"]
+mod pages;
