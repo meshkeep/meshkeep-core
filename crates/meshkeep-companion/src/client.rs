@@ -23,7 +23,8 @@ pub enum Event {
     ChannelData {
         snr: i8,
         channel_idx: u8,
-        /// Hops for a flood packet, `None` for direct (wire value 0xFF).
+        /// Flood path descriptor (hash width in the high two bits, hop count
+        /// in the low six), or `None` for direct (wire value 0xFF).
         path_len: Option<u8>,
         data_type: u16,
         data: Vec<u8>,

@@ -622,11 +622,14 @@ dependencies = [
 name = "meshkeep-sim"
 version = "0.0.0"
 dependencies = [
+ "aes",
  "heapless",
+ "hmac",
  "meshkeep-companion",
  "meshkeep-core",
  "meshkeep-host",
  "rand_core 0.6.4",
+ "sha2",
 ]
 
 [[package]]

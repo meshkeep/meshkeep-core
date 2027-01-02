@@ -24,9 +24,11 @@ pub mod resp {
     pub const ERR: u8 = 1; // :76
     pub const SENT: u8 = 6; // :81
     pub const SELF_INFO: u8 = 5; // :80
+    pub const CHANNEL_MSG_RECV: u8 = 8; // :83
     pub const CURR_TIME: u8 = 9; // :84
     pub const NO_MORE_MESSAGES: u8 = 10; // :85
     pub const DEVICE_INFO: u8 = 13; // :88
+    pub const CHANNEL_MSG_RECV_V3: u8 = 17; // :92
     pub const CHANNEL_INFO: u8 = 18; // :93
     pub const TUNING_PARAMS: u8 = 23; // :98
     pub const CHANNEL_DATA_RECV: u8 = 27; // :102
