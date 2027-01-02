@@ -4,6 +4,8 @@ Offline Rust reference for [ADR 0040](https://github.com/meshkeep/meshkeep-spec/
 
 See the separate [packet fit experiment](frames.md) for measured encoded lengths and simulated forwarding.
 
+See the [offline administrator handover](rotation.md) for signed changes, conflicting branches and the limits of backup recovery.
+
 ## Try the local walkthrough
 
 On a Linux development host, use these commands from the workspace root. Each starts a separate process. The exercise writes three private directories under a new path. It refuses to initialise over an existing directory. Messages and identities are fixed examples. No real credentials, radio, background retries or live clocks are involved.
@@ -101,6 +103,6 @@ With one fixed retention term, monotonic site time and no early removal, expiry 
 ## Assumptions and exclusions
 
 - One conversation, one author stream, one selected site. The caller supplies a fresh stream on replacement. Simulated seconds share an origin for request validity. The sender credits only request start plus remaining duration less a 120-second test allowance. Its 12-hour objective stays fixed. The depot reserves for 24 hours from first admission. These are test values.
-- Identities, sealing, opening and access statements are injected. The fixture maps synthetic bytes to text. The depot never receives that mapping. No actual encryption, site authentication, packet format, radio timing or interoperability follows from this test. JSON transport sizes say nothing about network fit.
+- In the original failure traces, identities, sealing, opening and access statements are injected. The fixture maps synthetic bytes to text. The depot never receives that mapping. No actual encryption, site authentication, packet format, radio timing or interoperability follows from this test. JSON transport sizes say nothing about network fit.
 - The model counts slots and attempts. A physical implementation must reserve actual data, metadata, staging and recovery space and account for shared traffic. Run in fresh private directories. Snapshot checksums detect accidental changes. The store has no migration, rollback protection, secure erasure or recovery from loss of the whole directory.
 - No pruning of sender originals, including at the 30-day comparison point. The first radio fixture still uses a single record. Negotiated historical grants, multi-author radio service and the live scheduler remain open. No user-visible time guarantee or release is inferred.

@@ -3,6 +3,7 @@
 use crate::{
     Site,
     depot::{Page, Snapshot},
+    membership::{Scope, signed::Checkpoint},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,6 +18,8 @@ enum Input {
 pub struct Reader {
     site: Option<Site>,
     period: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<[u8; 32]>,
     cursor: u64,
     through: u64,
     expired_through: u64,
@@ -28,6 +31,15 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// A separate local history for one authenticated membership branch.
+    pub fn for_checkpoint(pin: Checkpoint) -> Self {
+        Self {
+            period: pin.version,
+            policy: Some(pin.digest),
+            ..Self::default()
+        }
+    }
+
     pub fn cursor(&self) -> u64 {
         self.cursor
     }
@@ -46,7 +58,11 @@ impl Reader {
     /// Establish or refresh a completed boundary from the reader's own verified site
     /// answer. No overheard object can do this. A new scope needs a new
     /// discovery operation or a complete checked page from the new site.
-    pub fn begin(&mut self, pinned: &Site, period: u64, through: u64) -> bool {
+    pub fn begin(&mut self, pinned: &Site, scope: impl Into<Scope>, through: u64) -> bool {
+        let Scope { period, policy } = scope.into();
+        if self.policy != policy || (self.policy.is_some() && self.period != period) {
+            return false;
+        }
         if let Some(current) = &self.site
             && (current != pinned
                 || self.period != period
@@ -156,7 +172,9 @@ impl Reader {
         input: Input,
         open: impl Fn(&[u8]) -> Option<(String, String)>,
     ) -> bool {
-        if *pinned != snapshot.site
+        if self.policy != snapshot.policy
+            || (self.policy.is_some() && self.period != period)
+            || *pinned != snapshot.site
             || period != snapshot.period
             || snapshot.expired_through > snapshot.through
         {

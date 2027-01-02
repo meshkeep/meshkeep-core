@@ -7,6 +7,8 @@ pub struct Binding {
     pub site: String,
     pub generation: u64,
     pub period: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<[u8; 32]>,
     pub report: String,
     pub object: String,
     pub request: String,

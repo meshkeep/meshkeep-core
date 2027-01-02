@@ -129,6 +129,7 @@ impl Window {
         Some(Page {
             after: self.query.after.into(),
             inventory: Snapshot {
+                policy: None,
                 site: east(),
                 period: 8,
                 through: self.through.into(),
