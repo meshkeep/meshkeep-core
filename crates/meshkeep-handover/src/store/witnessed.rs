@@ -95,6 +95,12 @@ impl<T: Governed + Serialize + DeserializeOwned> Witnessed<T> {
         Ok((image, head.trusted))
     }
 
+    /// Checked offline context for incoming frames. Recheck the decision
+    /// at commit time before admitting work against this checkpoint.
+    pub fn checkpoint(&self) -> io::Result<Checkpoint> {
+        self.read()?.policy().checkpoint().ok_or_else(review)
+    }
+
     pub(crate) fn read(&self) -> io::Result<T> {
         Ok(self.checked()?.0.state)
     }

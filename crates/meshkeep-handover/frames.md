@@ -150,3 +150,26 @@ The host uses the raw logs and skips waiting notifications. It makes zero channe
 Even with the host absent, the radio can independently queue a matching offer and evict chat. A dedicated handover key absent from the chat slots avoided that loss in this model. Draining a stranger's queue on reconnect would consume the next entry before learning its type. Do not use queue polling as a connection check.
 
 Run `cargo test --locked -p meshkeep-handover --test frames reconnect::`. This control uses one client at a time and does not model concurrent ownership, radio contention with chat or shared private messages.
+
+## Matching a site answer after both stations reopen
+
+The [witnessed outbox](restore.md#saving-a-draft-before-encryption) can match a delayed response using its saved request. In the [exchange tests](tests/frames/journey/periods/outbox/exchange.rs), the sender saves a draft, reserves a nonce, seals it and commits the first attempt. A scoped offer crosses the simulated line. East stores the opaque object before signing. Withhold the answer from the outbox, reopen both stations and spend a directed attempt on a separately supplied route at 90 seconds. Then process the first answer followed by the second. Only packet bytes cross the simulated line.
+
+For each combination of zero to two repeaters and one- to three-byte hashes, the author recovered the first request after the retry. Both replies qualified. All nine cases retained one stored object, the same conservative deadline and the original text. A later attempt was suppressed. The test also checks that a separately authorised reader can open the sealed bytes from a local snapshot. Reader discovery and fetching over the radio remain separate experiments.
+
+The site can commit yet fail to return a result to its caller. In that case no response left the site. A directed retry after reopening recovered the existing commitment with 90 fewer seconds remaining. A second report at the full site received a signed refusal and its author kept the original. Other checks cover the wrong site key, incomplete packets, a changed signature, a changed object, an inconsistent local policy with the same short selector, and a membership change while an answer is in flight.
+
+### Offline packet profile 2
+
+This test uses the same packet sizes as the earlier offer and answer experiment. With two three-byte repeaters, a scoped offer grew from 153 to 159 bytes, a directed offer shrank from 156 to 150 bytes and a signed reply shrank from 141 to 135 bytes. The [recorded packets](tests/witnessed.json) contain the source and destination bytes for those three exchanges and the second signed reply. The [Python decoder](../../tools/crosscheck/witnessed.py) checks both ends, the sealed report, both request tokens, the route changes and both signatures.
+
+- The 32-byte header carries profile 2, the first eight bytes of the verified membership decision digest in the scope field and the outbox's 12-byte request token. No decision file travels with a packet.
+- Admission uses the first 16 bytes of HMAC-SHA-256 over the ASCII domain `handover-admit-signed-period/1`, a zero byte, the full decision digest, the eight-byte little-endian period and the offer fields. The test site maps stream 7 to member 10 and a single configured admission secret. The offer's object carries the same stream prefix. The site independently checks current membership, expiry and available space.
+- The site signs the domain `handover-receipt-signed-period/1`, a zero byte, the complete reply fields, the full decision digest, the same period encoding and the full object digest. The sender uses the echoed token to find one saved binding under its current decision before checking the signature and fields. A short selector alone cannot authorise a report or satisfy a sender.
+
+The signed policy is provisioned offline. Both stores and their witnesses are local files. All secrets are public fixture values. This test has one known author, supplied paths for retries, successful or explicitly interrupted writes and scripted timing. Deployment still needs safe provisioning, multiple author selection, independent recovery storage and a privacy review. No hardware or latency result follows.
+
+```sh
+cargo test --locked -p meshkeep-handover --test frames outbox::exchange::
+python3 tools/crosscheck/witnessed.py
+```

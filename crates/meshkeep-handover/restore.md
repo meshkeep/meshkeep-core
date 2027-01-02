@@ -60,7 +60,7 @@ Use the existing 93-byte [period report](rotation.md#what-can-a-rejoining-reader
 
 **This requires unique stream provisioning.** The host layout has six decimal digits for a stream. A trusted operator must never assign the same number twice among writers sharing a key, including restored and replacement stations. The local incarnation ID alone cannot enforce this. Losing both current copies or rolling them back together remains outside the model. Stop and obtain a new authorised stream if continuity is lost. The visible prefix can link activity by one writer. A live design still needs provisioning, key distribution, privacy review, physical recovery and an independently retained witness. The grant's decision is checked, but the operator remains responsible for supplying its correct secret. No secret is saved by the outbox. Originals are readable in the local file. Protect that directory accordingly.
 
-The packet matrices and walkthrough retain their previous inputs. The new host token and policy binding still need an end-to-end test over the packet interface.
+The packet matrices and walkthrough retain their previous inputs. A separate [packet exchange](frames.md#matching-a-site-answer-after-both-stations-reopen) carries the new request token and binds the full policy decision.
 
 ```sh
 cargo test --locked -p meshkeep-handover --test frames periods::outbox::
