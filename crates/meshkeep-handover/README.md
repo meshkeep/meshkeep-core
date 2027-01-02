@@ -6,6 +6,8 @@ See the separate [packet fit experiment](frames.md) for measured encoded lengths
 
 See the [offline administrator handover](rotation.md) for signed changes, conflicting branches and the [station backup experiment](restore.md). The [offline outbox](restore.md#saving-a-draft-before-encryption) records nonce allocations and requests across interrupted writes.
 
+The [later reader journey](frames.md#a-reader-arrives-after-the-author-leaves) takes one report across a model network, reopens both stations and verifies recovery after the author leaves.
+
 ## Try the local walkthrough
 
 On a Linux development host, use these commands from the workspace root. Each starts a separate process. The exercise writes three private directories under a new path. It refuses to initialise over an existing directory. Messages and identities are fixed examples. No real credentials, radio, background retries or live clocks are involved.

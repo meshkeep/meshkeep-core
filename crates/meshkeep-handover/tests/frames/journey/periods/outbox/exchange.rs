@@ -462,3 +462,6 @@ fn only_a_successfully_returned_commit_can_produce_an_answer() {
         TEXT
     );
 }
+
+#[path = "exchange/recover.rs"]
+mod recover;
