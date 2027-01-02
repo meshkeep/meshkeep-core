@@ -204,7 +204,7 @@ impl<T: Transport, C: Clock> Companion<T, C> {
         }
     }
 
-    /// Whether a cancelled or timed-out command has poisoned this connection.
+    /// Whether a command or recovery is incomplete or has failed.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned || self.in_flight
     }
@@ -225,14 +225,21 @@ impl<T: Transport, C: Clock> Companion<T, C> {
     /// firmware may be holding, then discard everything received until the line has been
     /// quiet for `quiet_ms` on the clock (stale answers and pushes are dropped). Clears
     /// the poisoned state. On a transport that cannot recover (TCP) a poisoned connection
-    /// stays poisoned and this returns `Error::Poisoned`: open a fresh connection instead.
+    /// stays poisoned and this returns `Error::Poisoned`. Open a fresh connection.
+    ///
+    /// Recovery on the same serial transport may finish a command whose
+    /// answer was never observed. Keep any associated reservation spent.
+    /// Cancelling recovery leaves commands blocked until recovery succeeds.
     pub async fn resync(&mut self, quiet_ms: u64) -> Result<()> {
         if self.is_poisoned() && !self.t.resync_recovers_poison() {
             return Err(Error::Poisoned);
         }
+        // Even a fresh connection is unusable if initial synchronisation
+        // stops partway through a write or while draining stale replies.
+        self.poisoned = true;
+        self.in_flight = false;
         self.t.resync().await?;
         self.events.clear();
-        self.in_flight = false;
         loop {
             let clock = self.clock.clone();
             tokio::select! {
