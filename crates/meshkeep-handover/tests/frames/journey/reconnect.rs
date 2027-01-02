@@ -35,11 +35,14 @@ impl Station {
         self.radio.set_powered(true);
         self.radio.set_connected(true);
         self.client = Companion::new(self.radio.clone());
-        assert!(self.client.sync_next_message().await.unwrap().is_none());
-        assert_eq!(self.radio.queued(), 0);
+        // Reading SYNC_NEXT_MESSAGE would remove someone else's message.
+        assert_eq!(
+            self.radio
+                .commands(meshkeep_companion::codes::cmd::SYNC_NEXT_MESSAGE),
+            0
+        );
         assert_eq!(self.radio.pending(), 0);
         assert!(self.radio.take_sent().is_empty());
-        assert!(self.radio.slot(0).unwrap().0.is_empty());
     }
 
     async fn transmit(&mut self, bytes: &[u8], disconnected: bool) -> Option<Vec<u8>> {
@@ -57,24 +60,36 @@ impl Station {
         Some(accepted.raw)
     }
 
-    async fn receive(&mut self, bytes: &[u8], away: bool, unread: bool) -> Option<Vec<u8>> {
+    async fn receive(
+        &mut self,
+        bytes: &[u8],
+        away: bool,
+        unread: bool,
+        accepts: impl Fn(&[u8]) -> bool,
+    ) -> Option<Vec<u8>> {
         if away {
             self.radio.set_connected(false);
             assert!(!self.radio.push_rx(0, 0, bytes));
             return None;
         }
         assert!(self.radio.push_rx(0, 0, bytes));
-        assert_eq!(self.radio.pending(), 1);
+        assert!(self.radio.pending() >= 1);
         if unread {
             self.radio.set_connected(false);
             assert_eq!(self.radio.pending(), 0);
             return None;
         }
-        let Event::RxLog { raw, .. } = self.client.next_event().await.unwrap() else {
-            panic!("expected a raw log");
-        };
-        assert_eq!(raw, bytes);
-        Some(raw)
+        // The configured channel may also generate a waiting notification.
+        // Use the raw log only, leaving the channel queue to its owner.
+        while self.radio.pending() > 0 {
+            match self.client.next_event().await.unwrap() {
+                Event::MessagesWaiting => continue,
+                Event::RxLog { raw, .. } if accepts(&raw) => return Some(raw),
+                Event::RxLog { .. } => continue,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        panic!("missing raw log")
     }
 }
 
@@ -120,7 +135,9 @@ impl Visit {
         assert_eq!(arrival.len(), 1);
         let log = self
             .site
-            .receive(&arrival[0], fault == SiteAway, fault == SiteUnread)
+            .receive(&arrival[0], fault == SiteAway, fault == SiteUnread, |raw| {
+                parse_offer(raw).is_some()
+            })
             .await?;
         let reply = deposit(&self.stores.depot(), &log, at + 30, Cut::None)
             .unwrap()
@@ -133,11 +150,22 @@ impl Visit {
             assert!(!self.author.radio.push_rx(0, 0, &arrival[0]));
             return None;
         }
+        let pin = SigningKey::from_bytes(&SITE_SEED).verifying_key();
+        let journal = self.stores.sender().read().unwrap();
         let log = self
             .author
-            .receive(&arrival[0], fault == AuthorAway, fault == AuthorUnread)
+            .receive(
+                &arrival[0],
+                fault == AuthorAway,
+                fault == AuthorUnread,
+                |raw| {
+                    journal
+                        .offers
+                        .iter()
+                        .any(|sent| verify_answer(raw, sent, &pin).is_some())
+                },
+            )
             .await?;
-        let pin = SigningKey::from_bytes(&SITE_SEED).verifying_key();
         let answer = self
             .stores
             .sender()
@@ -274,3 +302,6 @@ async fn a_known_outage_does_not_spend_or_restart_the_search_window() {
     );
     assert_eq!(late.reservations(), 0);
 }
+
+#[path = "reconnect/queue.rs"]
+mod queue;
