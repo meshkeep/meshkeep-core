@@ -292,3 +292,6 @@ fn uncertain_contact_spend_is_not_another_opportunity() {
     );
     assert_eq!(run.line.sim.stats(run.line.left).tx_packets, 1);
 }
+
+#[path = "returns/contact.rs"]
+mod contact;

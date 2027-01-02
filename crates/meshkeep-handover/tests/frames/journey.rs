@@ -47,6 +47,11 @@ fn body(data: &[u8], kind: u8) -> Option<&[u8]> {
 }
 
 pub(super) fn extract_cold(raw: &[u8]) -> Option<(Vec<u8>, Path)> {
+    let (data, path) = extract_group(raw, 141)?;
+    Some((body(&data, 1)?.to_vec(), path))
+}
+
+fn extract_group(raw: &[u8], size: u8) -> Option<(Vec<u8>, Path)> {
     let packet = RawPacket::decode(raw).ok()?;
     let payload = packet.payload.as_slice();
     let expected = Route::ScopedFlood {
@@ -56,7 +61,7 @@ pub(super) fn extract_cold(raw: &[u8]) -> Option<(Vec<u8>, Path)> {
         || packet.payload_type != PT_GRP_DATA
         || packet.path.hops() > 2
         || raw.len() > RAW
-        || payload.len() != 147
+        || payload.len() != 3 + (usize::from(size) + 3).next_multiple_of(16)
         || payload[0] != Sha256::digest(CHANNEL)[0]
     {
         return None;
@@ -67,10 +72,14 @@ pub(super) fn extract_cold(raw: &[u8]) -> Option<(Vec<u8>, Path)> {
     for block in clear.chunks_exact_mut(16) {
         cipher.decrypt_block(block.into());
     }
-    if clear[..2] != ENVELOPE.to_le_bytes() || clear[2] != 141 {
+    let end = 3 + usize::from(size);
+    if clear[..2] != ENVELOPE.to_le_bytes()
+        || clear[2] != size
+        || clear[end..].iter().any(|b| *b != 0)
+    {
         return None;
     }
-    Some((body(&clear[3..], 1)?.to_vec(), packet.path.reversed()))
+    Some((clear[3..end].to_vec(), packet.path.reversed()))
 }
 
 fn directed(raw: &[u8]) -> Option<Vec<u8>> {
