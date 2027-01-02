@@ -98,3 +98,42 @@ python3 tools/crosscheck/mixed.py
 ```
 
 Expected SHA-256 values are `41cbcdfb188d294d1febab7c82931210ea62f88f32ce33002278818293c62cc6` and `d375c65796fbfd28f9baa38fab788c1472d22c0903a586cc5c694eb84d9e28bf`.
+
+## What changes without assigned reader slots?
+
+The first trials gave each reader a separate turn. In [this comparison](tests/independent.csv) each still gets six opportunities, one every ten minutes. All begin at the same time. Within each interval the original 16 slots start between zero and 540 seconds, with a mean of 270 seconds. **FixedPhase** gives each reader an independent uniform delay in that same range and repeats it. **Redraw** uses exactly the same first delay and draws independently for later intervals. The shared ten-minute intervals are still a simplifying assumption. The same 16 readers participate throughout. Waves of new arrivals need a separate test.
+
+Keep both hidden authors, spread starts, retry times, supplied routes and reply budgets unchanged. Compare Single and Second replies, each with Oldest and FirstRead. For each loss and policy combination run 50 paired networks on seeds 1181000–1181049 and repeat on fresh seeds 1281000–1281049. All 600 overlapping coordinated runs reproduced their earlier results.
+
+### Fresh groups with Second and FirstRead
+
+Each row covers 100 submissions and 800 readers. Timely uses five, ten and thirty minutes respectively. Old counts readers with all 16 earlier reports. Both counts readers with both new reports. Worst is the mean number of earlier items held by the least complete reader per group. Wait is mean seconds to a first verified item, capped at one hour. Collisions are mean failed receptions recorded as collisions at the first repeater. Air sums seconds transmitting across all stations per group.
+
+| Loss | Reader timing | Timely | Old | Both | Worst | Wait | Collisions | Air |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | Original | 89 | 749 | 512 | 13.68 | 645 | 3.38 | 631 |
+| 0% | FixedPhase | 97 | 424 | 454 | 1.84 | 1,112 | 24.86 | 578 |
+| 0% | Redraw | 97 | 419 | 575 | 6.68 | 853 | 26.88 | 587 |
+| 10% | Original | 98 | 0 | 518 | 1.64 | 1,248 | 3.96 | 535 |
+| 10% | FixedPhase | 100 | 0 | 470 | 0.34 | 1,556 | 17.54 | 475 |
+| 10% | Redraw | 100 | 0 | 508 | 0.82 | 1,448 | 18.70 | 476 |
+| 20% | Original | 87 | 0 | 243 | 0.00 | 2,245 | 2.98 | 406 |
+| 20% | FixedPhase | 93 | 0 | 180 | 0.00 | 2,495 | 11.96 | 379 |
+| 20% | Redraw | 94 | 0 | 209 | 0.00 | 2,413 | 12.54 | 384 |
+
+The clean Redraw case missed the 99/100 sender target despite hitting 100/100 in the earlier batch. At 20% loss Redraw reached 94/100 in both batches. In the fresh comparison the difference from Original was +0.14 timely submissions per group with an approximate paired 95% interval of ±0.17. That interval includes zero. Earlier items visible at 20% fell from 942 to 686 of 12,800 possible reader/report pairs. No reader finished the earlier history in any fresh group with loss, across all tested orders and reply policies. No row in the table achieved both timely authors together with every reader seeing all old and new reports in even one group.
+
+Less airtime can coincide with less useful work. The independent timings increased collisions and left some readers far behind. The site withheld no replies under the configured caps in these fresh cases. This comparison does not select a timing policy or establish a reader threshold.
+
+### Reproduce the timing comparison
+
+From the workspace root with Rust 1.93.1, use a new output path.
+
+```sh
+out=$(mktemp -d)
+HANDOVER_RESULTS="$out/independent.csv" cargo test --release --locked -p meshkeep-handover --test frames independent_matrix -- --ignored
+cmp crates/meshkeep-handover/tests/independent.csv "$out/independent.csv"
+python3 tools/crosscheck/mixed.py
+```
+
+Expected SHA-256 is `d3c5f8835dc15972fa903f9eb0bcb41454a667d3e65dcdbe1e58057709296365`. The scorer verifies row order, overlapping cases and transmission budgets. It prints differences against Original with networks as the paired units.

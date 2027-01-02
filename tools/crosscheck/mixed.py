@@ -17,8 +17,13 @@ FIRST, FRESH = 881000, 981000
 def parse(name, expected):
     with (TESTS / name).open(encoding="utf8", newline="") as f:
         for row, key in zip(csv.DictReader(f), expected, strict=True):
-            if name in {"orders.csv", "first-read.csv"}:
-                seed, loss, policy, order = key
+            if any(v is None or (v == "" and k not in {"a_ms", "b_ms"})
+                   for k, v in row.items()):
+                raise ValueError(row)
+            if name in {"orders.csv", "first-read.csv", "independent.csv"}:
+                seed, loss, policy, order, *timing = key
+                if timing and row.pop("timing") != timing[0]:
+                    raise ValueError(key)
                 if row.pop("order") != order:
                     raise ValueError(key)
                 load, spread = "Both", "true"
@@ -30,12 +35,14 @@ def parse(name, expected):
                 raise ValueError((key, row))
             values = {k: int(v or 0) for k, v in row.items()
                       if k not in {"spread", "load", "policy", "timing"}}
-            if "site_tx" in values:
-                v = values
+            v = values
+            if "reader_tx" in values:
                 if not (0 <= v["reader_replies"] <= v["reader_tx"] <= 96
                         and 0 <= v["author_tx"] <= 14
-                        and 0 <= v["author_replies"] <= min(24, 2 * v["author_tx"])
-                        and v["site_tx"] == v["reader_replies"] + v["author_replies"]):
+                        and 0 <= v["author_replies"] <= min(24, 2 * v["author_tx"])):
+                    raise ValueError(row)
+            if "site_tx" in values:
+                if v["site_tx"] != v["reader_replies"] + v["author_replies"]:
                     raise ValueError(row)
                 values["air_ms"] = sum(v[r + "_ms"] for r in ("site", "relay", "author", "reader"))
             a, b = values["a_ms"], values["b_ms"]
@@ -127,6 +134,46 @@ def reader_order(controls):
               f'{mean(r["first_wait_ms"] for r in runs)/16000:.1f}',
               f'{mean(r["air_ms"] for r in runs)/1000:.1f}',
               f'{mean(diff):+.2f} +/- {2.010*stdev(diff)/len(diff)**.5:.2f}')
+
+    independent(groups, fresh)
+
+
+def independent(prior, overlap):
+    fresh = 1281000
+    seeds = [*range(overlap, overlap + 50), *range(fresh, fresh + 50)]
+    timings = ["Original", "FixedPhase", "Redraw"]
+    cases = itertools.product(seeds, MINUTES, MODES[:2], ["Oldest", "FirstRead"], timings)
+    groups = defaultdict(list)
+    compared = 0
+    for (seed, loss, policy, order, timing), v in parse("independent.csv", cases):
+        base = overlap if seed < fresh else fresh
+        if timing == "Original" and base == overlap:
+            prev = prior[base, loss, policy, order][seed - base]
+            if any(v[k] != n for k, n in prev.items()):
+                raise ValueError((seed, loss, policy, order))
+            compared += 1
+        if (min(v.values()) < 0 or v["first_wait_ms"] > 16 * 3600000
+                or v["worst"] > 16 or v["air_ms"] == 0 or v["author_tx"] < 2
+                or v["author_replies"] > v["author_tx"] * (1 if policy == "Single" else 2)):
+            raise ValueError(v)
+        groups[base, loss, policy, order, timing].append(v)
+    if compared != 600:
+        raise ValueError(compared)
+
+    def paired(runs, controls, key):
+        delta = [a[key] - b[key] for a, b in zip(runs, controls, strict=True)]
+        return f"{mean(delta):+.2f}±{2.010 * stdev(delta) / len(delta)**.5:.2f}"
+
+    columns = "admitted timely pair old both joint visible new withheld".split()
+    print("base loss reply order timing", *columns, "worst wait_s air_s collisions delta_timely delta_both")
+    for key, runs in groups.items():
+        ref = groups[(*key[:-1], "Original")]
+        print(*key, *(sum(r[k] for r in runs) for k in columns),
+              f'{mean(r["worst"] for r in runs):.2f}',
+              f'{mean(r["first_wait_ms"] for r in runs)/16000:.1f}',
+              f'{mean(r["air_ms"] for r in runs)/1000:.1f}',
+              f'{mean(r["collided"] for r in runs):.2f}',
+              paired(runs, ref, "timely"), paired(runs, ref, "both"))
 
 
 if __name__ == "__main__":
