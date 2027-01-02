@@ -171,3 +171,39 @@ python3 tools/crosscheck/waves.py
 ```
 
 Expected SHA-256 is `33eb6adfafaa33856a75465529c2bd3376b9b0a3d566b235398f19d7d15f30bb`. Each report has a stored flag, elapsed confirmation time in milliseconds (empty if unconfirmed) and reader count. All three are empty for idle stations. The scorer also prints the totals by pair in arrival order, collisions, airtime, capped wait and worst reader.
+
+## Can the site protect later answers?
+
+[Repeat the six-pair comparison](tests/allowance.csv) with the same 24 author answers in one hour. **Listen** skips the second encoding if the site hears the first answer forwarded with the expected path change. This observation says nothing about further hops or acceptance by the sender. **Limited** allows six second encodings over the hour, leaving at least 18 slots for ordinary answers to initial submissions or retries. The first six repeats can all go to early arrivals. Both policies still enforce the shared path and site limits. Neither needs the experiment's list of future arrivals.
+
+All 300 overlapping Single and Second controls on seeds 1381000–1381049 matched the earlier observations. Here are the fresh seeds 1481000–1481049. Each row covers 50 whole networks. Last is included in Later. Sent splits ordinary and repeat transmissions, Denied splits the corresponding refusals at the existing limits. Skip counts repeats suppressed by the new policy before asking for a slot. Air is mean total transmit seconds per network including relays.
+
+| Loss | Policy | Timely /600 | First /100 | Later /500 | Last /100 | Sent | Denied | Skip | Air |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | Single | 571 | 92 | 479 | 96 | 722 + 0 | 0 + 0 | 0 | 679.5 |
+| 0% | Second | 571 | 99 | 472 | 81 | 604 + 594 | 96 + 10 | 0 | 702.9 |
+| 0% | Listen | 583 | 97 | 486 | 96 | 666 + 55 | 0 + 0 | 611 | 669.3 |
+| 0% | Limited | 580 | 99 | 481 | 96 | 671 + 300 | 0 + 0 | 371 | 689.1 |
+| 10% | Single | 549 | 87 | 462 | 89 | 905 + 0 | 0 + 0 | 0 | 606.6 |
+| 10% | Second | 521 | 98 | 423 | 46 | 607 + 593 | 178 + 14 | 0 | 606.1 |
+| 10% | Listen | 569 | 95 | 474 | 92 | 778 + 199 | 24 + 0 | 579 | 595.2 |
+| 10% | Limited | 550 | 98 | 452 | 89 | 795 + 300 | 20 + 0 | 495 | 602.8 |
+| 20% | Single | 418 | 75 | 343 | 68 | 967 + 0 | 4 + 0 | 0 | 543.0 |
+| 20% | Second | 393 | 87 | 306 | 19 | 604 + 592 | 297 + 12 | 0 | 554.9 |
+| 20% | Listen | 436 | 82 | 354 | 56 | 795 + 325 | 90 + 15 | 455 | 543.4 |
+| 20% | Limited | 451 | 86 | 365 | 55 | 821 + 300 | 54 + 0 | 521 | 551.8 |
+
+Both changes reduced ordinary denials compared with Second. At 20% loss, Single still gave the final pair the most timely confirmations in both batches. Against Single, Limited gained 33 timely confirmations overall in the fresh batch but lost 11 in the first. The fresh mean gains per network were +0.66 ± 0.67 with Limited and +0.36 ± 0.57 with Listen (approximate paired 95% intervals). Both intervals include zero.
+
+**Keep the gate open.** The required counts are 594, 570 and 540 respectively. Listen reached 574 at 10% in the first batch and missed by one in the fresh batch. No policy reached any of the three targets in the fresh batch. No reader in either batch finished all twelve reports. In the fresh 20% runs readers saw only 69, 77, 62 and 81 of 8,000 possible later items in table order. Changing the return traffic alone has left a large gap in catch-up.
+
+### Reproduce the reply limits comparison
+
+```sh
+out=$(mktemp -d)
+HANDOVER_RESULTS="$out/allowance.csv" cargo test --release --locked -p meshkeep-handover --test frames allowance_matrix -- --ignored
+cmp crates/meshkeep-handover/tests/allowance.csv "$out/allowance.csv"
+python3 tools/crosscheck/allowance.py
+```
+
+Expected SHA-256 is `932288757b04b49ba642e7eec192966a3c4cba3a530805c515faa7226d45758b`. For every policy that schedules repeats, each ordinary reply sent gives exactly one repeat sent, skipped or denied. The scorer checks this per network and reports paired differences against Single.
