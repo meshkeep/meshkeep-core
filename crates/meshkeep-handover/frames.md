@@ -130,8 +130,23 @@ Run `cargo test --locked -p meshkeep-handover --test frames journey::reconnect::
 | Author disconnected with the reply log unread | Yes | No | 2 |
 | Author radio off when reply arrived | Yes | No | 2 |
 
-The seven interrupted exchanges left byte-identical sender journals after the first attempt. A local cable error is a useful diagnostic. It does not supply a receipt. Reconnecting and synchronising recovered no raw log, sent no frame and refunded no reservation. Only the scheduled retry spent again. On the clean model path that retry obtained proof in all seven cases. Where East already had a copy, the retry did not extend the storage term. All cases finished with one copy and the original.
+The seven interrupted exchanges left byte-identical sender journals after the first attempt. A local cable error is a useful diagnostic. It does not supply a receipt. Reconnecting recovered no raw log, sent no frame and refunded no reservation. Only the scheduled retry spent again. On the clean model path that retry obtained proof in all seven cases. Where East already had a copy, the retry did not extend the storage term. All cases finished with one copy and the original.
 
 A separate control disconnected the cable **after** each reservation but before raw submission. Seven such failures exhausted the allowance without sending a single packet. The host first issues a local device time query and discards the returned value. This checks the command path only. In the contrasting control, seven failed queries during a known outage spent zero attempts. Reconnecting at ten minutes allowed one successful attempt with the original deadline. Reconnecting at the search cutoff left the task held with zero attempts spent. A cable can still fail between a successful query and submission.
 
 No channel slot was configured. The simulator drops unread raw logs on disconnect. The separate configured-slot tests above exercise queued messages. This experiment does not establish how a physical companion handles the new application type, other slot users, a full queue or a partial serial write. The 30-second simulation steps only flush events.
+
+### Does the host need to read anyone else's messages?
+
+In the [queue ownership control](tests/frames/journey/reconnect/queue.rs) the previous client leaves a full queue of 16 chat messages at each endpoint. Compare an unrelated channel key with reusing the same key for chat and offers. At each setting try the connected path, East away, East disconnecting with an unread log, and the author away during the reply. Include a duplicate chat log ahead of the exchange.
+
+The host uses the raw logs and skips waiting notifications. It makes zero channel changes and zero queue reads, including on reconnect. The original client then checks the slot and drains its own queue. All eight runs ended with one site reservation and a signed confirmation. Six needed a scheduled directed retry over a supplied route.
+
+| Existing chat slot | Chats left at author | Chats left at East | Additional entry at East |
+| --- | ---: | ---: | --- |
+| Different key | 16 | 16 | None |
+| Same key | 16 | 15 | The cold offer |
+
+Even with the host absent, the radio can independently queue a matching offer and evict chat. A dedicated handover key absent from the chat slots avoided that loss in this model. Draining a stranger's queue on reconnect would consume the next entry before learning its type. Do not use queue polling as a connection check.
+
+Run `cargo test --locked -p meshkeep-handover --test frames reconnect::`. This control uses one client at a time and does not model concurrent ownership, radio contention with chat or shared private messages.

@@ -158,14 +158,18 @@ fn group(body: &[u8]) -> Vec<u8> {
     group_envelope(data)
 }
 
-fn group_envelope(mut data: Vec<u8>) -> Vec<u8> {
+fn group_envelope(data: Vec<u8>) -> Vec<u8> {
+    group_envelope_with(&CHANNEL, data)
+}
+
+fn group_envelope_with(key: &[u8; 16], mut data: Vec<u8>) -> Vec<u8> {
     data.resize(data.len().next_multiple_of(16), 0);
-    let cipher = Aes128::new((&CHANNEL).into());
+    let cipher = Aes128::new(key.into());
     for block in data.chunks_exact_mut(16) {
         cipher.encrypt_block(block.into());
     }
-    let tag = mac(&CHANNEL, &data);
-    let mut payload = vec![Sha256::digest(CHANNEL)[0], tag[0], tag[1]];
+    let tag = mac(key, &data);
+    let mut payload = vec![Sha256::digest(key)[0], tag[0], tag[1]];
     payload.extend(data);
     payload
 }
