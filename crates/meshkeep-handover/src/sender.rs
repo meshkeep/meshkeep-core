@@ -53,6 +53,8 @@ struct Evidence {
 
 #[derive(Serialize, Deserialize)]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_sequence: Option<u64>,
     original: String,
     sealed: Vec<u8>,
     report: String,
@@ -106,20 +108,38 @@ impl Sender {
                 Err(Refusal::Conflict)
             };
         }
+        if sealed.is_empty() {
+            return Err(Refusal::Invalid);
+        }
+        self.insert(key, original, sealed, site, now)
+    }
+
+    // Only the witnessed outbox may create a draft without sealed bytes.
+    fn insert(
+        &mut self,
+        key: &str,
+        original: &str,
+        sealed: &[u8],
+        site: Site,
+        now: u64,
+    ) -> Result<String, Refusal> {
         let period = self.membership.version();
         if original.is_empty()
             || original.len() > MAX_TEXT
-            || sealed.is_empty()
             || !self.membership.allows(&self.author, period)
         {
             return Err(Refusal::Invalid);
         }
         let deadline = now.checked_add(WINDOW).ok_or(Refusal::Invalid)?;
         // Single author stream. Never recycle entries, including settled ones.
-        let report = format!("{}-{}", self.stream, self.tasks.len() + 1);
+        let sequence = (self.tasks.len() as u64)
+            .checked_add(1)
+            .ok_or(Refusal::Full)?;
+        let report = format!("{}-{sequence}", self.stream);
         self.tasks.insert(
             key.to_owned(),
             Task {
+                pending_sequence: sealed.is_empty().then_some(sequence),
                 original: original.to_owned(),
                 sealed: sealed.to_vec(),
                 report: report.clone(),
@@ -207,13 +227,29 @@ impl Sender {
         via: Via,
         wait: u64,
     ) -> Option<Offer> {
+        self.reserve_using(key, site, now, via, wait, |task| {
+            format!("{}-{}", task.report, task.attempts.len() + 1)
+        })
+    }
+
+    fn reserve_using(
+        &mut self,
+        key: &str,
+        site: &Site,
+        now: Option<u64>,
+        via: Via,
+        wait: u64,
+        request: impl FnOnce(&Task) -> String,
+    ) -> Option<Offer> {
         self.tick(key, now);
         if !matches!(self.view(key, site, now)?, View::Saved | View::Unconfirmed) {
             return None;
         }
         let started = now?;
         let task = self.tasks.get_mut(key)?;
-        if (via == Via::ScopedFlood && !task.attempts.is_empty())
+        if task.sealed.is_empty()
+            || task.pending_sequence.is_some()
+            || (via == Via::ScopedFlood && !task.attempts.is_empty())
             || task.retry_at().is_some_and(|next| started < next)
         {
             return None;
@@ -227,7 +263,7 @@ impl Sender {
             policy: task.policy,
             report: task.report.clone(),
             object: reference(&task.sealed),
-            request: format!("{}-{}", task.report, task.attempts.len() + 1),
+            request: request(task),
         };
         task.attempts.push(Attempt {
             via,
@@ -364,3 +400,5 @@ impl Task {
 }
 
 mod display;
+
+pub mod outbox;

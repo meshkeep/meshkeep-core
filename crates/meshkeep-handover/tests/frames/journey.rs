@@ -438,8 +438,12 @@ struct Stations(PathBuf);
 
 impl Stations {
     fn new(label: &str, slots: usize) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static INSTANCE: AtomicU64 = AtomicU64::new(0);
+        // Concurrent tests can describe the same scenario.
+        let n = INSTANCE.fetch_add(1, Ordering::Relaxed);
         let parent =
-            std::env::temp_dir().join(format!("handover-visit-{}-{label}", std::process::id()));
+            std::env::temp_dir().join(format!("handover-visit-{}-{n}-{label}", std::process::id()));
         fs::create_dir(&parent).unwrap();
         for name in ["sender", "east", "reader"] {
             fs::create_dir(parent.join(name)).unwrap();
