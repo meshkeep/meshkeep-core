@@ -137,3 +137,37 @@ python3 tools/crosscheck/mixed.py
 ```
 
 Expected SHA-256 is `d3c5f8835dc15972fa903f9eb0bcb41454a667d3e65dcdbe1e58057709296365`. The scorer verifies row order, overlapping cases and transmission budgets. It prints differences against Original with networks as the paired units.
+
+## Six pairs over half an hour
+
+Does the improvement for two authors last when more arrive? Keep FirstRead, Redraw, the same 16 earlier reports and 16 readers for one hour. Use spread starts, supplied routes through two repeaters and the same limits on attempts and site replies. Each new author uses a distinct stream under the same test permission. All originals stay with their authors. A signed answer stops that author. No one leaves radio range. The site has space for every submission.
+
+The [raw observations](tests/waves.csv) cover two batches of 50 networks per condition, seeds 1281000–1281049 and 1381000–1381049. Both repeats the previous two-author topology and reproduces all 300 overlapping controls. Solo, Pair and SixPairs have twelve potential author radios, including silent stations. Changing topology can change the simulated losses for a given seed. Compare these three loads to one another. The first submission or pair starts at minute two. In SixPairs, five more pairs start at minutes 7, 12, 17, 22 and 27. Each deadline runs from that author's submission, including the initial delay.
+
+### Fresh groups
+
+Timely counts signed confirmations by five, ten or thirty minutes at 0%, 10% or 20% loss respectively. Solo and Pair show timely submissions under those lighter loads. The remaining columns describe SixPairs. Stored counts distinct reports admitted at the site. Last is a subset of Later. Replies counts author answers sent by sites out of 1,200 available. Held counts author answers denied by the limits.
+
+| Loss | Policy | Solo /50 | Pair /100 | Stored /600 | Timely /600 | First /100 | Later /500 | Last /100 | Replies | Held |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | Single | 49 | 96 | 599 | 558 | 96 | 462 | 93 | 719 | 0 |
+| 0% | Second | 50 | 100 | 600 | 570 | 100 | 470 | 78 | 1,200 | 98 |
+| 10% | Single | 50 | 96 | 597 | 552 | 92 | 460 | 90 | 892 | 3 |
+| 10% | Second | 50 | 98 | 596 | 504 | 98 | 406 | 33 | 1,198 | 253 |
+| 20% | Single | 47 | 72 | 577 | 433 | 72 | 361 | 65 | 960 | 1 |
+| 20% | Second | 49 | 88 | 572 | 384 | 82 | 302 | 14 | 1,198 | 310 |
+
+A second encoding after 30 seconds helped the first pair in these samples. Under loss, later pairs paid for it. For the ten later submissions per network the mean change with Second was −1.08 ± 0.50 at 10% loss and −1.18 ± 0.68 at 20% loss (approximate paired 95% intervals). In the earlier batch the last pair fell from 94 to 29 at 10% and from 68 to 12 at 20%. The additional traffic can change contention as well as exhaust the allowance. The counts alone cannot separate these effects.
+
+Neither policy met the full sender target for SixPairs in the fresh batch in any condition. No reader recovered all twelve reports in either batch. At 20% loss only 91 of the 8,000 possible later report and reader combinations were visible with each policy in the fresh batch. Even on clean links just 32 of 800 readers finished the earlier history with Single and nine with Second. No network achieved timely answers for everyone and complete history at every reader. These runs use a host model with known routes, independent link losses and successful writes.
+
+### Reproduce the submission comparison
+
+```sh
+out=$(mktemp -d)
+HANDOVER_RESULTS="$out/waves.csv" cargo test --release --locked -p meshkeep-handover --test frames waves_matrix -- --ignored
+cmp crates/meshkeep-handover/tests/waves.csv "$out/waves.csv"
+python3 tools/crosscheck/waves.py
+```
+
+Expected SHA-256 is `33eb6adfafaa33856a75465529c2bd3376b9b0a3d566b235398f19d7d15f30bb`. Each report has a stored flag, elapsed confirmation time in milliseconds (empty if unconfirmed) and reader count. All three are empty for idle stations. The scorer also prints the totals by pair in arrival order, collisions, airtime, capped wait and worst reader.

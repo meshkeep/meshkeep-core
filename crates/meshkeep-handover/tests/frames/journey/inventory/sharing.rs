@@ -6,6 +6,7 @@ use meshkeep_sim::{Rx, SimNode, SimRng, Tx};
 use std::{collections::BTreeMap, io::Write};
 
 const N: usize = 16;
+const MAX_WRITERS: usize = 12;
 const SLOT: u64 = 30_000;
 
 struct SiteRadio {
@@ -38,7 +39,11 @@ fn message(index: usize) -> String {
 }
 
 fn populated() -> Depot {
-    let mut site = Depot::new(east(), access(), N + 2);
+    populated_with_room(2)
+}
+
+fn populated_with_room(additional: usize) -> Depot {
+    let mut site = Depot::new(east(), access(), N + additional);
     for i in 0..N {
         let stream = 100 + i as u32;
         let mut sender = author(stream.into());
@@ -135,7 +140,7 @@ impl Visitor {
                 };
                 // This experiment has one static inventory. A change in
                 // expiry or generation would require a new observation.
-                if w.expired != 0 || w.through > (N + 2) as u32 {
+                if w.expired != 0 || w.through > (N + MAX_WRITERS) as u32 {
                     return;
                 }
                 self.boundary = Some(w.through);
