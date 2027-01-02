@@ -434,3 +434,6 @@ fn expiry_must_fit_before_the_original_is_accepted() {
         .unwrap();
     assert_eq!(result.binding.request, "ffffffff0000000700000001");
 }
+
+#[path = "outbox/exchange.rs"]
+mod exchange;

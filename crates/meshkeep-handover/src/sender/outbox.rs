@@ -247,6 +247,32 @@ impl Outbox {
         self.0.update(cuts, |s| s.sender.tick(key, now))
     }
 
+    /// Correlate a delayed packet after reopening. Returning just the
+    /// binding avoids reissuing a send. No receipt is accepted here.
+    pub fn lookup(&self, request: &str) -> io::Result<Option<(String, Binding)>> {
+        let state = self.0.read()?;
+        let mut matches = state
+            .sender
+            .tasks
+            .iter()
+            .flat_map(|(key, task)| {
+                task.attempts
+                    .iter()
+                    .map(move |attempt| (key, &attempt.request.binding))
+            })
+            .filter(|(_, binding)| binding.request == request);
+        let Some((key, binding)) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some()
+            || !state.policy().allows(&state.sender.author, binding.period)
+            || binding.policy != state.policy().policy_digest()
+        {
+            return Ok(None);
+        }
+        Ok(Some((key.clone(), binding.clone())))
+    }
+
     pub fn observe(
         &mut self,
         key: &str,
