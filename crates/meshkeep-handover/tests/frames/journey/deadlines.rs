@@ -342,3 +342,6 @@ fn matrix(bases: &[u64], variants: &[(RouteSource, Replies)], replies: bool) -> 
     }
     output.flush()
 }
+
+#[path = "deadlines/discovery.rs"]
+mod discovery;
