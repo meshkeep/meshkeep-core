@@ -1,6 +1,6 @@
 //! Hidden authors join a group of readers. Only the depot sees
 //! its write log and only the recipient can stop its own sender task.
-use super::super::super::deadlines::{Pending, Replies};
+use super::super::super::deadlines::Pending;
 use super::*;
 use meshkeep_handover::ATTEMPTS;
 
@@ -25,7 +25,23 @@ fn submitted(index: usize) -> u64 {
     SUBMIT + (index / 2) as u64 * 300_000
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Replies {
+    Single,
+    Second,
+    Listen,
+    Limited,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Repeats {
+    sent: u64,
+    skipped: u64,
+    denied: u64,
+}
+
 struct MixedSite {
+    counts: Repeats,
     store: Depot,
     limits: ReplyLimits,
     policy: Replies,
@@ -58,7 +74,9 @@ impl MixedSite {
 impl SimNode for MixedSite {
     fn on_receive(&mut self, now: u64, rx: &Rx<'_>, _: &mut SimRng) -> Vec<Tx> {
         if self.policy == Replies::Listen {
+            let before = self.repeats.len();
             self.repeats.retain(|p| !p.forwarded(rx.raw));
+            self.counts.skipped += (before - self.repeats.len()) as u64;
         }
         // Run limits on the monotonic reception clock. Both paths charge
         // the same processing delay before handing bytes to the radio.
@@ -95,8 +113,14 @@ impl SimNode for MixedSite {
         let mut out = vec![];
         while self.repeats.first().is_some_and(|p| p.at <= now) {
             let next = self.repeats.remove(0);
-            if self.grant(now, &next.route, true) {
+            // Count actual transmissions. A denied repeat spends no slot.
+            if self.policy == Replies::Limited && self.counts.sent >= 6 {
+                self.counts.skipped += 1;
+            } else if self.grant(now, &next.route, true) {
+                self.counts.sent += 1;
                 out.push(Tx::new(next.repeat, 0));
+            } else {
+                self.counts.denied += 1;
             }
         }
         out
@@ -260,6 +284,7 @@ fn schedule(seed: u64, load: Load, spread: bool, timing: Timing) -> Vec<(u64, Ev
 
 #[derive(Debug, Default)]
 struct ResultRow {
+    repeats: Repeats,
     collided: u64,
     admitted: usize,
     confirmed: [Option<u64>; MAX_WRITERS],
@@ -356,6 +381,7 @@ fn run_order(
     let route = path(3, 2);
     let link = LinkCfg::lossy(f64::from(loss) / 100.);
     let radio = MixedSite {
+        counts: Repeats::default(),
         store: populated_with_room(load.stations()),
         limits: ReplyLimits::new(),
         policy,
@@ -438,7 +464,18 @@ fn run_order(
     }
     assert!(sim.idle());
     let site = sim.node::<MixedSite>(right);
+    assert!(site.repeats.is_empty());
+    let counts = site.counts;
+    let ordinary = site.author_replies - counts.sent;
+    let scheduled = if policy == Replies::Single {
+        0
+    } else {
+        ordinary
+    };
+    assert_eq!(scheduled, counts.sent + counts.skipped + counts.denied);
+    assert!(counts.denied <= site.author_withheld);
     let mut row = ResultRow {
+        repeats: counts,
         collided: sim.stats(first).rx_collisions,
         admitted: site.store.count() - N,
         author_withheld: site.author_withheld,
@@ -793,6 +830,54 @@ fn subsequent_pairs_have_their_own_start_and_seven_opportunities() {
 #[test]
 #[ignore = "repeated submissions; set HANDOVER_RESULTS to a new file"]
 fn waves_matrix() -> io::Result<()> {
+    write_waves(
+        [1281000, 1381000],
+        &[Replies::Single, Replies::Second],
+        &[Load::Both, Load::Solo, Load::Pair, Load::SixPairs],
+        false,
+    )
+}
+
+#[test]
+fn limited_repeats_leave_room_for_ordinary_answers() {
+    let g = run_order(
+        1381000,
+        0,
+        Load::SixPairs,
+        true,
+        Replies::Limited,
+        Timing::Redraw,
+        Order::FirstRead,
+    );
+    assert_eq!(g.repeats.sent, 6);
+    assert!(g.repeats.skipped > 0);
+    assert_eq!(g.repeats.denied, 0);
+    assert_eq!(g.replies[1], 2 * g.repeats.sent + g.repeats.skipped);
+    assert!(g.replies[1] <= 24 && g.replies[0] <= 96);
+}
+
+#[test]
+#[ignore = "repeat budgets; set HANDOVER_RESULTS to a new file"]
+fn allowance_matrix() -> io::Result<()> {
+    write_waves(
+        [1381000, 1481000],
+        &[
+            Replies::Single,
+            Replies::Second,
+            Replies::Listen,
+            Replies::Limited,
+        ],
+        &[Load::SixPairs],
+        true,
+    )
+}
+
+fn write_waves(
+    bases: [u64; 2],
+    policies: &[Replies],
+    loads: &[Load],
+    detail: bool,
+) -> io::Result<()> {
     let mut out = fs::File::create_new(std::env::var_os("HANDOVER_RESULTS").unwrap())?;
     write!(
         out,
@@ -801,11 +886,17 @@ fn waves_matrix() -> io::Result<()> {
     for i in 1..=MAX_WRITERS {
         write!(out, ",stored_{i},confirmed_{i}_ms,seen_{i}")?;
     }
+    if detail {
+        write!(
+            out,
+            ",repeat_sent,repeat_skipped,repeat_denied,ordinary_denied"
+        )?;
+    }
     writeln!(out)?;
-    for seed in (1281000..1281050).chain(1381000..1381050) {
+    for seed in bases.into_iter().flat_map(|base| base..base + 50) {
         for loss in [0, 10, 20] {
-            for policy in [Replies::Single, Replies::Second] {
-                for load in [Load::Both, Load::Solo, Load::Pair, Load::SixPairs] {
+            for &policy in policies {
+                for &load in loads {
                     let g = run_order(
                         seed,
                         loss,
@@ -846,6 +937,16 @@ fn waves_matrix() -> io::Result<()> {
                         } else {
                             write!(out, ",,,")?;
                         }
+                    }
+                    if detail {
+                        write!(
+                            out,
+                            ",{},{},{},{}",
+                            g.repeats.sent,
+                            g.repeats.skipped,
+                            g.repeats.denied,
+                            g.author_withheld - g.repeats.denied
+                        )?;
                     }
                     writeln!(out)?;
                 }
