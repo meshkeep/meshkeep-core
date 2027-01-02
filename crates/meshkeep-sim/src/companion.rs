@@ -6,15 +6,11 @@
 //! the spec's `docs/firmware-facts.md`), keeps channel slots, and pushes each
 //! packet its radio decodes as `PUSH_CODE_LOG_RX_DATA`.
 //!
-//! Like the firmware it decodes `GRP_DATA` packets on a channel slot it holds
-//! (hash, MAC, then the plain data type and length; `onChannelDataRecv`,
-//! MyMesh.cpp L588-623), whether or not a host is connected. A packet is
-//! decoded once however many copies it hears (the mesh's seen table). It goes
-//! into the 16-entry offline queue as `RESP_CODE_CHANNEL_DATA_RECV` (the
-//! oldest is dropped when full, L225-246) and, with a host connected, a
-//! `PUSH_CODE_MSG_WAITING` is pushed. The host drains the queue with
-//! `CMD_SYNC_NEXT_MESSAGE`. Every packet heard is also pushed as a log record
-//! while a host is connected, so a connected host sees each record twice.
+//! Group text and data share a 16-entry queue. The simulator models
+//! channel messages only, so a full queue loses its oldest entry. A connected
+//! client also receives a waiting notification and a separate raw log.
+//! The seen table suppresses repeated channel delivery, including packets
+//! heard before a matching slot was configured. See `companion/group.rs` for dispatch.
 //!
 //! Three states: connected (cable in), unplugged (cable out, radio on, queue
 //! filling) and powered off (radio off, nothing heard, queue lost; channel
@@ -38,9 +34,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 
 use meshkeep_companion::{MAX_FRAME_SIZE, Transport, codes};
-use meshkeep_core::{
-    ChannelSecret, MemberKeys, PT_GRP_DATA, RawPacket, channel, channel_hash, packet_hash,
-};
+use meshkeep_core::{PT_GRP_DATA, RawPacket, packet_hash};
+
+mod group;
 
 /// Entries in the offline message queue (`OFFLINE_QUEUE_SIZE`).
 pub const OFFLINE_QUEUE: usize = 16;
@@ -70,6 +66,7 @@ struct State {
     name: String,
     connected: bool,
     powered: bool,
+    app_version: u8,
     incoming: Vec<Vec<u8>>,
     /// The offline queue: frames for `CMD_SYNC_NEXT_MESSAGE`, oldest first.
     queue: VecDeque<Vec<u8>>,
@@ -97,6 +94,7 @@ impl SimCompanion {
             name: name.to_string(),
             connected: true,
             powered: true,
+            app_version: 0,
             incoming: Vec::new(),
             queue: VecDeque::new(),
             seen: VecDeque::new(),
@@ -137,6 +135,8 @@ impl SimCompanion {
         if !on {
             s.connected = false;
             s.queue.clear();
+            s.seen.clear();
+            s.app_version = 0;
         }
     }
 
@@ -168,7 +168,7 @@ impl SimCompanion {
 
     /// The radio decoded a packet. With a host connected it is pushed as a log
     /// record (the firmware pushes only packets up to 173 bytes,
-    /// `len + 3 <= MAX_FRAME_SIZE`). A Meshkeep record on a held channel slot
+    /// `len + 3 <= MAX_FRAME_SIZE`). Group text or data on a held channel slot
     /// also goes to the offline queue, with a `MSG_WAITING` push if a host is
     /// connected. Returns whether a log record was pushed.
     pub fn push_rx(&self, snr_x4: i8, rssi: i8, raw: &[u8]) -> bool {
@@ -177,7 +177,7 @@ impl SimCompanion {
             s.rx_dropped += 1;
             return false;
         }
-        s.channel_data(snr_x4, raw);
+        s.channel_message(snr_x4, raw);
         if !s.connected || raw.len() + 3 > MAX_FRAME_SIZE {
             s.rx_dropped += 1;
             return false;
@@ -221,37 +221,14 @@ fn padded<const N: usize>(text: &str) -> [u8; N] {
 }
 
 impl State {
-    /// `onChannelDataRecv`: a group data packet on a held slot, once per packet.
-    fn channel_data(&mut self, snr_x4: i8, raw: &[u8]) {
+    fn channel_message(&mut self, snr_x4: i8, raw: &[u8]) {
         let Ok(pkt) = RawPacket::decode(raw) else {
             return;
         };
-        if pkt.payload_type != PT_GRP_DATA {
+        if !matches!(pkt.payload_type, PT_GRP_DATA | group::TEXT) || pkt.payload.len() <= 3 {
             return;
         }
-        let Some(&hash) = pkt.payload.first() else {
-            return;
-        };
-        let found = self.slots.iter().enumerate().find_map(|(i, (_, secret))| {
-            let k = ChannelSecret(*secret);
-            (*secret != [0; 16] && channel_hash(&k) == hash).then(|| (i, MemberKeys::derive(&k)))
-        });
-        let Some((idx, keys)) = found else {
-            return;
-        };
-        // The MAC the firmware checks is over the ciphertext and trailer.
-        let Ok(good) = channel::restore_mac(&keys, &pkt.payload) else {
-            return;
-        };
-        if good[1..3] != pkt.payload[1..3] {
-            return;
-        }
-        let Ok(data) = channel::open(&keys, &pkt.payload) else {
-            return;
-        };
-        if data.len() > MAX_FRAME_SIZE - 9 {
-            return;
-        }
+        // Mesh.cpp marks a complete group packet seen before slot lookup.
         let id = packet_hash(pkt.payload_type, &pkt.payload).0;
         if self.seen.contains(&id) {
             return;
@@ -260,23 +237,9 @@ impl State {
             self.seen.pop_front();
         }
         self.seen.push_back(id);
-        // `isRouteFlood()`: plain and region-scoped floods both report their hops.
-        let hops = if !matches!(pkt.route, meshkeep_core::Route::Direct) {
-            pkt.path.hops() as u8
-        } else {
-            0xff
+        let Some(f) = group::frame(&pkt, &self.slots, self.app_version, snr_x4) else {
+            return;
         };
-        let mut f = vec![
-            codes::resp::CHANNEL_DATA_RECV,
-            snr_x4 as u8,
-            0,
-            0,
-            idx as u8,
-            hops,
-        ];
-        f.extend_from_slice(&channel::DATA_TYPE.to_le_bytes());
-        f.push(data.len() as u8);
-        f.extend_from_slice(&data);
         if self.queue.len() == OFFLINE_QUEUE {
             self.queue.pop_front();
             self.queue_dropped += 1;
@@ -293,6 +256,10 @@ impl State {
         *self.commands.entry(code).or_insert(0) += 1;
         match code {
             codes::cmd::DEVICE_QUERY => {
+                let Some(&version) = frame.get(1) else {
+                    return err(ERR_ILLEGAL_ARG);
+                };
+                self.app_version = version;
                 let mut f = vec![0u8; 82];
                 f[0] = codes::resp::DEVICE_INFO;
                 f[1] = 14;
@@ -422,7 +389,7 @@ impl Transport for SimCompanion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meshkeep_core::{Path, Route};
+    use meshkeep_core::{ChannelSecret, MemberKeys, Path, Route, channel};
 
     const SECRET: [u8; 16] = [7; 16];
 
@@ -447,13 +414,13 @@ mod tests {
     }
 
     #[test]
-    fn a_scoped_flood_reports_its_hops_like_a_plain_one() {
+    fn a_scoped_flood_reports_the_complete_path_descriptor_like_a_plain_one() {
         let c = companion();
         c.push_rx(0, 0, &grp(Route::Flood, 1));
         c.push_rx(0, 0, &grp(Route::ScopedFlood { codes: [5, 0] }, 2));
         c.push_rx(0, 0, &grp(Route::Direct, 3));
-        let hops: Vec<u8> = c.st().queue.iter().map(|f| f[5]).collect();
-        assert_eq!(hops, [2, 2, 0xff]);
+        let descriptors: Vec<u8> = c.st().queue.iter().map(|f| f[5]).collect();
+        assert_eq!(descriptors, [0x42, 0x42, 0xff]);
     }
 
     #[test]
