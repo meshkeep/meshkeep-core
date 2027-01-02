@@ -1,9 +1,11 @@
 """Rebuild the public, synthetic offline authority fixtures independently."""
 import hashlib
 import json
+import struct
 from pathlib import Path
 import sys
 
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 FIXTURE = Path(__file__).resolve().parents[2] / "crates/meshkeep-handover/tests/rotation.json"
@@ -38,13 +40,23 @@ def vectors():
     ten = issue("renewal", nine, 2, policy(10, 2, 3, [10, 11, 12]))
     issue("sibling", root, 1, policy(9, 1, 3, [10]))
     data["tip"] = ten.hex()
-    return json.dumps(data, indent=2) + "\n"
+    reports = []
+    text = "0123456789abcdef0123456789abcdé".encode()
+    for version, digest in enumerate((root, nine, ten), 8):
+        content = ChaCha20Poly1305(bytes([version + 40]) * 32)
+        nonce = bytes([version + 60]) * 12
+        aad = b"meshkeep/host/report/1\0" + digest
+        clear = b"stream000007" + struct.pack("<QQIB", version - 7, 28800, version, len(text)) + text
+        report = nonce + content.encrypt(nonce, clear, aad)
+        reports.append(report.hex())
+    return {FIXTURE: data, FIXTURE.with_name("periods.json"): reports}
 
 
 if __name__ == "__main__":
-    expected = vectors()
-    if sys.argv[1:] == ["--write"]:
-        FIXTURE.write_text(expected)
-    if FIXTURE.read_text() != expected:
-        raise SystemExit("Signed membership files differ from the Python fixture")
-    print("Checked offline handover, rejoin, conflict and chain digests")
+    for path, data in vectors().items():
+        expected = json.dumps(data, indent=2) + "\n"
+        if sys.argv[1:] == ["--write"]:
+            path.write_text(expected)
+        if path.read_text() != expected:
+            raise SystemExit(f"{path.name} differs from the Python fixture")
+    print("Checked offline succession, rejoin, conflict, chain digests and three sealed reports")

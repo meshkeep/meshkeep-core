@@ -31,3 +31,26 @@ This is a bounded file experiment. The packet experiments still use the original
 Use `Store::update_pinned` with an independently remembered minimum checkpoint for each signed station transition. It replays the signatures and compares the resulting decisions with the exact snapshot about to act. Plain `Store::open` and `update` remain available for inspection and the original harness. They provide no such protection. An interrupted change can leave the old or new decision on disk. Re-importing the same file is safe.
 
 Restoring a complete older backup **with its old checkpoint** passes the consistency checks. A newer independent checkpoint catches that rollback. A membership checkpoint cannot detect lost attempts, reservations or reports within the same period, or a lost freeze recorded only on the restored station. The tests supply the checkpoint separately. They provide no durable external witness, revocation service, conflict resolution procedure, or power-loss qualification. A station that cannot establish current authority must stay out of service pending review.
+
+## What can a rejoining reader actually open?
+
+The [period experiment](tests/frames/journey/periods.rs) uses the signed decisions above. The operator supplies a separate synthetic content key for each period. One author submits a 32-byte UTF-8 report in each. East admits all three as opaque objects and returns only the current inventory. To test access independently of that filter, each reader also gets the bytes of **every** object. Keep every key previously received.
+
+| Recipient | Period 8 | Period 9 | Period 10 |
+| --- | --- | --- | --- |
+| Removed at nine, rejoining at ten | Can still read | Cannot open | Can read |
+| Continuing author | Can read | Can read | Can read |
+| Joined at nine | Cannot open | Can read | Can read |
+
+Supplying a previous key with the correct public context still fails on a later object. A failed opening leaves the reader's cursor and history unchanged. Even with the same test secret, the other period-nine decision fails to open the report. A frozen authority withholds further grants. It cannot revoke previously distributed copies.
+
+Run the following commands from the workspace root.
+
+```sh
+python3 tools/crosscheck/rotation.py
+cargo test --locked -p meshkeep-handover --test frames journey::periods::
+```
+
+Python and Rust independently produce the same [three sealed objects](tests/periods.json). The test reuses the original report layout with the relevant period in its 32-bit field. ChaCha20-Poly1305 associated data consists of the ASCII domain `meshkeep/host/report/1`, a zero byte and the 32-byte decision digest. Each object still occupies 93 bytes. Both ends already have the digest. This says nothing about the cost of selecting or agreeing that context over a radio.
+
+This fixture assumes an honest operator with the latest decision, a fresh key and confidential delivery to a checked recipient. The keys and nonces in the files are public test constants. It does not distribute real credentials, ensure nonce uniqueness after a restore, authenticate one member to another or prevent copying by an authorised reader. No additional data goes into the original packet experiments.
