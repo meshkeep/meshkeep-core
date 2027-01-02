@@ -1,4 +1,4 @@
-//! Two hidden authors join the scheduled readers. Only the depot sees
+//! Hidden authors join a group of readers. Only the depot sees
 //! its write log and only the recipient can stop its own sender task.
 use super::super::super::deadlines::{Pending, Replies};
 use super::*;
@@ -6,7 +6,24 @@ use meshkeep_handover::ATTEMPTS;
 
 const SUBMIT: u64 = 120_000;
 const END: u64 = 3_600_000;
-const NEW: [&str; 2] = ["East gate open", "West gate open"];
+const NEW: [&str; MAX_WRITERS] = [
+    "East gate open",
+    "West gate open",
+    "North gate open",
+    "South gate open",
+    "Track clear",
+    "Path clear",
+    "Bridge checked",
+    "Gate checked",
+    "Entrance staffed",
+    "Exit staffed",
+    "East team home",
+    "West team home",
+];
+
+fn submitted(index: usize) -> u64 {
+    SUBMIT + (index / 2) as u64 * 300_000
+}
 
 struct MixedSite {
     store: Depot,
@@ -16,6 +33,7 @@ struct MixedSite {
     reader_replies: u64,
     author_replies: u64,
     withheld: u64,
+    author_withheld: u64,
 }
 
 impl MixedSite {
@@ -29,6 +47,7 @@ impl MixedSite {
         };
         if *used >= limit || !matches!(self.limits.grant(at, route, 1), Grant::Send(1)) {
             self.withheld += 1;
+            self.author_withheld += u64::from(author);
             return false;
         }
         *used += 1;
@@ -89,6 +108,7 @@ impl SimNode for MixedSite {
 }
 
 struct Writer {
+    at: u64,
     journal: Journal,
     confirmed: Option<u64>,
 }
@@ -99,9 +119,16 @@ impl Writer {
         let mut model = author(stream.into());
         let bytes = report(stream, 1, NEW[index]);
         model
-            .submit(PRESS, NEW[index], &bytes, east(), START + SUBMIT / 1000)
+            .submit(
+                PRESS,
+                NEW[index],
+                &bytes,
+                east(),
+                START + submitted(index) / 1000,
+            )
             .unwrap();
         Self {
+            at: submitted(index),
             journal: Journal {
                 model,
                 offers: vec![],
@@ -128,7 +155,7 @@ impl Writer {
         }
         if let Some(out) = self.journal.observe(raw, key, START + at / 1000) {
             assert_eq!(out.unwrap().0, Decision::Satisfied);
-            self.confirmed = Some(at - SUBMIT);
+            self.confirmed = Some(at - self.at);
         }
     }
 }
@@ -138,6 +165,27 @@ enum Load {
     Readers,
     Authors,
     Both,
+    Solo,
+    Pair,
+    SixPairs,
+}
+
+impl Load {
+    fn active(self) -> usize {
+        match self {
+            Self::Readers => 0,
+            Self::Solo => 1,
+            Self::SixPairs => MAX_WRITERS,
+            Self::Authors | Self::Both | Self::Pair => 2,
+        }
+    }
+
+    fn stations(self) -> usize {
+        match self {
+            Self::Solo | Self::Pair | Self::SixPairs => MAX_WRITERS,
+            _ => 2,
+        }
+    }
 }
 
 enum Event {
@@ -185,7 +233,7 @@ fn schedule(seed: u64, load: Load, spread: bool, timing: Timing) -> Vec<(u64, Ev
         }
     }
     if load != Load::Readers {
-        for index in 0..2 {
+        for index in 0..load.active() {
             let mut rng = SimRng::derive(seed, 0x8400 + index as u64);
             let first = rng.below(30_001);
             for i in 0..ATTEMPTS {
@@ -201,7 +249,7 @@ fn schedule(seed: u64, load: Load, spread: bool, timing: Timing) -> Vec<(u64, Ev
                 } else {
                     0
                 };
-                actions.push((SUBMIT + delay, Event::Write(index)));
+                actions.push((submitted(index) + delay, Event::Write(index)));
             }
         }
     }
@@ -214,7 +262,10 @@ fn schedule(seed: u64, load: Load, spread: bool, timing: Timing) -> Vec<(u64, Ev
 struct ResultRow {
     collided: u64,
     admitted: usize,
-    confirmed: [Option<u64>; 2],
+    confirmed: [Option<u64>; MAX_WRITERS],
+    stored: [bool; MAX_WRITERS],
+    per_report: [usize; MAX_WRITERS],
+    author_withheld: u64,
     old: usize,
     both: usize,
     worst: usize,
@@ -305,13 +356,14 @@ fn run_order(
     let route = path(3, 2);
     let link = LinkCfg::lossy(f64::from(loss) / 100.);
     let radio = MixedSite {
-        store: populated(),
+        store: populated_with_room(load.stations()),
         limits: ReplyLimits::new(),
         policy,
         repeats: vec![],
         reader_replies: 0,
         author_replies: 0,
         withheld: 0,
+        author_withheld: 0,
     };
     let Line {
         mut sim,
@@ -323,17 +375,17 @@ fn run_order(
         .find(|&id| sim.node_name(id) == "repeater")
         .unwrap();
     let mut stations = vec![left];
-    for index in 1..N + 2 {
+    for index in 1..N + load.stations() {
         let id = sim.add_node(if index < N { "reader" } else { "author" }, Endpoint::new());
         sim.link_both(id, first, link);
         stations.push(id);
     }
     let key = SigningKey::from_bytes(&SITE_SEED).verifying_key();
     let mut readers: [Visitor; N] = std::array::from_fn(|_| Visitor::default());
-    let mut writers: [Writer; 2] = std::array::from_fn(Writer::new);
+    let mut writers: Vec<_> = (0..load.active()).map(Writer::new).collect();
     let mut refreshed = [false; N];
     let mut own = [None; N];
-    let mut consumed = [0; N + 2];
+    let mut consumed = [0; N + MAX_WRITERS];
     for (at, action) in schedule(seed, load, spread, timing) {
         sim.run_until(at).unwrap();
         for (i, &station) in stations.iter().enumerate() {
@@ -344,7 +396,7 @@ fn run_order(
                     break;
                 }
                 consumed[i] += 1;
-                if i >= N && load != Load::Readers {
+                if (N..N + writers.len()).contains(&i) {
                     writers[i - N].hear(recorded, &rx.raw, &key);
                 } else if i < N && load != Load::Authors {
                     readers[i].hear(recorded, &rx.raw, own[i], Policy::Cached, &key);
@@ -389,32 +441,43 @@ fn run_order(
     let mut row = ResultRow {
         collided: sim.stats(first).rx_collisions,
         admitted: site.store.count() - N,
-        confirmed: writers.each_ref().map(|w| w.confirmed),
+        author_withheld: site.author_withheld,
         worst: if load == Load::Authors { 0 } else { N },
         replies: [site.reader_replies, site.author_replies, site.withheld],
         ..ResultRow::default()
     };
-    assert!(row.confirmed.iter().flatten().count() <= row.admitted);
+    let inventory = site.store.snapshot("Alice", 8).unwrap();
     for (i, writer) in writers.iter().enumerate() {
+        row.confirmed[i] = writer.confirmed;
+        let digest = &writer.journal.offers.first().unwrap().binding.object;
+        row.stored[i] = inventory
+            .records
+            .iter()
+            .any(|record| &record.report == digest);
+        assert!(writer.confirmed.is_none() || row.stored[i]);
         let task = writer.journal.model.task(PRESS).unwrap();
         assert_eq!(task.original(), NEW[i]);
         assert_eq!(task.spent() as u64, sim.stats(stations[N + i]).tx_packets);
     }
+    assert_eq!(row.stored.iter().filter(|&&s| s).count(), row.admitted);
     if load != Load::Authors {
         for v in readers {
             let h = v.visible.history();
             let old = (0..N)
                 .filter(|&i| h.get(&format!("{}-1", 100 + i)) == Some(&message(i)))
                 .count();
-            let new = (0..2)
-                .filter(|&i| {
-                    h.get(&format!("{}-1", 200 + i))
-                        .is_some_and(|s| s == NEW[i])
-                })
-                .count();
+            let mut new = 0;
+            for (i, expected) in NEW.iter().take(writers.len()).enumerate() {
+                if let Some(text) = h.get(&format!("{}-1", 200 + i)) {
+                    assert_eq!(text, expected);
+                    assert!(row.stored[i]);
+                    new += 1;
+                    row.per_report[i] += 1;
+                }
+            }
             assert_eq!(old + new, h.len());
             row.old += usize::from(old == N);
-            row.both += usize::from(new == 2);
+            row.both += usize::from(new > 0 && new == writers.len());
             row.worst = row.worst.min(old);
             row.visible += old;
             row.reads += new;
@@ -435,7 +498,7 @@ fn run_order(
         row.air[role] += sim.stats(id).tx_airtime_ms;
     }
     assert_eq!(row.packets[3], site.reader_replies + site.author_replies);
-    assert!(row.packets[0] <= 96 && row.packets[1] <= 14);
+    assert!(row.packets[0] <= 96 && row.packets[1] <= (writers.len() * ATTEMPTS) as u64);
     row
 }
 
@@ -467,7 +530,7 @@ fn mixed_matrix() -> io::Result<()> {
                             continue;
                         }
                         let g = simulate(seed, loss, load, spread, policy);
-                        let [a, b] = g
+                        let [a, b, ..] = g
                             .confirmed
                             .map(|t| t.map(|n| n.to_string()).unwrap_or_default());
                         write!(
@@ -500,7 +563,7 @@ fn timing_matrix() -> io::Result<()> {
             for spread in [false, true] {
                 for timing in [Timing::Original, Timing::ShiftReaders, Timing::WiderRetries] {
                     let g = timed(seed, 0, load, spread, Replies::Single, timing);
-                    let [a, b] = g
+                    let [a, b, ..] = g
                         .confirmed
                         .map(|t| t.map(|n| n.to_string()).unwrap_or_default());
                     writeln!(
@@ -598,7 +661,7 @@ fn compare_orders(batches: [u64; 2], orders: &[Order]) -> io::Result<()> {
                         Timing::Original,
                         order,
                     );
-                    let [a, b] = g
+                    let [a, b, ..] = g
                         .confirmed
                         .map(|t| t.map(|n| n.to_string()).unwrap_or_default());
                     writeln!(
@@ -672,7 +735,7 @@ fn independent_matrix() -> io::Result<()> {
                 for order in [Order::Oldest, Order::FirstRead] {
                     for timing in [Timing::Original, Timing::FixedPhase, Timing::Redraw] {
                         let g = run_order(seed, loss, Load::Both, true, policy, timing, order);
-                        let [a, b] = g
+                        let [a, b, ..] = g
                             .confirmed
                             .map(|t| t.map(|n| n.to_string()).unwrap_or_default());
                         writeln!(
@@ -694,6 +757,97 @@ fn independent_matrix() -> io::Result<()> {
                             g.replies[1]
                         )?;
                     }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn subsequent_pairs_have_their_own_start_and_seven_opportunities() {
+    let mut opportunities = [0; MAX_WRITERS];
+    for (at, event) in schedule(1381000, Load::SixPairs, true, Timing::Redraw) {
+        if let Event::Write(i) = event {
+            let elapsed = at - submitted(i);
+            assert_eq!(elapsed / 90_000, opportunities[i]);
+            opportunities[i] += 1;
+        }
+    }
+    assert_eq!(opportunities, [ATTEMPTS as u64; MAX_WRITERS]);
+    assert_eq!(submitted(11), 27 * 60_000);
+    assert!(submitted(11) + 30 * 60_000 < END);
+    let g = run_order(
+        1381000,
+        0,
+        Load::SixPairs,
+        true,
+        Replies::Second,
+        Timing::Redraw,
+        Order::FirstRead,
+    );
+    assert!(g.packets[1] >= 12);
+    assert_eq!(g.per_report.iter().sum::<usize>(), g.reads);
+}
+
+#[test]
+#[ignore = "repeated submissions; set HANDOVER_RESULTS to a new file"]
+fn waves_matrix() -> io::Result<()> {
+    let mut out = fs::File::create_new(std::env::var_os("HANDOVER_RESULTS").unwrap())?;
+    write!(
+        out,
+        "seed,loss,policy,load,admitted,old,all_new,worst,visible,new,first_wait_ms,air_ms,withheld,collided,reader_tx,author_tx,reader_replies,author_replies,author_withheld"
+    )?;
+    for i in 1..=MAX_WRITERS {
+        write!(out, ",stored_{i},confirmed_{i}_ms,seen_{i}")?;
+    }
+    writeln!(out)?;
+    for seed in (1281000..1281050).chain(1381000..1381050) {
+        for loss in [0, 10, 20] {
+            for policy in [Replies::Single, Replies::Second] {
+                for load in [Load::Both, Load::Solo, Load::Pair, Load::SixPairs] {
+                    let g = run_order(
+                        seed,
+                        loss,
+                        load,
+                        true,
+                        policy,
+                        Timing::Redraw,
+                        Order::FirstRead,
+                    );
+                    write!(
+                        out,
+                        "{seed},{loss},{policy:?},{load:?},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        g.admitted,
+                        g.old,
+                        g.both,
+                        g.worst,
+                        g.visible,
+                        g.reads,
+                        g.first_wait,
+                        g.air.iter().sum::<u64>(),
+                        g.replies[2],
+                        g.collided,
+                        g.packets[0],
+                        g.packets[1],
+                        g.replies[0],
+                        g.replies[1],
+                        g.author_withheld
+                    )?;
+                    for i in 0..MAX_WRITERS {
+                        if i < load.active() {
+                            write!(
+                                out,
+                                ",{},{},{}",
+                                u8::from(g.stored[i]),
+                                g.confirmed[i].map(|n| n.to_string()).unwrap_or_default(),
+                                g.per_report[i]
+                            )?;
+                        } else {
+                            write!(out, ",,,")?;
+                        }
+                    }
+                    writeln!(out)?;
                 }
             }
         }
