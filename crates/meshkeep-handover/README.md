@@ -4,7 +4,7 @@ Offline Rust reference for [ADR 0040](https://github.com/meshkeep/meshkeep-spec/
 
 See the separate [packet fit experiment](frames.md) for measured encoded lengths and simulated forwarding.
 
-See the [offline administrator handover](rotation.md) for signed changes, conflicting branches and the limits of backup recovery.
+See the [offline administrator handover](rotation.md) for signed changes, conflicting branches and the [station backup experiment](restore.md).
 
 ## Try the local walkthrough
 
