@@ -73,3 +73,62 @@ sha256sum "$out/raw.csv"
 Expected 144,072 data rows and SHA-256 `72c5d0cf44252ee97a1ce85793305e08148439aa10c5d2354150a28b5cd448a8`.
 
 See [the return comparison](returns.md) for the cost of saving one attempt and the conditions under which a restored link helps.
+
+## Can one site announcement replace a supplied route?
+
+**No for both loss conditions tested.** In a fresh batch with two repeaters and 20% independent link loss, reusing a route learned from East raised timely proofs from 485 to 1,145 out of 2,001 submissions. The target was 1,801. In 731 runs the sender received neither the announcement nor a qualifying answer. Even if every sender who heard the announcement had succeeded, holding the rest of those runs fixed gives only 1,270 successes. More retries on that same observation alone cannot close this gap.
+
+### Experiment
+
+Submit immediately, send one scoped offer, then listen. The site answers each accepted attempt once. Where enabled, the site also schedules exactly one [signed announcement](returns.md#learning-a-path-from-a-site-announcement) at a uniform millisecond offset from 0 through 599,999. The phase is independent of the sender. The announcement remains scheduled after a successful exchange. The author is in range throughout. Count that traffic and any contention it creates.
+
+Use the three-byte hash width through two model repeaters, the same trusted clock and the successful 100 ms write assumptions above. Repeat the original seeds 481000–483000 and run fresh seeds 1581000–1583000. The scorer compares each old Cold and Supplied run with its isolated control, including airtime. All 12,006 matched.
+
+- **Cold** has only the initial offer. **Supplied** has a known route for up to six subsequent directed sends. Neither has an announcement.
+- **Once** allows a single directed retry after hearing and verifying the announcement. **Reuse** allows further ordinary retries while that same statement is fresh. Each time, verify the statement again at the current time and reverse the observed path. Neither gets a preloaded route.
+- **Background** keeps the supplied route and adds the same scheduled announcement. This helps separate the cost of putting a packet on air from waiting for it to learn a route.
+
+Keep the sender grid at multiples of 90 seconds from submission plus independent jitter of 0–10 seconds. Skip opportunities without a usable path. A later contact can use later grid positions while its age is below ten minutes. All cases stop at proof or seven total sends, including the flood. The [results](discovery.csv) include every valid submission. An admission at East by itself earns no sender credit.
+
+### Fresh networks
+
+Heard counts verified announcements even if proof arrived first. Retried counts senders who actually sent another offer. Late counts qualifying proofs after the deadline. Air is mean summed transmit seconds including the site and both repeaters. Deadlines are 5, 10 and 30 minutes respectively.
+
+| Loss | Case | Heard | Retried | Admitted | Timely | Late | Air |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | Cold | — | 0 | 2,001 | 2,001 | 0 | 8.50 |
+| 0% | Supplied | — | 0 | 2,001 | 2,001 | 0 | 8.50 |
+| 0% | Once | 1,982 | 10 | 1,993 | 1,993 | 0 | 12.56 |
+| 0% | Reuse | 1,982 | 10 | 1,993 | 1,993 | 0 | 12.56 |
+| 0% | Background | 1,982 | 18 | 2,001 | 2,001 | 0 | 12.59 |
+| 10% | Cold | — | 0 | 1,442 | 1,027 | 0 | 6.63 |
+| 10% | Supplied | — | 974 | 2,000 | 1,987 | 0 | 12.59 |
+| 10% | Once | 1,438 | 702 | 1,741 | 1,371 | 40 | 12.64 |
+| 10% | Reuse | 1,438 | 702 | 1,841 | 1,565 | 148 | 14.50 |
+| 10% | Background | 1,451 | 981 | 2,001 | 1,990 | 0 | 16.30 |
+| 20% | Cold | — | 0 | 996 | 485 | 0 | 5.21 |
+| 20% | Supplied | — | 1,516 | 1,990 | 1,777 | 0 | 17.86 |
+| 20% | Once | 1,026 | 788 | 1,257 | 681 | 0 | 10.54 |
+| 20% | Reuse | 1,026 | 788 | 1,516 | 1,145 | 0 | 15.09 |
+| 20% | Background | 1,044 | 1,519 | 1,993 | 1,758 | 0 | 21.28 |
+
+At 10% loss Reuse gained two timely proofs and lost 427 relative to Background on paired seeds. Its 1,565 successes missed the required 1,901. At 20% it gained 37 and lost 650. Even Background missed the target there. A different send pattern changes which losses occur. Do not attribute every changed outcome to a particular collision. Reuse also missed both lossy targets in the earlier batch (1,573 and 1,149). The fresh Wilson 95% interval for timely Reuse at 20% was 55.04–59.37%.
+
+These runs start every author before the one scheduled transmission. They leave disconnected arrivals, competing groups, repeated announcements and their shared budget open. They establish no live route availability or safe background rate.
+
+### Reproduce discovery costs
+
+Use an empty output directory and Rust 1.93.1. The comparison requires the isolated raw controls.
+
+```sh
+out=$(mktemp -d)
+for t in isolated discovery
+do
+  HANDOVER_RESULTS="$out/$t.csv" cargo test --release --locked -p meshkeep-handover --test frames "${t}_matrix" -- --ignored
+done
+python3 tools/crosscheck/discovery.py "$out/discovery.csv" "$out/isolated.csv" > "$out/summary.csv"
+cmp crates/meshkeep-handover/discovery.csv "$out/summary.csv"
+python3 tools/crosscheck/discovery.py
+```
+
+The discovery table has 60,030 data rows and SHA-256 `b0700de4e746afae6d0e14d7f3eb1764488d1982009db2e00b86acc06c702bb9`. The isolated table has the hash given above. Without raw tables the scorer checks only the committed summary.

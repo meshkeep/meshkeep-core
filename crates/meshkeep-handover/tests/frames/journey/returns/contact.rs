@@ -39,6 +39,14 @@ fn candidate(raw: &[u8], pinned: &VerifyingKey, now: Option<u64>) -> Option<(Con
     ))
 }
 
+pub(in super::super) fn scheduled(at: u64) -> Vec<u8> {
+    announce(3, &statement(at, east().generation))
+}
+
+pub(in super::super) fn learn(raw: &[u8], pinned: &VerifyingKey, now: u64) -> Option<Path> {
+    candidate(raw, pinned, Some(now)).map(|(_, path)| path)
+}
+
 fn reserve(journal: &mut Journal, raw: &[u8], pinned: &VerifyingKey, now: u64) -> Option<Vec<u8>> {
     let (contact, path) = candidate(raw, pinned, Some(now))?;
     let offer = on_contact(journal, now, &contact)?;

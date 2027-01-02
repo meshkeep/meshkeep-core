@@ -294,4 +294,4 @@ fn uncertain_contact_spend_is_not_another_opportunity() {
 }
 
 #[path = "returns/contact.rs"]
-mod contact;
+pub(super) mod contact;
