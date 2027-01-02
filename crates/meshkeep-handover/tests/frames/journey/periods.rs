@@ -187,3 +187,6 @@ fn wrong_branch_stale_distribution_and_conflict_withhold_access() {
     assert!(current.grant(&authority, &member(11)).is_none());
     assert!(access.open(&copy).is_some());
 }
+
+#[path = "periods/outbox.rs"]
+mod outbox;

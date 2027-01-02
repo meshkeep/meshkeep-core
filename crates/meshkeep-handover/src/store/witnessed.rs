@@ -95,6 +95,10 @@ impl<T: Governed + Serialize + DeserializeOwned> Witnessed<T> {
         Ok((image, head.trusted))
     }
 
+    pub(crate) fn read(&self) -> io::Result<T> {
+        Ok(self.checked()?.0.state)
+    }
+
     /// Only compute a proposed effect in the closure. Never perform I/O
     /// there. An outbound frame or acknowledgement may leave only on Ok.
     pub fn update<R>(&mut self, cuts: Cuts, transition: impl FnOnce(&mut T) -> R) -> io::Result<R> {
@@ -131,7 +135,7 @@ impl<T: Governed + Serialize + DeserializeOwned> Witnessed<T> {
 
 /// Unverified local history only. No dispatch, current promise or free
 /// capacity can be inferred from a restored snapshot on its own.
-pub struct Archive<T>(T);
+pub struct Archive<T>(pub(crate) T);
 
 impl<T: Governed + Serialize + DeserializeOwned> Archive<T> {
     pub fn inspect(station: &Path) -> io::Result<Self> {
