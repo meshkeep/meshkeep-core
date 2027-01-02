@@ -173,3 +173,33 @@ The signed policy is provisioned offline. Both stores and their witnesses are lo
 cargo test --locked -p meshkeep-handover --test frames outbox::exchange::
 python3 tools/crosscheck/witnessed.py
 ```
+
+## A reader arrives after the author leaves
+
+In the [single-report journey](tests/frames/journey/periods/outbox/exchange/recover.rs), East accepts the report and its signed answer reaches the author. Move the author's outbox and its separate record offline. Start a fresh simulated line and an empty reader with its own membership history and preconfigured key material. Only East's durable files carry the report into the second visit. The new reader has a separately supplied route.
+
+1. The reader records a request serial before sending an inventory query. East checks the current decision and permission. It signs the inventory position, boundary and complete digest of the sealed object under the same decision.
+2. The reader checks the site signature and echoed request, then records a gap at position one. The cursor remains zero. Reopen before fetching the missing object with a new serial.
+3. East checks the decision, permission, position and digest again. The reader checks the response against the current request and signed digest, opens the report with the period key, and commits the text and cursor together. Reopen once more before checking the reader's history.
+
+All nine combinations of zero to two repeaters and one- to three-byte hashes produced one copy of the original text and no remaining gap. A duplicate response could not insert another copy. The author's original was still available when inspected separately. The [independent Python fixture](../../tools/crosscheck/later_reader.py) builds the [reader packets](tests/later-reader.json) using the sealed bytes of the earlier witnessed offer. The Rust test compares all eight endpoint frames for the longest path.
+
+| Two repeaters with three-byte hashes | Raw sent | Raw received |
+| --- | ---: | ---: |
+| Inventory request | 75 | 69 |
+| Signed page | 157 | 151 |
+| Fetch | 107 | 101 |
+| Sealed report | 149 | 143 |
+
+### What did the reader do after an interruption?
+
+- A wrong site key and a page for a superseded request established no boundary. A valid page established a visible missing position. A superseded fetch response, a modified object with an updated reader tag and a wrong content key all left that position missing.
+- An interruption after committing a fetch reservation returned no packet. The next request used serial three. Losing the return after committing verified data still left the text and cursor together after reopening.
+- When the decision changed between listing and fetching, the site rejected the old request. Even though the reader remained a member, it could neither finish the old fetch under the new decision nor import an old response into the new context. The earlier gap remained visible.
+
+This test covers exactly one report at position one. The reader checks one pinned decision, one configured author, one configured reader and one known site. The site has no content key. It receives an independent synthetic admission secret for the reader. The test does not establish discovery, catch-up beyond the first position, expiry handling, hardware durability, multi-member access selection or a deadline under competition. The existing multi-item inventory and group comparisons remain separate.
+
+```sh
+cargo test --locked -p meshkeep-handover --test frames outbox::exchange::recover::
+python3 tools/crosscheck/later_reader.py
+```

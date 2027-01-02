@@ -101,6 +101,12 @@ impl<T: Governed + Serialize + DeserializeOwned> Witnessed<T> {
         self.read()?.policy().checkpoint().ok_or_else(review)
     }
 
+    /// Inspect a verified snapshot without reserving a new revision. Use
+    /// update for any change that must precede an external effect.
+    pub fn inspect<R>(&self, read: impl FnOnce(&T) -> R) -> io::Result<R> {
+        Ok(read(&self.read()?))
+    }
+
     pub(crate) fn read(&self) -> io::Result<T> {
         Ok(self.checked()?.0.state)
     }
