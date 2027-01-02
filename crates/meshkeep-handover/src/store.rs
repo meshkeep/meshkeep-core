@@ -1,6 +1,8 @@
 //! One small snapshot per station in a private, previously created directory.
 //! The exclusive lock survives snapshot replacement. No in-memory write is
 //! authoritative. A failed transaction never returns the proposed output.
+pub mod witnessed;
+
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File},
@@ -157,6 +159,11 @@ impl<T: Serialize + DeserializeOwned> Store<T> {
     }
 }
 
+// Parallel child creation can briefly inherit the other test's file locks
+// between fork and exec. Keep these two process-exit experiments separate.
+#[cfg(test)]
+static EXIT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Exit inside the writer with no unwind or destructors. The parent cannot
 // inspect a return value and has to reopen the station from disk.
 #[cfg(test)]
@@ -182,6 +189,7 @@ mod tests {
 
     #[test]
     fn process_exit_during_replacement() {
+        let _guard = EXIT_TEST.lock().unwrap();
         const CHILD: &str = "MESHKEEP_INTERRUPTED_WRITER";
         if let Ok(phase) = env::var(CHILD) {
             let dir = env::var_os("MESHKEEP_TEST_STATE").unwrap();

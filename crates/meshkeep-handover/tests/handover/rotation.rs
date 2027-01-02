@@ -342,3 +342,6 @@ fn recovery_rechecks_the_saved_decision_and_its_signature() {
         assert!(!inconsistent.extends(pin));
     }
 }
+
+#[path = "rotation/recovery.rs"]
+mod recovery;
