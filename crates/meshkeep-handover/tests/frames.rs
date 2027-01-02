@@ -54,31 +54,83 @@ fn object(text: &str) -> Option<Vec<u8>> {
 }
 
 fn sealed_report(stream: u32, seq: u64, text: &str, nonce: [u8; 12]) -> Option<Vec<u8>> {
-    if stream > 999999 || text.is_empty() || text.len() > meshkeep_handover::MAX_TEXT {
-        return None;
+    Content::injected().seal(stream, seq, text, nonce)
+}
+
+struct Content {
+    key: [u8; 32],
+    period: u32,
+    aad: Vec<u8>,
+}
+
+impl Content {
+    fn injected() -> Self {
+        Self {
+            key: MEMBER,
+            period: 8,
+            aad: [b"handover-object/v1".as_slice(), SCOPE].concat(),
+        }
     }
-    let mut clear = format!("stream{stream:06}").into_bytes();
-    clear.extend_from_slice(&seq.to_le_bytes());
-    clear.extend_from_slice(&28800u64.to_le_bytes());
-    clear.extend_from_slice(&8u32.to_le_bytes());
-    clear.push(text.len() as u8);
-    clear.extend_from_slice(text.as_bytes());
-    clear.resize(65, 0);
-    let mut sealed = nonce.to_vec();
-    let cipher = ChaCha20Poly1305::new((&MEMBER).into());
-    let aad = [b"handover-object/v1".as_slice(), SCOPE].concat();
-    sealed.extend(
-        cipher
-            .encrypt(
-                (&nonce).into(),
+
+    fn seal(&self, stream: u32, seq: u64, text: &str, nonce: [u8; 12]) -> Option<Vec<u8>> {
+        if stream > 999999 || text.is_empty() || text.len() > meshkeep_handover::MAX_TEXT {
+            return None;
+        }
+        let mut clear = format!("stream{stream:06}").into_bytes();
+        clear.extend_from_slice(&seq.to_le_bytes());
+        clear.extend_from_slice(&28800u64.to_le_bytes());
+        clear.extend_from_slice(&self.period.to_le_bytes());
+        clear.push(text.len() as u8);
+        clear.extend_from_slice(text.as_bytes());
+        clear.resize(65, 0);
+        let mut sealed = nonce.to_vec();
+        let cipher = ChaCha20Poly1305::new((&self.key).into());
+        sealed.extend(
+            cipher
+                .encrypt(
+                    (&nonce).into(),
+                    Payload {
+                        msg: &clear,
+                        aad: &self.aad,
+                    },
+                )
+                .unwrap(),
+        );
+        Some(sealed)
+    }
+
+    fn open(&self, bytes: &[u8]) -> Option<(String, String)> {
+        if bytes.len() != OBJECT {
+            return None;
+        }
+        let clear = ChaCha20Poly1305::new((&self.key).into())
+            .decrypt(
+                (&bytes[..12]).into(),
                 Payload {
-                    msg: &clear,
-                    aad: &aad,
+                    msg: &bytes[12..],
+                    aad: &self.aad,
                 },
             )
-            .unwrap(),
-    );
-    Some(sealed)
+            .ok()?;
+        if &clear[..6] != b"stream"
+            || clear[28..32] != self.period.to_le_bytes()
+            || !(1..=32).contains(&clear[32])
+            || !clear[6..12].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let stream = std::str::from_utf8(&clear[6..12])
+            .ok()?
+            .parse::<u64>()
+            .ok()?;
+        let seq = u64::from_le_bytes(clear[12..20].try_into().ok()?);
+        let end = 33 + usize::from(clear[32]);
+        if clear[end..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let text = String::from_utf8(clear[33..end].to_vec()).ok()?;
+        Some((format!("{stream}-{seq}"), text))
+    }
 }
 
 fn header(kind: u8, request: u8) -> Vec<u8> {
