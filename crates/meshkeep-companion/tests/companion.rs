@@ -617,6 +617,7 @@ fn resync_pad_leaves_the_parser_idle() {
 
 /// A transport that accepts a fixed number of bytes, then refuses to complete a write.
 struct LimitedWriter {
+    zero_when_full: bool,
     sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     room: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -630,6 +631,12 @@ impl tokio::io::AsyncWrite for LimitedWriter {
         use std::sync::atomic::Ordering::SeqCst;
         let room = self.room.load(SeqCst);
         if room == 0 {
+            if self.zero_when_full {
+                // Fail promptly even if a future implementation loops on
+                // Ok(0). Only the first full write gets that result.
+                self.room.store(usize::MAX, SeqCst);
+                return std::task::Poll::Ready(Ok(0));
+            }
             return std::task::Poll::Pending;
         }
         let n = buf.len().min(room);
@@ -671,6 +678,7 @@ fn cancelled_send_is_completed_by_resync() {
             let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let room = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(cut));
             let mut t = StreamTransport::new_serial(LimitedWriter {
+                zero_when_full: false,
                 sink: sink.clone(),
                 room: room.clone(),
             });
@@ -755,6 +763,7 @@ fn resync_drops_a_frame_that_never_started() {
         let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let room = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut t = StreamTransport::new_serial(LimitedWriter {
+            zero_when_full: false,
             sink: sink.clone(),
             room: room.clone(),
         });
@@ -762,5 +771,94 @@ fn resync_drops_a_frame_that_never_started() {
         room.store(1000, std::sync::atomic::Ordering::SeqCst);
         t.resync().await.unwrap();
         assert_eq!(*sink.lock().unwrap(), RESYNC_PAD.to_vec());
+    });
+}
+
+#[test]
+fn interrupted_recovery_keeps_the_rest_of_the_same_command() {
+    run(async {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+        let mut payload = vec![codes::cmd::SEND_RAW_PACKET, 0];
+        payload.extend((1..=MAX_RAW_PACKET).map(|n| n as u8));
+        let wire = encode_frame(FRAME_TO_RADIO, &payload);
+        for sent in 1..wire.len() {
+            for resumed in 0..=wire.len() - sent {
+                let sink = Arc::new(Mutex::new(Vec::new()));
+                let room = Arc::new(AtomicUsize::new(sent));
+                let mut stream = StreamTransport::new_serial(LimitedWriter {
+                    zero_when_full: false,
+                    sink: sink.clone(),
+                    room: room.clone(),
+                });
+                assert!(cancel_after_first_wait!(stream.send(&payload)).is_none());
+                room.store(resumed, SeqCst);
+                assert!(cancel_after_first_wait!(stream.resync()).is_none());
+                room.store(1000, SeqCst);
+                stream.resync().await.unwrap();
+                let got = sink.lock().unwrap();
+                assert!(
+                    got.starts_with(&wire),
+                    "changed command at {sent} + {resumed}"
+                );
+                let mut parser = FirmwareParser::default();
+                parser.feed(&got);
+                assert_eq!(parser.executed.as_slice(), std::slice::from_ref(&payload));
+                assert_eq!(parser.state, 0);
+            }
+        }
+    });
+}
+
+#[test]
+fn interrupted_startup_recovery_blocks_commands_until_the_quiet_interval() {
+    run(async {
+        let clock = FakeClock::new();
+        let mut radio = FakeRadio::new();
+        radio.stall_when_empty(true);
+        let mut client = Companion::with_clock(radio, clock.clone(), None);
+        assert!(cancel_after_first_wait!(client.resync(50)).is_none());
+        assert!(client.is_poisoned());
+        assert!(matches!(client.get_time().await, Err(Error::Poisoned)));
+        let (result, _) = tokio::join!(client.resync(50), async { clock.advance(50) });
+        result.unwrap();
+        assert!(!client.is_poisoned());
+        client.transport_mut().push_frame(&[9, 1, 0, 0, 0]);
+        assert_eq!(client.get_time().await.unwrap(), 1);
+    });
+}
+
+#[test]
+fn a_zero_write_stops_send_and_recovery_without_losing_the_tail() {
+    run(async {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let room = Arc::new(AtomicUsize::new(4));
+        let mut stream = StreamTransport::new_serial(LimitedWriter {
+            zero_when_full: true,
+            sink: sink.clone(),
+            room: room.clone(),
+        });
+        let payload = [6u8, 4, 3, 2, 1];
+        assert_eq!(
+            stream.send(&payload).await.unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        room.store(1, SeqCst);
+        assert_eq!(
+            stream.resync().await.unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        room.store(1000, SeqCst);
+        stream.resync().await.unwrap();
+        let mut parser = FirmwareParser::default();
+        parser.feed(&sink.lock().unwrap());
+        assert_eq!(parser.executed, [payload.to_vec()]);
+        assert_eq!(parser.state, 0);
     });
 }

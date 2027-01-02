@@ -88,6 +88,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> StreamTransport<S> {
         }
     }
 
+    /// Keep progress on the transport across cancellation or an I/O
+    /// error, including a second interruption while recovering the line.
+    async fn write_remaining(&mut self) -> io::Result<()> {
+        while !self.unsent.is_empty() {
+            let n = self.io.write(&self.unsent).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.unsent.drain(..n);
+        }
+        Ok(())
+    }
+
     /// Next complete frame already buffered. Skips bytes before a marker, zero-length
     /// frames (ArduinoSerialInterface.cpp:57) and implausible lengths (as meshkeep-proxy does).
     fn next_buffered(&mut self) -> Option<Vec<u8>> {
@@ -128,11 +141,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> 
     async fn send(&mut self, frame: &[u8]) -> io::Result<()> {
         self.unsent = encode_frame(FRAME_TO_RADIO, frame);
         self.frame_len = self.unsent.len();
-        while !self.unsent.is_empty() {
-            // write is cancel-safe: if dropped, nothing was written and `unsent` is exact.
-            let n = self.io.write(&self.unsent).await?;
-            self.unsent.drain(..n);
-        }
+        self.write_remaining().await?;
         self.io.flush().await
     }
 
@@ -140,9 +149,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Transport for StreamTransport<S> 
         self.buf.clear();
         if self.is_serial {
             // Finish a frame only if part of it went out; an unstarted one is abandoned.
-            let tail = std::mem::take(&mut self.unsent);
-            if !tail.is_empty() && tail.len() < self.frame_len {
-                self.io.write_all(&tail).await?;
+            if self.unsent.len() == self.frame_len {
+                self.unsent.clear();
+            } else {
+                self.write_remaining().await?;
             }
             self.io.write_all(&RESYNC_PAD).await?;
             self.io.flush().await?;
