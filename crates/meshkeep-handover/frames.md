@@ -102,3 +102,26 @@ One control serialises two author streams through a single endpoint. A third wri
 Short messages have an explicit byte length and zero padding inside the sealed object. The additional fixtures assign one text per stream and sequence, using that pair as a public test nonce. The same reader role, keys, scope and path are supplied throughout. This is a capacity and correctness test with sequential transmissions. Concurrent service, unique credentials, safe allocation across device replacement, large cursors and real discovery still need tests.
 
 See [sixteen readers on one last hop](sharing.md) for scheduled sharing, out-of-order caching and the remaining gaps under loss.
+
+## What survives a companion disconnect?
+
+The [reconnect test](tests/frames/journey/reconnect.rs) adds a companion client and a simulated radio at each end of the offer and signed reply. Only raw packets taken from the transmitting companion traverse the two model repeaters. The receiving station can act only on a log delivered to its client. The stations reopen their journals for each operation. The route for a directed retry is supplied by the test.
+
+Run `cargo test --locked -p meshkeep-handover --test frames journey::reconnect::` on the host.
+
+| First exchange | Stored at East | Author has proof | Attempts after recovery |
+| --- | --- | --- | --- |
+| Connected throughout | Yes | Yes | 1 |
+| Cable lost before offer submission | No | No | 2 |
+| East disconnected when offer arrived | No | No | 2 |
+| East disconnected with the offer log unread | No | No | 2 |
+| East disconnected before reply submission | Yes | No | 2 |
+| Author disconnected when reply arrived | Yes | No | 2 |
+| Author disconnected with the reply log unread | Yes | No | 2 |
+| Author radio off when reply arrived | Yes | No | 2 |
+
+The seven interrupted exchanges left byte-identical sender journals after the first attempt. A local cable error is a useful diagnostic. It does not supply a receipt. Reconnecting and synchronising recovered no raw log, sent no frame and refunded no reservation. Only the scheduled retry spent again. On the clean model path that retry obtained proof in all seven cases. Where East already had a copy, the retry did not extend the storage term. All cases finished with one copy and the original.
+
+A separate control disconnected the cable **after** each reservation but before raw submission. Seven such failures exhausted the allowance without sending a single packet. The host first issues a local device time query and discards the returned value. This checks the command path only. In the contrasting control, seven failed queries during a known outage spent zero attempts. Reconnecting at ten minutes allowed one successful attempt with the original deadline. Reconnecting at the search cutoff left the task held with zero attempts spent. A cable can still fail between a successful query and submission.
+
+No channel slot was configured. The simulator drops unread raw logs on disconnect and its offline application queue models the earlier format. This experiment does not establish how a physical companion handles the new application type, other slot users, a full queue or a partial serial write. The 30-second simulation steps only flush events.
