@@ -151,11 +151,26 @@ enum Timing {
     Original,
     ShiftReaders,
     WiderRetries,
+    FixedPhase,
+    Redraw,
 }
 
 fn schedule(seed: u64, load: Load, spread: bool, timing: Timing) -> Vec<(u64, Event)> {
     let mut actions = vec![];
-    if load != Load::Authors {
+    if load != Load::Authors && matches!(timing, Timing::FixedPhase | Timing::Redraw) {
+        // One opportunity per ten minutes. Match the original schedule's
+        // mean and last start without assigning different slots to peers.
+        for reader in 0..N {
+            let mut rng = SimRng::derive(seed, 0x8500 + reader as u64);
+            let mut phase = rng.below(540_001);
+            for round in 0..6 {
+                if round > 0 && timing == Timing::Redraw {
+                    phase = rng.below(540_001);
+                }
+                actions.push((round * 600_000 + phase, Event::Read(reader)));
+            }
+        }
+    } else if load != Load::Authors {
         let phase = if timing == Timing::ShiftReaders {
             15_000
         } else {
@@ -197,6 +212,7 @@ fn schedule(seed: u64, load: Load, spread: bool, timing: Timing) -> Vec<(u64, Ev
 
 #[derive(Debug, Default)]
 struct ResultRow {
+    collided: u64,
     admitted: usize,
     confirmed: [Option<u64>; 2],
     old: usize,
@@ -371,6 +387,7 @@ fn run_order(
     assert!(sim.idle());
     let site = sim.node::<MixedSite>(right);
     let mut row = ResultRow {
+        collided: sim.stats(first).rx_collisions,
         admitted: site.store.count() - N,
         confirmed: writers.each_ref().map(|w| w.confirmed),
         worst: if load == Load::Authors { 0 } else { N },
@@ -597,6 +614,86 @@ fn compare_orders(batches: [u64; 2], orders: &[Order]) -> io::Result<()> {
                         g.air.iter().sum::<u64>(),
                         g.replies[2]
                     )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_readers_preserve_opportunities_and_author_schedule() {
+    let mut authors = Vec::new();
+    let mut first_round = [0; N];
+    for timing in [Timing::Original, Timing::FixedPhase, Timing::Redraw] {
+        let mut writers = Vec::new();
+        let mut reads: [Vec<u64>; N] = std::array::from_fn(|_| vec![]);
+        for (at, action) in schedule(1281000, Load::Both, true, timing) {
+            match action {
+                Event::Write(i) => writers.push((i, at)),
+                Event::Read(i) => reads[i].push(at),
+                Event::End => assert_eq!(at, END),
+            }
+        }
+        if timing == Timing::Original {
+            authors = writers;
+        } else {
+            assert_eq!(writers, authors);
+        }
+        for (reader, times) in reads.iter().enumerate() {
+            assert_eq!(times.len(), 6);
+            for (round, &at) in times.iter().enumerate() {
+                assert_eq!(at / 600_000, round as u64);
+                assert!(at % 600_000 <= 540_000);
+            }
+            assert!(times.windows(2).all(|pair| pair[0] / SLOT < pair[1] / SLOT));
+            if timing == Timing::FixedPhase {
+                first_round[reader] = times[0];
+                assert!(times.iter().all(|t| t % 600_000 == times[0]));
+            } else if timing == Timing::Redraw {
+                assert_eq!(times[0], first_round[reader]);
+                assert!(times.iter().any(|t| t % 600_000 != times[0]));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "paired independent reader schedules; set HANDOVER_RESULTS to a new file"]
+fn independent_matrix() -> io::Result<()> {
+    let mut output = fs::File::create_new(std::env::var_os("HANDOVER_RESULTS").unwrap())?;
+    writeln!(
+        output,
+        "seed,loss,policy,order,timing,admitted,a_ms,b_ms,old,both,worst,visible,new,first_wait_ms,air_ms,withheld,collided,reader_tx,author_tx,reader_replies,author_replies"
+    )?;
+    for seed in (1181000..1181050).chain(1281000..1281050) {
+        for loss in [0, 10, 20] {
+            for policy in [Replies::Single, Replies::Second] {
+                for order in [Order::Oldest, Order::FirstRead] {
+                    for timing in [Timing::Original, Timing::FixedPhase, Timing::Redraw] {
+                        let g = run_order(seed, loss, Load::Both, true, policy, timing, order);
+                        let [a, b] = g
+                            .confirmed
+                            .map(|t| t.map(|n| n.to_string()).unwrap_or_default());
+                        writeln!(
+                            output,
+                            "{seed},{loss},{policy:?},{order:?},{timing:?},{},{a},{b},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                            g.admitted,
+                            g.old,
+                            g.both,
+                            g.worst,
+                            g.visible,
+                            g.reads,
+                            g.first_wait,
+                            g.air.iter().sum::<u64>(),
+                            g.replies[2],
+                            g.collided,
+                            g.packets[0],
+                            g.packets[1],
+                            g.replies[0],
+                            g.replies[1]
+                        )?;
+                    }
                 }
             }
         }
