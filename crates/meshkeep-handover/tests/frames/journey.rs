@@ -142,6 +142,7 @@ pub(super) fn parse_offer(raw: &[u8]) -> Option<(Offer, Path, [u8; 12])> {
     let bytes = fields[32..].to_vec();
     let digest = reference(&bytes);
     let binding = Binding {
+        policy: None,
         site: east().name,
         generation: east().generation,
         period: 8,
@@ -374,6 +375,7 @@ fn visit(depot: &std::path::Path, reader: &std::path::Path, pinned: &VerifyingKe
     assert_eq!(Sha256::digest(bytes)[..16], page[49..65]);
     let (report, _) = member_open(bytes).unwrap();
     let snapshot = Snapshot {
+        policy: None,
         site: east(),
         period: 8,
         through: u64::from(through),

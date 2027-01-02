@@ -58,6 +58,8 @@ pub struct Task {
     report: String,
     site: Site,
     period: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy: Option<[u8; 32]>,
     created: u64,
     deadline: u64,
     attempts: Vec<Attempt>,
@@ -122,6 +124,7 @@ impl Sender {
                 sealed: sealed.to_vec(),
                 report: report.clone(),
                 period,
+                policy: self.membership.policy_digest(),
                 site,
                 created: now,
                 deadline,
@@ -151,7 +154,10 @@ impl Sender {
         if task.cancelled {
             return Some(View::Cancelled);
         }
-        if task.site != *site || !self.membership.allows(&self.author, task.period) {
+        if task.site != *site
+            || task.policy != self.membership.policy_digest()
+            || !self.membership.allows(&self.author, task.period)
+        {
             return Some(View::Review);
         }
         let now = match now {
@@ -218,6 +224,7 @@ impl Sender {
             generation: site.generation,
             service: "protected".into(),
             period: task.period,
+            policy: task.policy,
             report: task.report.clone(),
             object: reference(&task.sealed),
             request: format!("{}-{}", task.report, task.attempts.len() + 1),
@@ -255,6 +262,7 @@ impl Sender {
             return unmatched;
         };
         if task.site != *site
+            || task.policy != self.membership.policy_digest()
             || !self.membership.allows(&self.author, task.period)
             || receipt.remaining > crate::TERM
             || !verified

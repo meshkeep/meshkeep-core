@@ -1005,3 +1005,6 @@ fn local_history_escapes_control_characters_and_names_explicit_expiry() {
     assert!(!text.contains('\x1b'));
     assert_eq!(text.lines().count(), 4);
 }
+
+#[path = "handover/rotation.rs"]
+mod rotation;

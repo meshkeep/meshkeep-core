@@ -9,7 +9,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::reference;
+use crate::{
+    depot::Depot,
+    membership::{Membership, signed::Checkpoint},
+    reference,
+    sender::Sender,
+};
+
+pub trait Governed {
+    fn policy(&self) -> &Membership;
+}
+
+impl Governed for Sender {
+    fn policy(&self) -> &Membership {
+        &self.membership
+    }
+}
+
+impl Governed for Depot {
+    fn policy(&self) -> &Membership {
+        self.membership()
+    }
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum Cut {
@@ -76,6 +97,29 @@ impl<T: Serialize + DeserializeOwned> Store<T> {
 
     pub fn update<R>(&mut self, cut: Cut, transition: impl FnOnce(&mut T) -> R) -> io::Result<R> {
         let mut state = self.read()?;
+        let output = transition(&mut state);
+        self.write(&state, cut)?;
+        Ok(output)
+    }
+
+    /// Require the independently held membership checkpoint on the exact
+    /// snapshot about to act. A transition may itself commit a freeze.
+    pub fn update_pinned<R>(
+        &mut self,
+        minimum: Checkpoint,
+        cut: Cut,
+        transition: impl FnOnce(&mut T) -> R,
+    ) -> io::Result<R>
+    where
+        T: Governed,
+    {
+        let mut state = self.read()?;
+        if !state.policy().extends(minimum) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "membership requires review",
+            ));
+        }
         let output = transition(&mut state);
         self.write(&state, cut)?;
         Ok(output)

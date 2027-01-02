@@ -1,7 +1,9 @@
 //! The depot has no plaintext or member keys. It sees only the routing
 //! bindings and the complete opaque bytes admitted by the test profile.
 use crate::{
-    ATTEMPTS, Offer, Refusal, Site, TERM, WINDOW, membership::Membership, receipt::Receipt,
+    ATTEMPTS, Offer, Refusal, Site, TERM, WINDOW,
+    membership::{Membership, Scope},
+    receipt::Receipt,
     reference,
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,8 @@ pub struct Depot {
 pub struct Snapshot {
     pub site: Site,
     pub period: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<[u8; 32]>,
     pub through: u64,
     #[serde(default, skip_serializing_if = "zero")]
     pub expired_through: u64,
@@ -80,6 +84,9 @@ impl Depot {
     pub fn generation(&self) -> &Site {
         &self.site
     }
+    pub fn membership(&self) -> &Membership {
+        &self.membership
+    }
     pub fn membership_mut(&mut self) -> &mut Membership {
         &mut self.membership
     }
@@ -125,6 +132,7 @@ impl Depot {
         let b = &offer.binding;
         if self.site.name != b.site
             || self.site.generation != b.generation
+            || b.policy != self.membership.policy_digest()
             || !self.membership.allows(author, b.period)
             || b.service != "protected"
             || offer.bytes.is_empty()
@@ -188,8 +196,8 @@ impl Depot {
     }
 
     /// Complete inventory for one authorised period in this small model.
-    pub fn snapshot(&self, member: &str, period: u64) -> Result<Snapshot, Refusal> {
-        Ok(self.page(member, period, 0, None, usize::MAX)?.inventory)
+    pub fn snapshot(&self, member: &str, scope: impl Into<Scope>) -> Result<Snapshot, Refusal> {
+        Ok(self.page(member, scope, 0, None, usize::MAX)?.inventory)
     }
 
     /// Supply the boundary returned by the first page on subsequent calls.
@@ -197,12 +205,16 @@ impl Depot {
     pub fn page(
         &self,
         member: &str,
-        period: u64,
+        scope: impl Into<Scope>,
         after: u64,
         boundary: Option<u64>,
         limit: usize,
     ) -> Result<Page, Refusal> {
-        if !self.membership.allows(member, period) || limit == 0 {
+        let Scope { period, policy } = scope.into();
+        if policy != self.membership.policy_digest()
+            || !self.membership.allows(member, period)
+            || limit == 0
+        {
             return Err(Refusal::Invalid);
         }
         let last = self.positions.get(&period).copied().unwrap_or_default();
@@ -236,6 +248,7 @@ impl Depot {
             inventory: Snapshot {
                 site: self.site.clone(),
                 period,
+                policy,
                 through,
                 expired_through,
                 records,
